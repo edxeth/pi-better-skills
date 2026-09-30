@@ -1,5 +1,5 @@
 /**
- * Bounded map of where pi-ai 0.87.1 puts the system prompt text in a wire
+ * Bounded map of where pi-ai 0.99.2 puts the system prompt text in a wire
  * payload, verified against the installed dist/api/*.js builders:
  *
  * - openai-completions / mistral-conversations: `messages[0]` with role
