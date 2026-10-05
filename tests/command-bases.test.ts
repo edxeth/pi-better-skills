@@ -1,8 +1,8 @@
-import { afterAll, beforeAll, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { commandBaseLookup } from "../src/command-bases";
+import { commandBaseLookup, isRewritableToken, plainWordSpans } from "../src/command-bases";
 
 // Pins the cd-aware base resolution the command rewriter relies on: a
 // `cd <dir>` segment changes the base for later segments only, and subshell,
@@ -210,4 +210,113 @@ it("ignores cd inside words and quoted strings", () => {
 	expect(baseFor("cdbuild a && cat x", "cat")).toBe(root);
 	expect(baseFor('echo "cd a && cat x"', "x")).toBe(root);
 	expect(baseFor("echo 'cd a' && cat x", "cat")).toBe(root);
+});
+
+describe("plainWordSpans", () => {
+	/** The span text joined with `|`: a readable rendering of the scan. */
+	function plain(command: string): string {
+		return plainWordSpans(command)
+			.map(span => command.slice(span.start, span.end))
+			.join("|");
+	}
+
+	/** The text of eligible words only: what the rewriter may touch. */
+	function eligibleWords(command: string): string[] {
+		return plainWordSpans(command)
+			.filter(span => span.eligible)
+			.map(span => command.slice(span.start, span.end));
+	}
+
+	it("collects plain words and drops operators", () => {
+		expect(plain("cat a/b c")).toBe("cat|a/b|c");
+		expect(plain("cd a&&b/c;d")).toBe("cd|a|b/c|d");
+		expect(plain("cat > out/a")).toBe("cat|out/a");
+	});
+
+	it("marks every word, quoting pieces make the whole word ineligible", () => {
+		expect(eligibleWords("cat a/b c")).toEqual(["cat", "a/b", "c"]);
+		expect(eligibleWords("echo 'x y' z/w")).toEqual(["echo", "z/w"]);
+		expect(eligibleWords('echo "a\\"b c" d/e')).toEqual(["echo", "d/e"]);
+		expect(eligibleWords("echo a \\ b/c")).toEqual(["echo", "a"]);
+		expect(eligibleWords("echo 'pre'mid\"v\"tail/w")).toEqual(["echo"]);
+		expect(eligibleWords('echo "x"tail/w')).toEqual(["echo"]);
+		expect(eligibleWords("printf '%s' $'it\\'s x/y'")).toEqual(["printf"]);
+		expect(eligibleWords('printf "%s" $"x/y"')).toEqual(["printf"]);
+	});
+
+	it("keeps comments and heredoc bodies out of words", () => {
+		expect(eligibleWords("echo a # x/y\nb/c")).toEqual(["echo", "a", "b/c"]);
+		expect(eligibleWords("cat <<EOF\nx/y\nEOF\nz/w")).toEqual(["cat", "z/w"]);
+		expect(eligibleWords("cat <<'E;F'\nx/y\nE;F\nz/w")).toEqual(["cat", "z/w"]);
+		expect(eligibleWords("cat <<-EOF\n\tx/y\nEOF\nz/w")).toEqual(["cat", "z/w"]);
+	});
+
+	it("keeps assignment text in one word and here-strings as words", () => {
+		expect(plain("X=a/b")).toBe("X=a/b");
+		expect(eligibleWords("X=a/b")).toEqual(["X=a/b"]);
+		expect(plain("cat <<< a/b")).toBe("cat|a/b");
+		expect(eligibleWords("cat <<< a/b")).toEqual(["cat", "a/b"]);
+	});
+
+	it("descends into executing regions and inherits enclosing marks", () => {
+		expect(plain("echo $(cat a/b)")).toBe("echo|cat|a/b|$(cat a/b)");
+		expect(eligibleWords("echo $(cat a/b)")).toEqual(["echo", "cat", "a/b"]);
+		// A quoted suffix discovered after the region suppresses the inner words.
+		expect(eligibleWords("echo $(cat a/b)''")).toEqual(["echo"]);
+		expect(eligibleWords("echo `cat a/b`''")).toEqual(["echo"]);
+		// A substitution before an unquoted tail keeps the tail uncorrectable
+		// (a word fragment) without suppressing the substitution's own words.
+		expect(eligibleWords("echo $(cat a/b)tail/c")).toEqual(["echo", "cat", "a/b"]);
+		expect(eligibleWords("echo `cat a/b`")).toEqual(["echo", "cat", "a/b"]);
+		expect(eligibleWords("(cat a/b); c/d")).toEqual(["cat", "a/b", "c/d"]);
+		expect(eligibleWords('echo "$(cat a/b)"')).toEqual(["echo"]);
+		expect(eligibleWords("printf '%s' ''$(printf '%s' x/y)")).toEqual(["printf"]);
+		expect(eligibleWords("printf \"%s\" \"$(printf '%s' '\"')\"; c/d")).toEqual(["printf", "c/d"]);
+	});
+
+	it("treats a backslash-newline as zero width and preserves boundaries", () => {
+		expect(eligibleWords("cat \\\nreferences/x")).toEqual(["cat", "references/x"]);
+		// The escaped character keeps the word one marked unit.
+		expect(plain("echo a\\x/b")).toBe("echo|a\\x/b");
+		expect(eligibleWords("echo a\\x/b")).toEqual(["echo"]);
+	});
+
+	it("recognizes a comment only at a word boundary", () => {
+		expect(plain("printf '%s' x\\ # data; c/d")).toBe("printf|'%s'|x\\ #|data|c/d");
+		expect(eligibleWords("printf '%s' x\\ # data; c/d")).toEqual(["printf", "data", "c/d"]);
+	});
+
+	it("keeps a heredoc opened in a closing scope owned by the enclosing newline", () => {
+		expect(plain("(cat <<EOF)\nx/y\nEOF\nz/w")).toBe("cat|z/w");
+	});
+});
+
+describe("isRewritableToken", () => {
+	function allowed(command: string, token: string): boolean {
+		const spans = plainWordSpans(command);
+		const start = command.lastIndexOf(token);
+		return isRewritableToken(command, spans, start, start + token.length);
+	}
+
+	it("accepts tokens that exactly cover one eligible word", () => {
+		expect(allowed("cat a/b", "a/b")).toBe(true);
+		expect(allowed("a/b", "a/b")).toBe(true);
+		expect(allowed("echo x;a/b", "a/b")).toBe(true);
+		expect(allowed("echo $(cat a/b)", "a/b")).toBe(true);
+		expect(allowed("cat a/b", "a/b")).toBe(true);
+	});
+
+	it("rejects quoted, partly quoted, escaped, and fragment tokens", () => {
+		expect(allowed('echo "a/b"', "a/b")).toBe(false);
+		expect(allowed("echo 'p'a/b", "a/b")).toBe(false);
+		expect(allowed('echo "p"a/b', "a/b")).toBe(false);
+		expect(allowed('echo "p"\\ a/b', "a/b")).toBe(false);
+		expect(allowed("echo xa/b", "a/b")).toBe(false);
+		expect(allowed("cat <<EOF\na/b\nEOF", "a/b")).toBe(false);
+		expect(allowed("echo ok # a/b", "a/b")).toBe(false);
+		expect(allowed("echo a\\ b/c", "b/c")).toBe(false);
+		expect(allowed("cat \\\na/b", "a/b")).toBe(true);
+		// The plain prefix of a partly quoted word is a fragment, not a word.
+		expect(allowed("echo references/'x/y'", "references/")).toBe(false);
+	});
 });

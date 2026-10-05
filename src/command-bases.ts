@@ -484,3 +484,413 @@ export function commandBaseLookup(command: string, cwd: string): (offset: number
 		return ranges[low].base;
 	};
 }
+
+/**
+ * One complete shell word of a command, with its rewrite eligibility.
+ *
+ * `eligible` is true only for a fully plain, unquoted word: no quoted piece
+ * (including ANSI-C `$'...'` and locale `$"..."`) and no backslash escape in
+ * the word or any enclosing word, and no substitution structure in the word
+ * itself. Words are tracked as a tree across nested frames, so a quoted
+ * suffix discovered after a substitution (`$(cat x)'') retroactively makes
+ * the substitution's inner words ineligible too, while the substitution
+ * itself never suppresses them.
+ */
+export type PlainSpan = { start: number; end: number; eligible: boolean };
+
+type Word = {
+	start: number;
+	boundary: boolean; // began where a new word may start
+	quoted: boolean; // contains a quoted or escaped piece
+	sub: boolean; // contains a substitution or parameter expansion
+	parent: Word | null;
+};
+
+type SpanFrameKind = "root" | "group" | "tick";
+type QuoteFrameKind = "dq" | "loc" | "ansi" | "sq" | "param";
+type SpanFrame = {
+	kind: SpanFrameKind;
+	word: Word | null; // word in progress in this frame
+	parentWord: Word | null; // enclosing word this frame's words nest under
+	afterSeparator: boolean; // a new word may start at the cursor
+	heredocs: PendingHeredoc[];
+};
+type QuoteFrame = {
+	kind: QuoteFrameKind;
+	word: Word | null;
+	parentWord: Word | null;
+};
+type Frame = SpanFrame | QuoteFrame;
+
+const isSpanFrame = (frame: Frame): frame is SpanFrame =>
+	frame.kind === "root" || frame.kind === "group" || frame.kind === "tick";
+
+/**
+ * Classify every complete shell word in `command` for the command rewriter.
+ *
+ * The scan walks a frame stack. Command-text frames (root, `(...)`/`$(...)`
+ * groups, backtick regions) own words: a word starts at a boundary and ends
+ * at whitespace, an operator, or the frame's close. Quote frames
+ * (single, double, locale, ANSI-C, `${...}` parameter expansion) are data
+ * inside the enclosing word: they quote it and find their own true ends,
+ * including nested substitutions and quotes, so the enclosing scan resumes
+ * at the real boundary. Words nest as a tree across frames: quoting or
+ * escaping anywhere in a word (or an enclosing word, whenever discovered)
+ * makes the whole word and everything nested under it ineligible, while a
+ * substitution alone never does — `$(cat references/guide.md)` still
+ * corrects its inner operand, and `$(cat references/guide.md)''` stays
+ * untouched. Heredoc bodies and comments are data; a `#` starts a comment
+ * only where a new word may start, so `x\ #` stays a word.
+ * Backslash-newline is a line continuation: zero-width, it preserves word
+ * and boundary state.
+ *
+ * Like commandBaseLookup, this is a bounded static scan sharing its lexical
+ * conventions, not a complete shell lexer: other expansions (`$var`, globs,
+ * `~`) are ordinary word content, and degenerate input (unterminated quotes,
+ * stray closers) marks at most its own remainder.
+ */
+export function plainWordSpans(command: string): PlainSpan[] {
+	const words: Array<{ start: number; end: number; word: Word }> = [];
+	const frames: Frame[] = [{
+		kind: "root",
+		word: null,
+		parentWord: null,
+		afterSeparator: true,
+		heredocs: [],
+	}];
+	const length = command.length;
+	let i = 0;
+
+	const frame = (): Frame => frames[frames.length - 1];
+	// SAFETY: Called only after all quote-frame branches have continued the loop.
+	const spanFrame = (): SpanFrame => frame() as SpanFrame;
+
+	// A word is rewritable only when nothing in it or around it quoted or
+	// escaped the text, and it carries no substitution structure itself.
+	const eligibleOf = (word: Word): boolean => {
+		if (word.sub) return false;
+		for (let w: Word | null = word; w; w = w.parent) if (w.quoted) return false;
+		return word.boundary;
+	};
+
+	const markQuoted = (word: Word) => {
+		word.quoted = true;
+	};
+
+	const endWord = (f: SpanFrame, end: number) => {
+		if (f.word) {
+			words.push({ start: f.word.start, end, word: f.word });
+			f.word = null;
+		}
+	};
+
+	const startWord = (f: SpanFrame, at: number) => {
+		const word: Word = { start: at, boundary: f.afterSeparator, quoted: false, sub: false, parent: f.parentWord };
+		f.word = word;
+	};
+
+	// Consume this frame's pending heredoc bodies from the cursor (just past
+	// the newline that ends the header line) to each delimiter line.
+	const consumeHeredocBodies = (f: SpanFrame) => {
+		for (const heredoc of f.heredocs) {
+			while (i < length) {
+				let lineEnd = command.indexOf("\n", i);
+				if (lineEnd === -1) lineEnd = length;
+				const line = heredoc.stripTabs
+					? command.slice(i, lineEnd).replace(/^\t+/, "")
+					: command.slice(i, lineEnd);
+				i = lineEnd + 1;
+				if (line === heredoc.delimiter) break;
+			}
+		}
+		f.heredocs = [];
+	};
+
+	while (i < length) {
+		const f = frame();
+		const ch = command[i];
+
+		if (f.kind === "sq") {
+			if (ch === "'") frames.pop();
+			i++;
+			continue;
+		}
+		if (f.kind === "ansi") {
+			// Backslash escapes stay inside ANSI-C text, so \' does not close it.
+			if (ch === "\\") {
+				i += 2;
+				continue;
+			}
+			if (ch === "'") frames.pop();
+			i++;
+			continue;
+		}
+		if (f.kind === "dq" || f.kind === "loc") {
+			if (ch === "\\") {
+				i += 2;
+				continue;
+			}
+			if (ch === '"') {
+				frames.pop();
+				i++;
+				continue;
+			}
+			if (ch === "$" && command[i + 1] === "(") {
+				frames.push({ kind: "group", word: null, parentWord: f.word ?? f.parentWord, afterSeparator: true, heredocs: [] });
+				i += 2;
+				continue;
+			}
+			if (ch === "$" && command[i + 1] === "{") {
+				frames.push({ kind: "param", word: f.word, parentWord: f.parentWord });
+				i += 2;
+				continue;
+			}
+			if (ch === "`") {
+				frames.push({ kind: "tick", word: null, parentWord: f.word ?? f.parentWord, afterSeparator: true, heredocs: [] });
+				i++;
+				continue;
+			}
+			i++;
+			continue;
+		}
+		if (f.kind === "param") {
+			if (ch === "}") {
+				frames.pop();
+				i++;
+				continue;
+			}
+			if (ch === "'") {
+				if (f.word) markQuoted(f.word);
+				frames.push({ kind: "sq", word: f.word, parentWord: f.parentWord });
+				i++;
+				continue;
+			}
+			if (ch === '"') {
+				if (f.word) markQuoted(f.word);
+				frames.push({ kind: "dq", word: f.word, parentWord: f.parentWord });
+				i++;
+				continue;
+			}
+			if (ch === "$" && command[i + 1] === "(") {
+				frames.push({ kind: "group", word: null, parentWord: f.word ?? f.parentWord, afterSeparator: true, heredocs: [] });
+				i += 2;
+				continue;
+			}
+			if (ch === "$" && command[i + 1] === "{") {
+				frames.push({ kind: "param", word: f.word, parentWord: f.parentWord });
+				i += 2;
+				continue;
+			}
+			if (ch === "\\") {
+				i += 2;
+				continue;
+			}
+			i++;
+			continue;
+		}
+
+		// Command text: root, group, or backtick region.
+		const sf = spanFrame();
+		if (f.kind === "tick") {
+			if (ch === "`") {
+				endWord(sf, i);
+				frames.pop();
+				i++;
+				continue;
+			}
+			if (ch === ")") {
+				// Unbalanced inside a backtick region: it breaks the word like
+				// an operator, but closes nothing and never starts a new word.
+				endWord(sf, i);
+				sf.afterSeparator = false;
+				i++;
+				continue;
+			}
+		} else if (ch === ")") {
+			endWord(sf, i);
+			if (f.kind === "group") {
+				frames.pop();
+				// Heredocs pending here still start at the enclosing command
+				// frame's next newline.
+				const pending = sf.heredocs;
+				if (pending.length > 0) {
+					sf.heredocs = [];
+					for (let k = frames.length - 1; k >= 0; k--) {
+						const outer = frames[k];
+						if (isSpanFrame(outer)) {
+							const room = Math.max(0, 4 - outer.heredocs.length);
+							outer.heredocs.push(...pending.splice(0, room));
+							if (pending.length === 0) break;
+						}
+					}
+				}
+				if (isSpanFrame(frame())) spanFrame().afterSeparator = false;
+			} else {
+				// An unbalanced closer is word-breaking but pops nothing.
+				sf.afterSeparator = false;
+			}
+			i++;
+			continue;
+		}
+
+		if (ch === "'" || ch === '"') {
+			if (sf.word === null) startWord(sf, i);
+			markQuoted(sf.word);
+			frames.push({ kind: ch === "'" ? "sq" : "dq", word: sf.word, parentWord: sf.parentWord });
+			i++;
+			continue;
+		}
+		if (ch === "$") {
+			const next = command[i + 1];
+			if (next === "'" || next === '"') {
+				if (sf.word === null) startWord(sf, i);
+				markQuoted(sf.word);
+				frames.push({ kind: next === "'" ? "ansi" : "loc", word: sf.word, parentWord: sf.parentWord });
+				i += 2;
+				continue;
+			}
+			if (next === "{" || next === "(") {
+				// A substitution or parameter expansion is structure, not
+				// quoting: the enclosing word stays open around it and its
+				// contents inherit only actual quoting. The word itself is
+				// not plain anymore, so no token can rewrite around the
+				// region.
+				if (sf.word === null) startWord(sf, i);
+				sf.word.sub = true;
+				if (next === "{") frames.push({ kind: "param", word: sf.word, parentWord: sf.parentWord });
+				else frames.push({ kind: "group", word: null, parentWord: sf.word, afterSeparator: true, heredocs: [] });
+				sf.afterSeparator = false;
+				i += 2;
+				continue;
+			}
+			if (sf.word === null) startWord(sf, i);
+			i++;
+			continue;
+		}
+		if (ch === "`") {
+			// Like a substitution: structure inside the word, not a quote.
+			if (sf.word === null) startWord(sf, i);
+			sf.word.sub = true;
+			frames.push({ kind: "tick", word: null, parentWord: sf.word, afterSeparator: true, heredocs: [] });
+			sf.afterSeparator = false;
+			i++;
+			continue;
+		}
+		if (ch === "(") {
+			endWord(sf, i);
+			frames.push({ kind: "group", word: null, parentWord: sf.parentWord, afterSeparator: true, heredocs: [] });
+			sf.afterSeparator = false;
+			i++;
+			continue;
+		}
+		// A comment starts only where a new word may start; `x\ #` stays a word.
+		if (ch === "#" && sf.word === null && sf.afterSeparator) {
+			const end = command.indexOf("\n", i);
+			i = end === -1 ? length : end;
+			continue;
+		}
+		if (ch === "\n") {
+			endWord(sf, i);
+			i++;
+			if (sf.heredocs.length > 0) consumeHeredocBodies(sf);
+			sf.afterSeparator = true;
+			continue;
+		}
+		if (ch === "<") {
+			endWord(sf, i);
+			if (command[i + 1] === "<" && command[i + 2] === "<") {
+				// A here-string is a word: skip the operator and let the
+				// operand scan as ordinary word text.
+				i += 3;
+				sf.afterSeparator = true;
+				continue;
+			}
+			if (command[i + 1] === "<") {
+				// Heredoc: remember the delimiter as a quote-aware word bounded
+				// by operators; the body is data consumed at the boundary
+				// newline. The header line keeps scanning (it can carry joins
+				// and more commands).
+				i += 2;
+				const stripTabs = command[i] === "-";
+				if (stripTabs) i++;
+				while (i < length && /[ \t]/.test(command[i])) i++;
+				let delimiter = "";
+				while (i < length) {
+					const c = command[i];
+					if (c === "'" || c === '"') {
+						i++;
+						while (i < length && command[i] !== c) {
+							delimiter += command[i];
+							i++;
+						}
+						i++;
+						continue;
+					}
+					if (c === "\\") {
+						delimiter += command[i + 1] ?? "";
+						i += 2;
+						continue;
+					}
+					if (DELIMITER_STOP.test(c) || /\s/.test(c)) break;
+					delimiter += c;
+					i++;
+				}
+				if (sf.heredocs.length < 4) sf.heredocs.push({ delimiter, stripTabs });
+				sf.afterSeparator = true;
+				continue;
+			}
+			i++;
+			sf.afterSeparator = true;
+			continue;
+		}
+		if (ch === ";" || ch === "&" || ch === "|" || ch === ">") {
+			endWord(sf, i);
+			i += command[i + 1] === ch || (ch === "|" && command[i + 1] === "&") ? 2 : 1;
+			sf.afterSeparator = true;
+			continue;
+		}
+		if (/\s/.test(ch)) {
+			endWord(sf, i);
+			i++;
+			sf.afterSeparator = true;
+			continue;
+		}
+		if (ch === "\\") {
+			if (command[i + 1] === "\n") {
+				// Line continuation: bash removes the pair before word
+				// splitting, so word and boundary state carry across it.
+				i += 2;
+				continue;
+			}
+			if (sf.word === null) startWord(sf, i);
+			markQuoted(sf.word);
+			i += 2;
+			continue;
+		}
+
+		// Plain word content.
+		if (sf.word === null) startWord(sf, i);
+		i++;
+	}
+	// Emit the words still open at end of input, innermost first.
+	for (let k = frames.length - 1; k >= 0; k--) {
+		const f = frames[k];
+		if (isSpanFrame(f)) endWord(f, length);
+	}
+	// Decide only after every enclosing word is complete: a late quote suffix
+	// must also protect words inside an earlier substitution.
+	return words.map(({ start, end, word }) => ({ start, end, eligible: eligibleOf(word) }));
+}
+
+/**
+ * Whether a rewrite token occupying `[start, end)` may be rewritten: it must
+ * cover one complete eligible word or its suffix after `=` (the sibling
+ * rewrite pass supports assignment and option values). A token that
+ * is another fragment of a longer word — a quoted prefix or suffix, an escape, a
+ * substitution, a line continuation — belongs to partly structured data and
+ * must pass through unrevised.
+ */
+export function isRewritableToken(command: string, spans: PlainSpan[], start: number, end: number): boolean {
+	return spans.some((span) => span.eligible && span.end === end &&
+		(span.start === start || (span.start < start && command[start - 1] === "=")));
+}

@@ -4,7 +4,7 @@ import { Container, Spacer } from "@earendil-works/pi-tui";
 import { existsSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { registerAgentSkillsPayloadReassertion, registerAgentSkillsPrompt } from "./agent-skills-prompt";
-import { commandBaseLookup } from "./command-bases";
+import { commandBaseLookup, isRewritableToken, plainWordSpans } from "./command-bases";
 import { registerPiDocsRequestStrip } from "./pi-docs";
 import { createSkillCatalog, cwdPathExists, skillDocument, substitutePiPathVars } from "./skill-catalog";
 import { createSkillResidency } from "./skill-residency";
@@ -503,17 +503,28 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		originalThinking = undefined;
 	}
 
+	/** Gate for one regex match: may this token span be rewritten at all? */
+	function rewritableTokenCheck(command: string): (start: number, end: number) => boolean {
+		const spans = plainWordSpans(command);
+		return (start: number, end: number) => isRewritableToken(command, spans, start, end);
+	}
+
 	function rewriteCommand(command: string, cwd: string): string {
 		let rewritten = substitutePiPathVars(command, cwd, residency.activeSkill);
 		// A `cd <dir> && ...` prefix already resolves its relative tokens: judge
 		// them against the directory the command itself enters, not the session
 		// cwd, so correct commands are not blocked (src/command-bases.ts).
 		let baseAt = commandBaseLookup(rewritten, cwd);
+		// Quoted or partly quoted shell words, command substitutions inside double
+		// quotes, comments, and heredoc bodies are data, not path invocations:
+		// only plain unquoted tokens are rewritten (src/command-bases.ts).
+		let tokenAllowed = rewritableTokenCheck(rewritten);
 
 		// Fix sibling-skill references commonly used by composite skills, e.g.
 		// ../exa/scripts/exa.sh from deep-research.
 		const beforeSiblingPass = rewritten;
 		rewritten = rewritten.replace(/(^|[\s"'(=;|&])\.\.\/([a-z0-9-]+)\/([^\s"'`;|&<>)]*)/g, (match, prefix: string, skillName: string, rest: string, offset: number) => {
+			if (!tokenAllowed(offset + prefix.length, offset + match.length)) return match;
 			const originalRelPath = `../${skillName}/${rest}`;
 			if (cwdPathExists(baseAt(offset + prefix.length), originalRelPath)) return match;
 			const skill = catalog.skills.get(skillName);
@@ -521,13 +532,18 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 			const candidate = join(skill.baseDir, rest);
 			return existsSync(candidate) ? `${prefix}${maybeQuote(candidate, match)}` : match;
 		});
-		if (rewritten !== beforeSiblingPass) baseAt = commandBaseLookup(rewritten, cwd);
+		if (rewritten !== beforeSiblingPass) {
+			// A changed first pass shifts offsets: rebuild both views.
+			baseAt = commandBaseLookup(rewritten, cwd);
+			tokenAllowed = rewritableTokenCheck(rewritten);
+		}
 
 		// Resolve missing workspace paths against the active skill root.
 		// Existing workspace paths win collisions, and bare commands
 		// like git/bun/rg are untouched because they contain no slash.
 		const relativePathRegex = /(^|[\s\"'(=;|&])((?:\.\/)?[^\s\"'`;|&<>)]*\/[^\s\"'`;|&<>)]*)/g;
 		rewritten = rewritten.replace(relativePathRegex, (match, prefix: string, relPath: string, offset: number) => {
+			if (!tokenAllowed(offset + prefix.length, offset + match.length)) return match;
 			if (cwdPathExists(baseAt(offset + prefix.length), relPath)) return match;
 			const absolute = catalog.resolveRelativeResource(relPath, residency.activeSkill);
 			if (absolute) return `${prefix}${maybeQuote(absolute, match)}`;

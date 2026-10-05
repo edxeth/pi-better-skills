@@ -168,6 +168,31 @@ it.each(["loaded", "not loaded"])("resolves missing workspace resources when the
 	}
 });
 
+it("passes a quoted literal through untouched and still blocks the bare skill path", async () => {
+	const built = await fixture();
+	try {
+		built.faux.setResponses([
+			() => fauxAssistantMessage([fauxToolCall("bash", { command: `printf '%s' 'sed -n 1p references/guide.md' > quoted.txt` })]),
+			() => fauxAssistantMessage([fauxToolCall("read", { path: "quoted.txt" })]),
+			() => fauxAssistantMessage([fauxToolCall("bash", { command: "cat references/guide.md" })]),
+			built.reply,
+		]);
+		await built.session.prompt("Echo a literal into a file, read it back, then cat the skill reference.");
+		const results = built.session.messages.filter(message => message.role === "toolResult");
+		expect(results).toHaveLength(3);
+		// The quoted token is data: the command runs verbatim and the file
+		// carries the exact literal, with no skill path substituted inside quotes.
+		expect(results[0].isError).toBe(false);
+		expect(results[1].isError).toBe(false);
+		expect(textOf(results[1])).toBe("sed -n 1p references/guide.md");
+		// The bare unquoted token still resolves against the skill and blocks.
+		expect(results[2].isError).toBe(true);
+		expect(textOf(results[2])).toBe(`Blocked unresolved skill-relative resource path. Retry with the resolved command: cat ${join(built.skillDir, "references/guide.md")}`);
+	} finally {
+		built.cleanup();
+	}
+});
+
 it("keeps commands that cd into the skill root before relative use", async () => {
 	const built = await fixture();
 	try {
