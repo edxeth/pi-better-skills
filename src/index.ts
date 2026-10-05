@@ -4,6 +4,7 @@ import { Container, Spacer } from "@earendil-works/pi-tui";
 import { existsSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { registerAgentSkillsPayloadReassertion, registerAgentSkillsPrompt } from "./agent-skills-prompt";
+import { commandBaseLookup } from "./command-bases";
 import { registerPiDocsRequestStrip } from "./pi-docs";
 import { createSkillCatalog, cwdPathExists, skillDocument, substitutePiPathVars } from "./skill-catalog";
 import { createSkillResidency } from "./skill-residency";
@@ -504,24 +505,30 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 
 	function rewriteCommand(command: string, cwd: string): string {
 		let rewritten = substitutePiPathVars(command, cwd, residency.activeSkill);
+		// A `cd <dir> && ...` prefix already resolves its relative tokens: judge
+		// them against the directory the command itself enters, not the session
+		// cwd, so correct commands are not blocked (src/command-bases.ts).
+		let baseAt = commandBaseLookup(rewritten, cwd);
 
 		// Fix sibling-skill references commonly used by composite skills, e.g.
 		// ../exa/scripts/exa.sh from deep-research.
-		rewritten = rewritten.replace(/(^|[\s"'(=;|&])\.\.\/([a-z0-9-]+)\/([^\s"'`;|&<>)]*)/g, (match, prefix: string, skillName: string, rest: string) => {
+		const beforeSiblingPass = rewritten;
+		rewritten = rewritten.replace(/(^|[\s"'(=;|&])\.\.\/([a-z0-9-]+)\/([^\s"'`;|&<>)]*)/g, (match, prefix: string, skillName: string, rest: string, offset: number) => {
 			const originalRelPath = `../${skillName}/${rest}`;
-			if (cwdPathExists(cwd, originalRelPath)) return match;
+			if (cwdPathExists(baseAt(offset + prefix.length), originalRelPath)) return match;
 			const skill = catalog.skills.get(skillName);
 			if (!skill) return match;
 			const candidate = join(skill.baseDir, rest);
 			return existsSync(candidate) ? `${prefix}${maybeQuote(candidate, match)}` : match;
 		});
+		if (rewritten !== beforeSiblingPass) baseAt = commandBaseLookup(rewritten, cwd);
 
 		// Resolve missing workspace paths against the active skill root.
 		// Existing workspace paths win collisions, and bare commands
 		// like git/bun/rg are untouched because they contain no slash.
 		const relativePathRegex = /(^|[\s\"'(=;|&])((?:\.\/)?[^\s\"'`;|&<>)]*\/[^\s\"'`;|&<>)]*)/g;
-		rewritten = rewritten.replace(relativePathRegex, (match, prefix: string, relPath: string) => {
-			if (cwdPathExists(cwd, relPath)) return match;
+		rewritten = rewritten.replace(relativePathRegex, (match, prefix: string, relPath: string, offset: number) => {
+			if (cwdPathExists(baseAt(offset + prefix.length), relPath)) return match;
 			const absolute = catalog.resolveRelativeResource(relPath, residency.activeSkill);
 			if (absolute) return `${prefix}${maybeQuote(absolute, match)}`;
 			if (residency.activeSkill) return match;

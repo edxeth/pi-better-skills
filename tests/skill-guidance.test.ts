@@ -1,5 +1,5 @@
 import { expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -163,6 +163,88 @@ it.each(["loaded", "not loaded"])("resolves missing workspace resources when the
 		expect(textOf(read)).toBe("REFERENCE_OK\n");
 		expect(bash.isError).toBe(true);
 		expect(textOf(bash)).toBe(`Blocked unresolved skill-relative resource path. Retry with the resolved command: cat ${join(built.skillDir, "references/guide.md")}`);
+	} finally {
+		built.cleanup();
+	}
+});
+
+it("keeps commands that cd into the skill root before relative use", async () => {
+	const built = await fixture();
+	try {
+		built.faux.setResponses([
+			() => fauxAssistantMessage([fauxToolCall("read", { path: built.skillPath })]),
+			() => fauxAssistantMessage([fauxToolCall("bash", { command: `cd ${built.skillDir} && cat references/guide.md` })]),
+			() => fauxAssistantMessage([fauxToolCall("bash", { command: `cd ${built.cwd}/missing && cat references/guide.md` })]),
+			() => fauxAssistantMessage([fauxToolCall("bash", { command: `echo p && cd '${built.skillDir}' && cat references/guide.md` })]),
+			built.reply,
+		]);
+		await built.session.prompt("Read the skill, then use its reference from several directories.");
+		const results = built.session.messages.filter(message => message.role === "toolResult");
+		expect(results).toHaveLength(4);
+		// cd into the skill root makes the relative path resolvable as written.
+		expect(results[1].isError).toBe(false);
+		expect(textOf(results[1])).toBe("REFERENCE_OK\n");
+		// A cd target that does not exist keeps the session cwd, so the same
+		// relative token is still resolved and blocked.
+		expect(results[2].isError).toBe(true);
+		expect(textOf(results[2])).toBe(`Blocked unresolved skill-relative resource path. Retry with the resolved command: cd ${built.cwd}/missing && cat ${join(built.skillDir, "references/guide.md")}`);
+		expect(results[3].isError).toBe(false);
+		expect(textOf(results[3])).toBe("p\nREFERENCE_OK\n");
+	} finally {
+		built.cleanup();
+	}
+});
+
+it("blocks writes whose cd is conditionally skipped or backgrounded", async () => {
+	const built = await fixture();
+	try {
+		built.faux.setResponses([
+			() => fauxAssistantMessage([fauxToolCall("read", { path: built.skillPath })]),
+			() => fauxAssistantMessage([fauxToolCall("bash", { command: `true || cd ${built.skillDir}; printf X > references/guide.md` })]),
+			() => fauxAssistantMessage([fauxToolCall("bash", { command: `cd ${built.skillDir} && : & wait; printf X > references/guide.md` })]),
+			() => fauxAssistantMessage([fauxToolCall("bash", { command: `cd ${built.skillDir}&&cat references/guide.md` })]),
+			built.reply,
+		]);
+		await built.session.prompt("Read the skill, then write its reference from uncertain directories.");
+		const results = built.session.messages.filter(message => message.role === "toolResult");
+		expect(results).toHaveLength(4);
+		// A cd the shell may skip (|| branch) or run in a subshell (background
+		// list) cannot vouch for the relative token: the guard still resolves
+		// it against the skill and blocks the ambiguous write.
+		expect(results[1].isError).toBe(true);
+		expect(textOf(results[1])).toBe(`Blocked unresolved skill-relative resource path. Retry with the resolved command: true || cd ${built.skillDir}; printf X > ${join(built.skillDir, "references/guide.md")}`);
+		expect(results[2].isError).toBe(true);
+		expect(textOf(results[2])).toBe(`Blocked unresolved skill-relative resource path. Retry with the resolved command: cd ${built.skillDir} && : & wait; printf X > ${join(built.skillDir, "references/guide.md")}`);
+		// A compact separator still puts the lookup on the token side.
+		expect(results[3].isError).toBe(false);
+		expect(textOf(results[3])).toBe("REFERENCE_OK\n");
+	} finally {
+		built.cleanup();
+	}
+});
+
+it("runs a compact separator directly followed by a skill script", async () => {
+	const built = await fixture();
+	try {
+		mkdirSync(join(built.skillDir, "scripts"));
+		const script = join(built.skillDir, "scripts", "run.sh");
+		writeFileSync(script, "echo SKILL_OK");
+		chmodSync(script, 0o755);
+		built.faux.setResponses([
+			() => fauxAssistantMessage([fauxToolCall("read", { path: built.skillPath })]),
+			() => fauxAssistantMessage([fauxToolCall("bash", { command: `cd ${built.skillDir}&&scripts/run.sh` })]),
+			() => fauxAssistantMessage([fauxToolCall("bash", { command: `true || cd ${built.skillDir} && cat references/guide.md` })]),
+			built.reply,
+		]);
+		await built.session.prompt("Read the skill, then use its script and reference.");
+		const results = built.session.messages.filter(message => message.role === "toolResult");
+		expect(results).toHaveLength(3);
+		// The token directly after the separator is judged at its own offset.
+		expect(results[1].isError).toBe(false);
+		expect(textOf(results[1])).toBe("SKILL_OK\n");
+		// A cd the || branch may skip cannot vouch for the reference.
+		expect(results[2].isError).toBe(true);
+		expect(textOf(results[2])).toBe(`Blocked unresolved skill-relative resource path. Retry with the resolved command: true || cd ${built.skillDir} && cat ${join(built.skillDir, "references/guide.md")}`);
 	} finally {
 		built.cleanup();
 	}
