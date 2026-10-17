@@ -25,7 +25,7 @@ import { piDocsSkillFilePath, piDocsSkillDirPath } from "../src/pi-docs";
 /**
  * Real-Pi lifecycle tests for the pi-docs skill. Docs trimming must hold for
  * EVERY model request of a real session: the normal prompt, an idle-triggered
- * turn (which never fires before_agent_start), that turn's tool continuation,
+ * turn (which fires before_agent_start since pi 1.3.0), that turn's tool continuation,
  * and the next normal prompt. Only the model is mocked (pi fauxProvider);
  * extension loading, skill registration, the resource loader, the session
  * manager, and tool execution are the real Pi pipeline.
@@ -479,30 +479,25 @@ export default function (pi) {
 		delete process.env.PI_BETTER_SKILLS_NO_PI_DOCS;
 		const built = await buildSession(REAL_EXTENSION_LOADER, (agentDir) => {
 			// A second extension whose before_agent_start returns a whole system
-			// prompt. pi applies that forced projection AFTER context_with_system,
-			// but only on requests whose turn fires before_agent_start (normal
-			// prompts). This faux-level harness observes the pi-level request head:
-			// the override still replaces it verbatim, and this fixture's docs text
-			// is NOT the captured block, so even the payload stage
+			// prompt. pi applies that forced projection AFTER context_with_system on
+			// every run (since pi 1.3.0 that includes idle sendCustomMessage runs,
+			// which now fire before_agent_start, and the run's tool continuations
+			// keep the forced prompt). This faux-level harness observes the pi-level
+			// request head: the override replaces it verbatim, and this fixture's
+			// docs text is NOT the captured block, so even the payload stage
 			// (before_provider_request) must leave it byte-exact — the foreign
 			// negative case. Enforcement against the REAL captured block on forced
 			// turns is proven at the wire level in tests/pi-docs-payload-wire.test.ts,
-			// because the faux provider never fires before_provider_request. On idle
-			// turns and continuations, which skip before_agent_start, the per-request
-			// context strip still applies.
+			// because the faux provider never fires before_provider_request.
 			writeFileSync(join(agentDir, "extensions", "override.ts"), FULL_PROMPT_OVERRIDE_EXTENSION);
 		});
 		try {
 			await driveFourRequests(built);
 
 			expect(built.requests).toHaveLength(4);
-			// Normal prompts: the override replaces the pi-level head byte-exact.
-			expect(built.requests[0].systemPrompt).toBe(OVERRIDE_SYSTEM_PROMPT);
-			expect(built.requests[3].systemPrompt).toBe(OVERRIDE_SYSTEM_PROMPT);
-			// Idle turn and its tool continuation: no before_agent_start fired, so
-			// pi's own prompt state is shipped and the strip removes the docs block.
-			expect(built.requests[1].systemPrompt).not.toContain(DOCS_MARKER);
-			expect(built.requests[2].systemPrompt).not.toContain(DOCS_MARKER);
+			// Normal prompts, the idle-triggered turn, and its tool continuation: the
+			// override replaces the pi-level head byte-exact on all four requests.
+			for (const request of built.requests) expect(request.systemPrompt).toBe(OVERRIDE_SYSTEM_PROMPT);
 		} finally {
 			built.cleanup();
 			if (savedOptOut === undefined) delete process.env.PI_BETTER_SKILLS_NO_PI_DOCS;
@@ -532,7 +527,7 @@ export default function (pi) {
 			// freshly loaded extension instances that re-capture at discovery.
 			resumed = await resumeSession(built);
 			// Idle-first after resume: the first post-resume model request is an
-			// idle-triggered turn, which never fires before_agent_start.
+			// idle-triggered turn, which fires before_agent_start since pi 1.3.0.
 			resumed.faux.setResponses([
 				(context) => {
 					resumed.requests.push({

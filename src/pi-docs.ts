@@ -186,10 +186,11 @@ export type DiscoverPiDocsSkill = (
 // ---------------------------------------------------------------------------
 // Per-request strip (context_with_system)
 // ---------------------------------------------------------------------------
-// The before_agent_start strip is a request-local forced prompt: it never
-// reaches idle-triggered turns (sendCustomMessage with triggerTurn runs
-// _runAgentPrompt directly) and tool continuations fall back to the base
-// prompt, so the docs block returns mid-session. The context_with_system hook
+// A before_agent_start strip is a request-local forced prompt: pi before 1.3.0
+// never fired that hook for idle-triggered turns (sendCustomMessage with
+// triggerTurn), and tool continuations fell back to the base prompt, so the
+// docs block returned mid-session. The package still supports those pi
+// versions (peerDependencies). The context_with_system hook
 // runs on EVERY model request before provider conversion, on a transcript
 // clone, so removing the docs block there is per-request and touches nothing
 // persisted.

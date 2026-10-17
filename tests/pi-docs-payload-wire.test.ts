@@ -229,7 +229,8 @@ describe("pi-docs payload strip + agent_skills re-assertion (wire level)", () =>
 				requestCount: 3,
 			});
 			try {
-				// Normal prompt (forced), idle-triggered turn (not forced), normal prompt (forced).
+				// Normal prompt, idle-triggered turn, normal prompt: pi 1.3.0 fires
+				// before_agent_start for all three, so all three are forced.
 				await built.session.prompt("normal one");
 				await built.session.sendCustomMessage({ customType: "note", content: "idle ping", display: false }, { triggerTurn: true });
 				await built.session.waitForIdle();
@@ -243,10 +244,10 @@ describe("pi-docs payload strip + agent_skills re-assertion (wire level)", () =>
 					expect(content).not.toContain("<docs>");
 					expect(content).toContain("<agent_skills>");
 				}
-				// Forced turns carry the forcer suffix; the idle turn does not.
-				expect(leadingSystemContent(built.bodies[0])).toContain(TASK_SUFFIX);
-				expect(leadingSystemContent(built.bodies[1])).not.toContain(TASK_SUFFIX);
+				// Every turn carries the forcer suffix, idle-triggered turn included.
+				for (const body of built.bodies) expect(leadingSystemContent(body)).toContain(TASK_SUFFIX);
 				// Byte-stable system content across forced turns: cache parity.
+				expect(leadingSystemContent(built.bodies[1])).toBe(leadingSystemContent(built.bodies[0]));
 				expect(leadingSystemContent(built.bodies[2])).toBe(leadingSystemContent(built.bodies[0]));
 			} finally {
 				built.cleanup();

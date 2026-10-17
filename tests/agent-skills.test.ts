@@ -132,8 +132,9 @@ async function driveLifecycle(built: Fixture): Promise<void> {
 		record,
 	]);
 	await session.prompt("Read the fixture skill.");
-	// Idle-triggered turn: runs without before_agent_start, so only a
-	// request-time mechanism can carry the block here.
+	// Idle-triggered turn: pi 1.3.0 fires before_agent_start for it as for a
+	// prompt. No handler forces a prompt here, so the request-time section
+	// must carry the block.
 	await session.sendCustomMessage({ customType: "note", content: "idle ping", display: false }, { triggerTurn: true });
 	await session.waitForIdle();
 	await session.prompt("Continue.");
@@ -244,14 +245,12 @@ it("pi-level head still ships a forced whole prompt verbatim; wire-level re-asse
 		expect(built.requests).toHaveLength(1);
 		expect(getCurrentSystemPrompt(built.requests[0].messages)).toBe(FORCED_PROMPT);
 
-		// Idle-triggered turns skip before_agent_start entirely, so the
-		// request-time injection applies to them.
+		// Since pi 1.3.0 an idle-triggered turn fires before_agent_start too, so the
+		// forced prompt also replaces its head verbatim.
 		await built.session.sendCustomMessage({ customType: "note", content: "idle ping", display: false }, { triggerTurn: true });
 		await built.session.waitForIdle();
 		expect(built.requests).toHaveLength(2);
-		const idlePrompt = getCurrentSystemPrompt(built.requests[1].messages);
-		expect(idlePrompt.split(AGENT_SKILLS_TAG).length - 1).toBe(1);
-		expect(idlePrompt).toContain(ABSOLUTE_RULE);
+		expect(getCurrentSystemPrompt(built.requests[1].messages)).toBe(FORCED_PROMPT);
 	} finally {
 		built.cleanup();
 	}
