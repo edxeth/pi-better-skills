@@ -1,4 +1,4 @@
-import { type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
@@ -70,6 +70,35 @@ function firstLoadNote(bodyLine: number | undefined): string {
 	return `First load: complete body${frontmatter}. Read the file only for exact contents, e.g. to edit this skill.`;
 }
 
+type BranchMessage = Extract<SessionEntry, { type: "message" }>["message"];
+type ToolResultMessage = Extract<BranchMessage, { role: "toolResult" }>;
+
+/** Remember each tool call's input by call id, so its result can be read together with it. */
+function rememberToolCalls(calls: Map<string, Record<string, unknown>>, content: Extract<BranchMessage, { role: "assistant" }>["content"]): void {
+	for (const block of content) {
+		if (block.type === "toolCall") calls.set(block.id, block.arguments);
+	}
+}
+
+/** The messages after the branch's latest compaction (all of them when it has none). */
+function messagesSinceCompaction(branch: readonly SessionEntry[]): BranchMessage[] {
+	return branch
+		.slice(branch.map((entry) => entry.type).lastIndexOf("compaction") + 1)
+		.flatMap((entry) => (entry.type === "message" ? [entry.message] : []));
+}
+
+/**
+ * Every tool result on the branch after its latest compaction, in order, with
+ * the input of the call that produced it ({} when that call is not on the branch).
+ */
+function* toolResultsSinceCompaction(branch: readonly SessionEntry[]): Generator<{ result: ToolResultMessage; input: Record<string, unknown> }> {
+	const calls = new Map<string, Record<string, unknown>>();
+	for (const message of messagesSinceCompaction(branch)) {
+		if (message.role === "assistant") rememberToolCalls(calls, message.content);
+		else if (message.role === "toolResult") yield { result: message, input: calls.get(message.toolCallId) ?? {} };
+	}
+}
+
 export type SkillFirstRead = ReturnType<typeof createSkillFirstRead>;
 
 export function createSkillFirstRead(catalog: SkillCatalog) {
@@ -77,6 +106,13 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 	let loaded = new Set<string>();
 	/** First reads whose result has not arrived yet, by tool call id. */
 	let inFlight = new Map<string, SkillRecord>();
+	/**
+	 * The catalog gained or lost skills since `loaded` was last derived from the
+	 * branch. History names loads by catalog skill, and extension skills join
+	 * pi's loaded set only after discovery (after session_start and every
+	 * resources_discover handler), so history built earlier can miss them.
+	 */
+	let stale = false;
 
 	const keyOf = (skill: SkillRecord) => realpathOrResolve(skill.filePath);
 	const seen = (key: string) => loaded.has(key) || [...inFlight.values()].some((skill) => keyOf(skill) === key);
@@ -162,28 +198,39 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 		}
 	}
 
-	/** Rebuild from the active branch, counting only entries after its latest compaction. */
+	/** SKILL.md files (by real path) loaded on the active branch, counting only entries after its latest compaction. */
+	function loadedOnBranch(ctx: ExtensionContext): Set<string> {
+		const found = new Set<string>();
+		for (const { result, input } of toolResultsSinceCompaction(ctx.sessionManager.getBranch())) {
+			if (result.isError) continue;
+			const load = loadedSkill(result.toolName, input, contentText(result.content), ctx.cwd);
+			if (load) found.add(keyOf(load.skill));
+		}
+		return found;
+	}
+
+	/** Reset for a new session, compaction, or tree navigation: history comes from the branch alone and pending first reads are dropped. */
 	function rebuild(ctx: ExtensionContext): void {
 		inFlight = new Map();
-		loaded = new Set();
-		const branch = ctx.sessionManager.getBranch();
-		let start = 0;
-		branch.forEach((entry, index) => {
-			if (entry.type === "compaction") start = index + 1;
-		});
-		const calls = new Map<string, Record<string, unknown>>();
-		for (const entry of branch.slice(start)) {
-			if (entry.type !== "message") continue;
-			const message = entry.message;
-			if (message.role === "assistant") {
-				for (const block of message.content) {
-					if (block.type === "toolCall") calls.set(block.id, block.arguments);
-				}
-			} else if (message.role === "toolResult" && !message.isError) {
-				const load = loadedSkill(message.toolName, calls.get(message.toolCallId) ?? {}, contentText(message.content), ctx.cwd);
-				if (load) loaded.add(keyOf(load.skill));
-			}
-		}
+		loaded = loadedOnBranch(ctx);
+		stale = false;
+	}
+
+	/** The catalog's membership changed: the next `refreshIfStale` re-reads the branch. */
+	function invalidate(): void {
+		stale = true;
+	}
+
+	/**
+	 * Catalog-driven refresh: after the catalog changed, loads of skills it can
+	 * now name count. Keeps pending first reads and this run's loads that are
+	 * not persisted yet: the session itself did not change, only what the
+	 * catalog can name. Does nothing while history is current.
+	 */
+	function refreshIfStale(ctx: ExtensionContext): void {
+		if (!stale) return;
+		loaded = new Set([...loaded, ...loadedOnBranch(ctx)]);
+		stale = false;
 	}
 
 	/** A first `read` of a SKILL.md loses its line range; pi's cap is lifted in `completeResult`. */
@@ -244,5 +291,5 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 		inFlight = new Map();
 	}
 
-	return { rebuild, prepareRead, completeResult, settle, clear };
+	return { rebuild, invalidate, refreshIfStale, prepareRead, completeResult, settle, clear };
 }

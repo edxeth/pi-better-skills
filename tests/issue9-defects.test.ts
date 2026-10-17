@@ -2,8 +2,9 @@ import { describe, it, expect } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
-import { createEventBus, SessionManager } from "@earendil-works/pi-coding-agent";
-import { cliSkillsOnly } from "../src/index";
+import { createEventBus, SessionManager, type SlashCommandInfo } from "@earendil-works/pi-coding-agent";
+import { cliSkillPaths, cliSkillsOnly } from "../src/index";
+import { loadSkillCommands } from "./support/skill-commands";
 
 /**
  * Issue #9 regressions: three confirmed defects.
@@ -62,7 +63,12 @@ thinking: "low"
 Override skill body marker.
 `;
 
-function makeFakePi(cwd: string) {
+/** The skills pi itself would load for this invocation: --no-skills and --skill come from argv. */
+function loadSkillCommandsForArgv(cwd: string, argv: string[]): Promise<SlashCommandInfo[]> {
+	return loadSkillCommands(cwd, { noSkills: cliSkillsOnly(argv), additionalSkillPaths: cliSkillPaths(argv) });
+}
+
+function makeFakePi(cwd: string, commands: SlashCommandInfo[]) {
 	const handlers = new Map<string, Handler[]>();
 	const sessionManager = SessionManager.inMemory(cwd);
 	const ctx: FakeContext = {
@@ -84,6 +90,7 @@ function makeFakePi(cwd: string) {
 			handlers.set(event, [...(handlers.get(event) ?? []), handler]);
 		},
 		registerMessageRenderer: () => {},
+		getCommands: () => commands,
 		sendMessage: (message: { customType: string; content: string; display: boolean; details?: unknown }) => {
 			sessionManager.appendCustomMessageEntry(message.customType, message.content, message.display, message.details);
 		},
@@ -156,7 +163,7 @@ async function setupProject(files: Record<string, string>, { argv }: { argv?: st
 	process.env.PI_CODING_AGENT_DIR = agentDir;
 	process.env.HOME = homeDir;
 	const extension = (await import("../src/index")).default;
-	const { pi, ctx, calls, emit } = makeFakePi(root);
+	const { pi, ctx, calls, emit } = makeFakePi(root, await loadSkillCommandsForArgv(root, argv ?? process.argv));
 	(extension as (pi: unknown) => void)(pi);
 	await emit("session_start", {});
 	return {
@@ -226,6 +233,115 @@ describe("defect 3: model override completes before the tool_result handler retu
 		} finally {
 			project.cleanup();
 		}
+	});
+});
+
+describe("model override preconditions", () => {
+	it("warns and keeps the current model when the skill's model has no configured auth", async () => {
+		const project = await setupProject({ ".pi/skills/override-skill/SKILL.md": OVERRIDE_SKILL });
+		try {
+			const warnings: Array<[string, string]> = [];
+			// SAFETY: The fake context carries only what the override path reads; the UI half is added here.
+			const ctx = project.ctx as unknown as { hasUI: boolean; ui: { notify: (message: string, level: string) => void } };
+			ctx.hasUI = true;
+			ctx.ui = { notify: (message, level) => warnings.push([message, level]) };
+			project.ctx.modelRegistry.hasConfiguredAuth = () => false;
+
+			await project.emit("tool_result", readSkillEvent(join(project.root, ".pi/skills/override-skill/SKILL.md")));
+
+			expect(warnings).toEqual([["Skill wants model zai/glm-5.3 but auth is not configured", "warning"]]);
+			expect(project.calls).not.toContain("setModel:glm-5.3");
+		} finally {
+			project.cleanup();
+		}
+	});
+});
+
+describe("model override resolution", () => {
+	const skillWithModel = (model: string) =>
+		"---\nname: override-skill\ndescription: Override resolution fixture\nmodel: " + model + "\n---\n\nOverride skill body marker.\n";
+	const SKILL_FILE = ".pi/skills/override-skill/SKILL.md";
+	type Ui = { notify: (message: string, level: string) => void };
+
+	/** One session with this skill; the skill is read once and the request then ends, so any restore shows up in calls. */
+	async function loadThenFinish(model: string, prepare: (project: Awaited<ReturnType<typeof setupProject>>, warnings: Array<[string, string]>) => void) {
+		const project = await setupProject({ [SKILL_FILE]: skillWithModel(model) });
+		try {
+			const warnings: Array<[string, string]> = [];
+			prepare(project, warnings);
+			const skillPath = join(project.root, SKILL_FILE);
+			await project.emit("tool_result", toolResult("read", { path: skillPath }, [{ type: "text", text: skillWithModel(model) }]));
+			await project.emit("agent_end", {});
+			return { calls: [...project.calls], warnings };
+		} finally {
+			project.cleanup();
+		}
+	}
+	const withUi = (project: { ctx: unknown }, hasUI: boolean, warnings: Array<[string, string]>) => {
+		// SAFETY: The fake context carries only what the override path reads; the UI half is added here.
+		const ctx = project.ctx as { hasUI: boolean; ui: Ui };
+		ctx.hasUI = hasUI;
+		ctx.ui = { notify: (message, level) => warnings.push([message, level]) };
+	};
+
+	// README "Model naming": "Use provider/model-id format."
+	it("looks the model up by its provider and its id", async () => {
+		const lookups: Array<[string, string]> = [];
+		const { calls } = await loadThenFinish("zai/glm-5.3", (project) => {
+			project.ctx.modelRegistry.find = (provider, id) => {
+				lookups.push([provider, id]);
+				return { id, provider, contextWindow: 1_000_000 };
+			};
+		});
+
+		// The first lookup is the override's; the restore at agent_end looks up the original model.
+		expect(lookups[0]).toEqual(["zai", "glm-5.3"]);
+		expect(calls).toContain("setModel:glm-5.3");
+	});
+
+	it("skips a model that is not in provider/model-id form: nothing is looked up, switched, or restored", async () => {
+		const lookups: Array<[string, string]> = [];
+		const { calls, warnings } = await loadThenFinish("glm-5.3", (project, warnings) => {
+			withUi(project, true, warnings);
+			project.ctx.modelRegistry.find = (provider, id) => {
+				lookups.push([provider, id]);
+				return { id, provider, contextWindow: 1_000_000 };
+			};
+		});
+
+		expect(lookups).toEqual([]);
+		expect(calls).toEqual([]);
+		expect(warnings).toEqual([]);
+	});
+
+	// README "Model doesn't exist in registry: Skipped, no crash".
+	it("warns about a model missing from the registry when a UI exists, then neither switches nor restores", async () => {
+		const { calls, warnings } = await loadThenFinish("zai/glm-9", (project, warnings) => {
+			withUi(project, true, warnings);
+			project.ctx.modelRegistry.find = () => undefined as never;
+		});
+
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]![1]).toBe("warning");
+		expect(warnings[0]![0]).toContain("zai/glm-9");
+		expect(calls).toEqual([]);
+	});
+
+	// pi docs/extensions.md: "use ctx.hasUI for interactions supported by interactive and RPC clients".
+	it("raises no notification without a UI, whether the model is missing or has no auth", async () => {
+		const missing = await loadThenFinish("zai/glm-9", (project, warnings) => {
+			withUi(project, false, warnings);
+			project.ctx.modelRegistry.find = () => undefined as never;
+		});
+		const noAuth = await loadThenFinish("zai/glm-5.3", (project, warnings) => {
+			withUi(project, false, warnings);
+			project.ctx.modelRegistry.hasConfiguredAuth = () => false;
+		});
+
+		expect(missing.warnings).toEqual([]);
+		expect(missing.calls).toEqual([]);
+		expect(noAuth.warnings).toEqual([]);
+		expect(noAuth.calls).toEqual([]);
 	});
 });
 
@@ -359,7 +475,7 @@ describe("defect 1: --no-skills stops non-CLI skills", () => {
 		process.env.HOME = homeDir;
 		try {
 			const extension = (await import("../src/index")).default;
-			const { pi, calls, emit } = makeFakePi(root);
+			const { pi, calls, emit } = makeFakePi(root, await loadSkillCommandsForArgv(root, process.argv));
 			(extension as (pi: unknown) => void)(pi);
 			await emit("session_start", {});
 			const blocks = deliveredBlocks(await emit("tool_result", readSkillEvent(skillPath)));

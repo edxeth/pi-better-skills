@@ -335,7 +335,12 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		// Catalog, residency, and delivery instances. The catalog change hook
 	// invalidates residency's reconciliation fast path; it is late-bound so
 	// both instances can be created here.
-	const catalog = createSkillCatalog({ onCatalogChange: () => residency.invalidate() });
+	const catalog = createSkillCatalog({
+		onCatalogChange: () => {
+			residency.invalidate();
+			firstRead.invalidate();
+		},
+	});
 	const residency = createSkillResidency(catalog);
 	const delivery = createSkillDelivery({ catalog, residency, applyOverrides: applySkillOverrides });
 	const firstRead = createSkillFirstRead(catalog);
@@ -351,6 +356,16 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 	let turnFlushed = false;
 
 	/**
+	 * Sync the catalog (cheap enough for every use point, and a no-op when
+	 * nothing changed), then fold in loads of skills it just gained. Runs at the
+	 * next turn start or tool call, before that tool runs. Pending first reads survive.
+	 */
+	function refreshFirstReadIfStale(ctx: ExtensionContext): void {
+		catalog.syncFromPi();
+		firstRead.refreshIfStale(ctx);
+	}
+
+	/**
 	 * Public API delivery. Idle: Pi appends the message at once and starts no
 	 * turn. Streaming: the batch waits for turn_end, so a parallel sibling tool
 	 * that returns the same SKILL.md cannot add a second body behind a queued one.
@@ -359,6 +374,7 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 	function deliverRequestedSkills(names: string[]): SkillDeliveryOutcome[] {
 		const ctx = apiContext;
 		if (!ctx || (turnFlushed && !ctx.isIdle())) return names.map((name) => ({ name, status: "unknown" }));
+		catalog.syncFromPi();
 		residency.reconcile(ctx);
 		const outcomes: SkillDeliveryOutcome[] = [];
 		const staged = residency.stagedNames;
@@ -397,7 +413,14 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		if (skills.length > 0) pi.sendMessage(inlineSkillMessage(skills), { triggerTurn: false });
 	}
 
-	registerSkillApi(pi, () => catalog.skillList, deliverRequestedSkills);
+	registerSkillApi(
+		pi,
+		() => {
+			catalog.syncFromPi();
+			return catalog.skillList;
+		},
+		deliverRequestedSkills,
+	);
 
 		
 
@@ -563,18 +586,21 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 
 	pi.on("session_start", async (_event, ctx) => {
 		sessionInitialized = true;
+		catalog.connect(() => pi.getCommands());
 		apiContext = ctx;
 		pendingApiSkills = [];
 		residency.clear();
-		await catalog.bootstrap(ctx.cwd, ctx.isProjectTrusted());
+		catalog.syncFromPi();
 		residency.reconcile(ctx);
 		firstRead.rebuild(ctx);
-		if (ctx.hasUI) setupSkillAutocomplete(ctx, () => catalog.skillList);
+		// Ghost text renders from the cache; the popup request refreshes it.
+		if (ctx.hasUI) setupSkillAutocomplete(ctx, () => catalog.skillList, catalog.syncFromPi);
 	});
 
 	pi.on("session_compact", async (_event, ctx) => {
 		// Rebuild from the active branch: retained recent messages may still contain
 		// a body, while summarized messages no longer do.
+		catalog.syncFromPi();
 		residency.reconcile(ctx, true);
 		// Compaction starts a new session for first-load completeness.
 		firstRead.rebuild(ctx);
@@ -582,12 +608,14 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 
 	pi.on("session_tree", async (_event, ctx) => {
 		// Tree navigation can move away from a tool result that supplied a body.
+		catalog.syncFromPi();
 		residency.reconcile(ctx, true);
 		firstRead.rebuild(ctx);
 	});
 
 	pi.on("session_shutdown", async () => {
 		sessionInitialized = false;
+		catalog.disconnect();
 		apiContext = undefined;
 		pendingApiSkills = [];
 		residency.clear();
@@ -623,6 +651,10 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 	// the shared delivery plan so parents and referenced skills travel together.
 	pi.on("input", async (event, ctx) => {
 		if (event.source === "extension") return; // don't rewrite extension-injected text
+		// The first message can name a skill that only an extension's resources_discover added.
+		// Residency must see extension skills too before references are expanded against it.
+		catalog.syncFromPi();
+		residency.reconcile(ctx);
 		const result = extractInlineSkillDisplays(
 			event.text,
 			(name) => catalog.skills.get(name),
@@ -671,18 +703,23 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 	// built from pi's own prompt (agent-skills-prompt.ts reassertAgentSkillsSection).
 	registerAgentSkillsPayloadReassertion(pi);
 	pi.on("resources_discover", async (_event, ctx) => {
-		await catalog.bootstrap(ctx.cwd, ctx.isProjectTrusted());
+		// Skills returned here (including pi-docs) become visible only after every
+		// handler returns; the next use point syncs the catalog.
 		return discoverPiDocsSkill(ctx.getSystemPrompt());
 	});
 
-	pi.on("before_agent_start", async (event, ctx) => {
-		const loaded = Array.isArray(event.systemPromptOptions?.skills) ? event.systemPromptOptions.skills : undefined;
-		catalog.mergeLoaded(loaded);
+	// pi builds systemPromptOptions.skills from the same loaded set getCommands()
+	// projects, so syncing the catalog replaces merging that list.
+	pi.on("before_agent_start", async (_event, ctx) => {
+		refreshFirstReadIfStale(ctx);
 		if (sessionInitialized) residency.reconcile(ctx);
 	});
 
 	pi.on("tool_call", async (event, ctx) => {
 		const input = event.input as Record<string, unknown>;
+		// A run can span discovery (startup turns), and pi before 1.3.0 skipped
+		// before_agent_start for idle-triggered turns: catch up before this tool runs.
+		refreshFirstReadIfStale(ctx);
 
 		if (event.toolName === "bash" && typeof input.command === "string") {
 			const original = input.command;
@@ -737,6 +774,8 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 	});
 
 	pi.on("tool_result", async (event, ctx) => {
+		// Discovery can complete while the tool ran: result handling must see the skills pi has now.
+		refreshFirstReadIfStale(ctx);
 		if (sessionInitialized) residency.reconcile(ctx);
 		if (event.isError) {
 			residency.releaseToolCall(event.toolCallId);

@@ -17,7 +17,20 @@ export type SkillAutocompleteSkill = {
 
 const GHOST_STYLE = "\x1b[2;38;5;244m";
 const RESET = "\x1b[0m";
-const CURSOR_BLOCK = "\x1b[7m \x1b[0m";
+
+/**
+ * How pi-tui draws the end-of-line cursor cell. Current versions wrap the cell
+ * in zero-width APC markers that the TUI later resolves to reverse video; older
+ * versions emit the reverse-video escape directly. `cell` draws one character
+ * as the cursor in the same format.
+ */
+const CURSOR_FORMATS: ReadonlyArray<{ block: string; cell: (char: string) => string }> = [
+	{
+		block: "\x1b_pi:fc\x07 \x1b_pi:/fc\x07",
+		cell: (char) => `\x1b_pi:fc\x07${char}\x1b_pi:/fc\x07`,
+	},
+	{ block: "\x1b[7m \x1b[0m", cell: (char) => `\x1b[7m${char}\x1b[0m` },
+];
 
 type SlashToken = {
 	prefix: string;
@@ -137,14 +150,16 @@ class SkillGhostEditor extends CustomEditor {
 		if (!hit || hit.ghostText.length === 0) return result;
 
 		// ponytail: splices ghost text into pi's end-of-line cursor block
-		// (CURSOR_MARKER + highlighted space). Coupled to pi-tui's render format;
-		// any mismatch fails safe (no ghost, editor stays correct).
+		// (CURSOR_MARKER + highlighted space). Coupled to pi-tui's render format
+		// (CURSOR_FORMATS); any mismatch fails safe (no ghost, editor stays correct).
 		const cursorLineIdx = result.findIndex((line) => line.includes(CURSOR_MARKER));
 		if (cursorLineIdx === -1) return result;
 		const line = result[cursorLineIdx];
-		const blockIdx = line.indexOf(CURSOR_BLOCK, line.indexOf(CURSOR_MARKER) + CURSOR_MARKER.length);
-		if (blockIdx === -1) return result;
-		const afterBlock = blockIdx + CURSOR_BLOCK.length;
+		const searchFrom = line.indexOf(CURSOR_MARKER) + CURSOR_MARKER.length;
+		const format = CURSOR_FORMATS.find(({ block }) => line.indexOf(block, searchFrom) !== -1);
+		if (!format) return result;
+		const blockIdx = line.indexOf(format.block, searchFrom);
+		const afterBlock = blockIdx + format.block.length;
 		let trailing = 0;
 		for (let i = line.length - 1; i >= afterBlock && line[i] === " "; i--) trailing++;
 		// ghostText is an ASCII skill slug: 1 char = 1 column, no width utils needed.
@@ -154,7 +169,7 @@ class SkillGhostEditor extends CustomEditor {
 		const rest = shown.slice(1);
 		result[cursorLineIdx] =
 			line.slice(0, blockIdx) +
-			`\x1b[7m${first}\x1b[0m` +
+			format.cell(first) +
 			(rest ? `${GHOST_STYLE}${rest}${RESET}` : "") +
 			" ".repeat(trailing - rest.length);
 		return result;
@@ -199,12 +214,22 @@ class SkillGhostEditor extends CustomEditor {
 	}
 }
 
-export function setupSkillAutocomplete(ctx: ExtensionContext, getSkills: () => SkillAutocompleteSkill[]): void {
+/**
+ * `getSkills` reads the catalog cache; the ghost editor's render path uses it
+ * alone. `refreshSkills` brings that cache up to date and runs only when the
+ * popup request finds a skill slash token, so ordinary typing costs nothing.
+ */
+export function setupSkillAutocomplete(
+	ctx: ExtensionContext,
+	getSkills: () => SkillAutocompleteSkill[],
+	refreshSkills: () => void,
+): void {
 	ctx.ui.addAutocompleteProvider((current): AutocompleteProvider => ({
 		async getSuggestions(lines, cursorLine, cursorCol, options): Promise<AutocompleteSuggestions | null> {
 			const currentLine = lines[cursorLine] ?? "";
 			const hit = slashTokenAtCursor(currentLine, cursorCol, cursorLine !== 0);
 			if (!hit) return current.getSuggestions(lines, cursorLine, cursorCol, options);
+			refreshSkills();
 			const items = skillSuggestions(hit.query, getSkills());
 			if (items.length === 0) return current.getSuggestions(lines, cursorLine, cursorCol, options);
 			return { items, prefix: hit.prefix };

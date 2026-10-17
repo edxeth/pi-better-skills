@@ -1,4 +1,4 @@
-import { describe, it, expect } from "bun:test";
+import { afterAll, beforeAll, describe, it, expect } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -103,5 +103,58 @@ describe("skillDocument glob extraction", () => {
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
+	});
+});
+
+describe("skillDocument frontmatter normalization", () => {
+	let root: string;
+	let count = 0;
+	beforeAll(() => {
+		root = mkdtempSync(join(tmpdir(), "pi-better-skills-frontmatter-"));
+	});
+	afterAll(() => {
+		rmSync(root, { recursive: true, force: true });
+	});
+
+	/** A fresh SKILL.md holding exactly these frontmatter lines (one file per call, so the mtime cache never serves another test's parse). */
+	function parse(frontmatter: string[]) {
+		const dir = join(root, "skill-" + ++count);
+		mkdirSync(dir, { recursive: true });
+		const path = join(dir, "SKILL.md");
+		writeFileSync(path, ["---", ...frontmatter, "---", "", "Body.", ""].join("\n"));
+		const doc = skillDocument(path);
+		// A parse failure would make every "absent" assertion below pass for the wrong reason.
+		expect(doc).toBeDefined();
+		return doc!;
+	}
+
+	// SkillDocument.globs is string[] and hasGlobs() means "non-empty globs configured": entries that are
+	// not patterns never become globs, and a skill left with none has no globs at all.
+	it("keeps only non-empty string patterns of a glob list, including one-character patterns", () => {
+		expect(parse(["name: a", 'globs: ["", 5, ["nested"], "*", "**/*.x"]']).globs).toEqual(["*", "**/*.x"]);
+	});
+
+	it("has no globs when no list entry is a usable pattern", () => {
+		for (const globs of ['globs: [""]', "globs: [5, true]", "globs: []"]) {
+			expect(parse(["name: a", globs]).globs).toBeUndefined();
+		}
+	});
+
+	it("reads a one-character string glob and ignores an empty one", () => {
+		expect(parse(["name: a", 'globs: "*"']).globs).toEqual(["*"]);
+		expect(parse(["name: a", 'globs: ""']).globs).toBeUndefined();
+	});
+
+	// README "Model and thinking overrides": both fields are optional; omitting one leaves it unchanged.
+	it("treats blank text fields as absent and trims the rest", () => {
+		const blank = parse(['model: "   "', 'thinking: " "', 'name: "  "', 'description: "\t"']);
+		expect(blank.model).toBeUndefined();
+		expect(blank.thinking).toBeUndefined();
+		expect(blank.name).toBeUndefined();
+		expect(blank.description).toBeUndefined();
+
+		const padded = parse(['model: "  zai/glm-5.3  "', 'thinking: " low "']);
+		expect(padded.model).toBe("zai/glm-5.3");
+		expect(padded.thinking).toBe("low");
 	});
 });

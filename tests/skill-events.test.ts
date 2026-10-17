@@ -9,6 +9,7 @@ import {
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxProviderHandle, type TranscriptContext } from "@earendil-works/pi-ai";
 import type { AutocompleteProvider } from "@earendil-works/pi-tui";
 import extension from "../src/index";
+import { projectSkillCommands } from "./support/skill-commands";
 import {
 	SKILL_API_CHANNEL, type SkillApiDeliverReply, type SkillApiProbeReply, type SkillApiSuggestReply,
 } from "../src/skill-events";
@@ -63,6 +64,7 @@ function fakePi(root: string, events = createEventBus()) {
 		events,
 		on: (name: string, handler: (event: unknown, ctx: unknown) => Promise<unknown>) => handlers.set(name, [...(handlers.get(name) ?? []), handler]),
 		registerMessageRenderer: () => {},
+		getCommands: () => projectSkillCommands(root),
 		sendMessage: (message: { content: string; details: { skills: Array<{ name: string }> } }, options: unknown) => {
 			sent.push({ ...message, options });
 			// Like pi's idle sendCustomMessage path: the entry is appended before sendMessage returns.
@@ -123,6 +125,99 @@ test("delivery before session_start reports every name unknown and sends nothing
 		expect(pi.sent).toHaveLength(0);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("the API never reads pi's commands outside the session lifetime", async () => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "pbs-lifetime-")));
+	try {
+		writeSkill(root, "child", CHILD);
+		const pi = fakePi(root);
+		// Pi's action methods throw before session_start and on a stale instance after shutdown.
+		const liveGetCommands = pi.api.getCommands;
+		let reads = 0;
+		pi.api.getCommands = () => {
+			reads++;
+			throw new Error("Extension runtime not initialized");
+		};
+		extension(pi.api as never);
+		expect(pi.request("suggest", { query: "" })).toEqual({ version: 1, operation: "suggest", items: [] });
+		expect(pi.request("deliver", { names: ["child"] })).toEqual({ version: 1, operation: "deliver", outcomes: [{ name: "child", status: "unknown" }] });
+		expect(reads).toBe(0);
+
+		pi.api.getCommands = liveGetCommands;
+		await pi.start();
+		expect(pi.request("suggest", { query: "" })).toEqual({ version: 1, operation: "suggest", items: [{ value: "skill:child", label: "skill:child" }] });
+
+		pi.api.getCommands = () => {
+			reads++;
+			throw new Error("This extension ctx is stale after session replacement or reload.");
+		};
+		await pi.emit("session_shutdown");
+		expect(() => pi.request("suggest", { query: "" })).not.toThrow();
+		expect(pi.request("deliver", { names: ["child"] })).toEqual({ version: 1, operation: "deliver", outcomes: [{ name: "child", status: "unknown" }] });
+		expect(reads).toBe(0);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("lifecycle handlers leave the session alone before session_start and after session_shutdown", async () => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "pbs-outside-session-")));
+	try {
+		writeSkill(root, "child", CHILD);
+		const pi = fakePi(root);
+		extension(pi.api as never);
+		// Pi's ctx is unusable outside the session (stale after shutdown): count every look at the branch.
+		let branchReads = 0;
+		const getBranch = pi.sessionManager.getBranch.bind(pi.sessionManager);
+		pi.sessionManager.getBranch = () => {
+			branchReads++;
+			return getBranch();
+		};
+		const outsideSession = async () => {
+			for (const name of ["before_agent_start", "turn_end", "agent_end"]) await pi.emit(name);
+			await pi.emit("tool_result", { toolName: "read", toolCallId: "outside", input: {}, content: [], isError: false });
+			await pi.emit("tool_call", { toolName: "read", toolCallId: "outside", input: {} });
+		};
+
+		await outsideSession();
+		expect(branchReads).toBe(0);
+
+		await pi.start();
+		expect(branchReads).toBeGreaterThan(0);
+		const inSession = branchReads;
+		await pi.emit("session_shutdown");
+
+		await outsideSession();
+		expect(branchReads).toBe(inSession);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("delivering a skill whose file pi still lists but can no longer be read reports it unknown", async () => {
+	for (const damage of ["deleted", "invalid-yaml"] as const) {
+		const root = realpathSync(mkdtempSync(join(tmpdir(), "pbs-unreadable-")));
+		try {
+			const childPath = writeSkill(root, "child", CHILD);
+			const pi = fakePi(root);
+			// pi keeps the skill list it loaded until a reload, whatever happens to the files afterwards.
+			const loaded = projectSkillCommands(root);
+			pi.api.getCommands = () => loaded;
+			extension(pi.api as never);
+			await pi.start();
+			if (damage === "deleted") rmSync(childPath);
+			else writeFileSync(childPath, "---\nname: child\nglobs: *.ts\n---\n\nChild instructions.\n");
+
+			expect({ damage, reply: pi.request("deliver", { names: ["child"] }) }).toEqual({
+				damage,
+				reply: { version: 1, operation: "deliver", outcomes: [{ name: "child", status: "unknown" }] },
+			});
+			expect(pi.sent).toHaveLength(0);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
 	}
 });
 

@@ -1,8 +1,11 @@
-import { describe, it, expect, afterEach } from "bun:test";
+import { describe, it, expect, afterEach, afterAll, beforeAll } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
-import { createEventBus, SessionManager, createBashTool, createReadTool } from "@earendil-works/pi-coding-agent";
+import { createEventBus, SessionManager, createBashTool, createReadTool, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { createSkillCatalog } from "../src/skill-catalog";
+import { createSkillFirstRead } from "../src/skill-first-read";
+import { loadSkillCommands } from "./support/skill-commands";
 
 /**
  * First-load completeness: the first time a SKILL.md is loaded in a session
@@ -82,6 +85,7 @@ async function setup(files: Record<string, string>, options: { sessionManager?: 
 		getSystemPrompt: () => "",
 	};
 	const thinkingCalls: string[] = [];
+	const commands = await loadSkillCommands(root);
 	const pi = {
 		events: createEventBus(),
 		on: (event: string, handler: Handler) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
@@ -90,7 +94,7 @@ async function setup(files: Record<string, string>, options: { sessionManager?: 
 		setModel: async () => true,
 		getThinkingLevel: () => "off",
 		setThinkingLevel: (level: string) => thinkingCalls.push(level),
-		getCommands: () => [],
+		getCommands: () => commands,
 	};
 	const extension = (await import("../src/index")).default;
 	(extension as (pi: unknown) => void)(pi);
@@ -295,6 +299,28 @@ describe("first SKILL.md read in a session", () => {
 
 		expect(retry.args).toEqual({ path });
 		expect(retry.text).toContain(END_MARKER);
+	});
+
+	it("leaves the result native when the skill file is gone by the time the result arrives", async () => {
+		const project = await setup({ [SKILL_REL]: longSkill("long-guide", 400) });
+		const path = join(project.root, SKILL_REL);
+		const call = await project.prepare("read", { path, offset: 1, limit: 20 });
+		rmSync(path);
+
+		const replaced = (await project.emit("tool_result", {
+			type: "tool_result",
+			toolName: "read",
+			toolCallId: call.id,
+			input: call.args,
+			content: [{ type: "text", text: "native result" }],
+			isError: false,
+		})) as { content?: Block[] } | undefined;
+
+		// Delivery still decorates the result; first-load completion adds no body and no range-free copy.
+		const text = textOf(replaced?.content ?? []);
+		expect(text).toContain("native result");
+		expect(text).not.toContain(END_MARKER);
+		expect(text).not.toContain("First load:");
 	});
 
 	it("does not count a first read that never produced a result", async () => {
@@ -748,5 +774,321 @@ describe(`${OPT_OUT_ENV}=1`, () => {
 		const read = await project.run("read", { path, offset: 1, limit: 30 });
 
 		expect(read.text).toContain(END_MARKER);
+	});
+});
+
+describe("first-load history rules", () => {
+	const TOOL_RESULT_ID = "hist-1";
+
+	/** A resumed session whose branch holds exactly what `build` appends, in front of a fresh extension instance. */
+	async function resumeWithHistory(build: (sessionManager: SessionManager, skillPath: string, raw: string) => void) {
+		const files = { [SKILL_REL]: longSkill("long-guide", 400) };
+		const original = await setup(files);
+		const skillPath = join(original.root, SKILL_REL);
+		const history = SessionManager.inMemory(original.root);
+		build(history, skillPath, readFileSync(skillPath, "utf-8"));
+		const resumed = await setup({}, { sessionManager: history, root: original.root });
+		return { resumed, skillPath };
+	}
+	const assistantCalling = (blocks: unknown[]) => ({ role: "assistant", content: blocks, timestamp: Date.now() }) as never;
+	const readCall = (path: string, extra: Record<string, unknown> = {}) => ({ type: "toolCall", id: TOOL_RESULT_ID, name: "read", arguments: { path, ...extra } });
+	const toolResult = (text: string, isError = false) =>
+		({ role: "toolResult", toolCallId: TOOL_RESULT_ID, toolName: "read", content: [{ type: "text", text }], isError, timestamp: Date.now() }) as never;
+
+	it("counts a successful ranged read in history even when its output is too short to recognize as file lines", async () => {
+		const { resumed, skillPath } = await resumeWithHistory((history, path) => {
+			history.appendMessage(assistantCalling([readCall(path, { offset: 300, limit: 1 })]));
+			history.appendMessage(toolResult("Step 295: follow rule number 295 of the long-guide guide."));
+		});
+
+		const again = await resumed.run("read", { path: skillPath, offset: 1, limit: 30 });
+
+		expect(again.args).toEqual({ path: skillPath, offset: 1, limit: 30 });
+		expect(again.text).not.toContain(END_MARKER);
+	});
+
+	// README: "A failed or blocked read does not count."
+	it("does not count a failed read in history", async () => {
+		const { resumed, skillPath } = await resumeWithHistory((history, path) => {
+			history.appendMessage(assistantCalling([readCall(path)]));
+			history.appendMessage(toolResult("EACCES: permission denied", true));
+		});
+
+		const again = await resumed.run("read", { path: skillPath, offset: 1, limit: 30 });
+
+		expect(again.args).toEqual({ path: skillPath });
+		expect(again.text).toContain(END_MARKER);
+	});
+
+	// A load is a tool result; a prompt that merely quotes the file is not one.
+	it("does not count a user message that quotes the whole file", async () => {
+		const { resumed, skillPath } = await resumeWithHistory((history, _path, raw) => {
+			history.appendMessage({ role: "user", content: raw, timestamp: Date.now() } as never);
+		});
+
+		const again = await resumed.run("read", { path: skillPath, offset: 1, limit: 30 });
+
+		expect(again.args).toEqual({ path: skillPath });
+		expect(again.text).toContain(END_MARKER);
+	});
+
+	// toolResultsSinceCompaction: a result's input is that of the toolCall block with its id.
+	it("takes a result's input only from a toolCall block, not from another block that carries the same id", async () => {
+		const { resumed, skillPath } = await resumeWithHistory((history, path) => {
+			history.appendMessage(assistantCalling([{ type: "text", text: "I will read it.", id: TOOL_RESULT_ID, arguments: { path } }]));
+			history.appendMessage(toolResult("some output"));
+		});
+
+		const again = await resumed.run("read", { path: skillPath, offset: 1, limit: 30 });
+
+		expect(again.args).toEqual({ path: skillPath });
+		expect(again.text).toContain(END_MARKER);
+	});
+
+	it("ignores a read result whose call named no path, in history and live", async () => {
+		const { resumed, skillPath } = await resumeWithHistory((history) => {
+			history.appendMessage(assistantCalling([{ type: "toolCall", id: TOOL_RESULT_ID, name: "read", arguments: {} }]));
+			history.appendMessage(toolResult("nothing"));
+		});
+		for (const input of [{}, { path: 42 }]) {
+			await resumed.emit("tool_result", {
+				type: "tool_result",
+				toolName: "read",
+				toolCallId: "call-without-path",
+				input,
+				content: [{ type: "text", text: "nothing" }],
+				isError: false,
+			});
+		}
+
+		const first = await resumed.run("read", { path: skillPath, offset: 1, limit: 30 });
+
+		expect(first.args).toEqual({ path: skillPath });
+		expect(first.text).toContain(END_MARKER);
+	});
+});
+
+describe("which tools make a first load", () => {
+	it("leaves the range of a non-read tool that names the skill file alone, and does not reserve a first read", async () => {
+		const project = await setup({ [SKILL_REL]: longSkill("long-guide", 400) });
+		const path = join(project.root, SKILL_REL);
+
+		const viewer = await project.prepare("view_file", { path, offset: 5, limit: 10 });
+		const read = await project.run("read", { path, offset: 1, limit: 30 });
+
+		expect(viewer.args).toEqual({ path, offset: 5, limit: 10 });
+		expect(read.args).toEqual({ path });
+		expect(read.text).toContain(END_MARKER);
+	});
+
+	// Module doc: later loads stay native "so the agent can page through a skill it is editing";
+	// an edit or a write of the file is not a load, even when its output echoes file lines.
+	for (const [toolName, input] of [
+		["edit", { path: SKILL_REL, oldText: "Step 1:", newText: "Step 1:" }],
+		["write", { path: SKILL_REL, content: "unused" }],
+	] as const) {
+		it("does not count " + toolName + " output that echoes the skill file as a load", async () => {
+			const project = await setup({ [SKILL_REL]: longSkill("long-guide", 400) });
+			const path = join(project.root, SKILL_REL);
+
+			const echoed = await project.run(toolName, { ...input }, { command: "sed -n '1,60p' " + SKILL_REL });
+			const read = await project.run("read", { path, offset: 1, limit: 30 });
+
+			expect(echoed.content.length).toBe(1);
+			expect(echoed.text).not.toContain("First load:");
+			expect(read.args).toEqual({ path });
+			expect(read.text).toContain(END_MARKER);
+		});
+	}
+
+	it("returns a short skill's first read once, with no appended copy", async () => {
+		const project = await setup({ [SKILL_REL]: longSkill("long-guide", 6) });
+		const path = join(project.root, SKILL_REL);
+
+		const first = await project.run("read", { path });
+
+		expect(countOf(first.text, END_MARKER)).toBe(1);
+		expect(first.text).not.toContain("First load:");
+	});
+});
+
+describe("tool-agnostic load attribution", () => {
+	const SHARED = ["Never push to main without review.", "Always run the full test suite first.", "Ask before deleting any branch."];
+	/** The skill ends with its own heading and then the lines every skill shares: a 4-line run here, a 3-line run in the other. */
+	const withSharedTail = (name: string) => longSkill(name, 40) + ["## " + name + " safety checklist", ...SHARED].join("\n") + "\n";
+
+	// Whichever skill the catalog lists first, the one whose lines the output shows longest is the one loaded.
+	for (const name of ["aaa-guide", "zzz-guide"]) {
+		it("attributes a shared-lines window to " + name + " when its own heading leads the run", async () => {
+			const project = await setup({
+				".pi/skills/aaa-guide/SKILL.md": withSharedTail("aaa-guide"),
+				".pi/skills/zzz-guide/SKILL.md": withSharedTail("zzz-guide"),
+			});
+
+			const first = await project.run("bash", { command: "tail -n 4 .pi/skills/" + name + "/SKILL.md" });
+
+			expect(first.content.length).toBe(2);
+			expect(first.content[1]!.text).toContain('<skill name="' + name + '"');
+		});
+	}
+
+	it("still recognizes a load when the catalog lists a skill whose file is gone or unparseable", async () => {
+		for (const damage of ["delete", "invalid-yaml"] as const) {
+			const project = await setup({
+				[SKILL_REL]: longSkill("long-guide", 400),
+				".pi/skills/broken/SKILL.md": longSkill("broken", 40),
+			});
+			const brokenPath = join(project.root, ".pi/skills/broken/SKILL.md");
+			// pi keeps its loaded list for the session, so the catalog still holds the skill.
+			if (damage === "delete") rmSync(brokenPath);
+			else writeFileSync(brokenPath, "---\nname: broken\nglobs: *.ts\n---\n\nBody.\n");
+
+			const first = await project.run("bash", { command: "sed -n '1,60p' " + SKILL_REL });
+
+			expect({ damage, blocks: first.content.length }).toEqual({ damage, blocks: 2 });
+			expect(first.content[1]!.text).toContain(END_MARKER);
+		}
+	});
+
+	// resultConfirmsFullSkillBody: whitespace-insensitive "the result contains the complete body".
+	it("appends nothing when the output already holds the whole body, whatever its inner spacing", async () => {
+		const project = await setup({ [SKILL_REL]: longSkill("long-guide", 400) });
+		const path = join(project.root, SKILL_REL);
+
+		const whole = await project.run("bash", { command: "sed 's/^Step 50:/Step  50:/' " + SKILL_REL });
+		const read = await project.run("read", { path, offset: 1, limit: 30 });
+
+		expect(whole.content.length).toBe(1);
+		expect(whole.text).toContain("Step  50: follow rule number 50");
+		expect(read.args).toEqual({ path, offset: 1, limit: 30 });
+	});
+});
+
+describe("first-read state over a real session", () => {
+	let root: string;
+	let skillPath: string;
+	beforeAll(() => {
+		root = realpathSync(mkdtempSync(join(tmpdir(), "pi-better-skills-refresh-")));
+		skillPath = join(root, "refresh-guide", "SKILL.md");
+		mkdirSync(dirname(skillPath), { recursive: true });
+		writeFileSync(skillPath, longSkill("refresh-guide", 20));
+	});
+	afterAll(() => {
+		rmSync(root, { recursive: true, force: true });
+	});
+
+	/** The real first-read state over a counting view of a real in-memory session, wired to the catalog as index.ts wires it. */
+	function wired() {
+		const history = SessionManager.inMemory(root);
+		let branchReads = 0;
+		const ctx = {
+			cwd: root,
+			sessionManager: {
+				getBranch: () => {
+					branchReads++;
+					return history.getBranch();
+				},
+			},
+		} as unknown as ExtensionContext;
+		const catalog = createSkillCatalog({ onCatalogChange: () => firstRead.invalidate() });
+		const firstRead = createSkillFirstRead(catalog);
+		const command = { name: "skill:refresh-guide", source: "skill" as const, sourceInfo: { path: skillPath, source: "local" as const, scope: "user" as const, origin: "top-level" as const } };
+		return { ctx, catalog, firstRead, command, branchReads: () => branchReads };
+	}
+
+	// refreshIfStale: "Does nothing while history is current."
+	it("reads the branch again only after the catalog changed, and once per change", () => {
+		const { ctx, catalog, firstRead, command, branchReads } = wired();
+		firstRead.rebuild(ctx);
+		expect(branchReads()).toBe(1);
+
+		firstRead.refreshIfStale(ctx);
+		expect(branchReads()).toBe(1);
+
+		catalog.sync([command]);
+		firstRead.refreshIfStale(ctx);
+		expect(branchReads()).toBe(2);
+
+		firstRead.refreshIfStale(ctx);
+		firstRead.refreshIfStale(ctx);
+		expect(branchReads()).toBe(2);
+
+		// A snapshot that changes nothing leaves history current.
+		catalog.sync([command]);
+		firstRead.refreshIfStale(ctx);
+		expect(branchReads()).toBe(2);
+
+		catalog.sync([]);
+		firstRead.refreshIfStale(ctx);
+		expect(branchReads()).toBe(3);
+	});
+
+	// prepareRead: "A first `read` of a SKILL.md loses its line range"; no other tool is touched or reserved.
+	it("leaves a non-read tool's input alone and reserves no first read for it", () => {
+		const { ctx, catalog, firstRead, command } = wired();
+		catalog.sync([command]);
+		firstRead.rebuild(ctx);
+		const viewer = { toolName: "view_file", toolCallId: "viewer", input: { path: skillPath, offset: 5, limit: 10 } };
+		firstRead.prepareRead(viewer, ctx);
+		const read = { toolName: "read", toolCallId: "reader", input: { path: skillPath, offset: 1, limit: 5 } };
+		firstRead.prepareRead(read, ctx);
+
+		expect(viewer.input).toEqual({ path: skillPath, offset: 5, limit: 10 });
+		expect(read.input).toEqual({ path: skillPath });
+	});
+
+	// loadedSkill parses the file; the completion step looks the document up again a few statements later.
+	// A tool, an editor or a git checkout may remove the SKILL.md in between. The env read of
+	// fullFirstSkillReadEnabled() (PARTIAL_SKILL_READS_ENV, the documented opt-out) is the one point in that
+	// stretch where the public flow reads outside state, so it is where the file disappears here.
+	it("completes without error when the skill file disappears between attributing a load and completing it", () => {
+		const { ctx, catalog, firstRead } = wired();
+		const dir = join(root, "vanishing-guide");
+		mkdirSync(dir, { recursive: true });
+		const vanishingPath = join(dir, "SKILL.md");
+		writeFileSync(vanishingPath, longSkill("vanishing-guide", 20));
+		catalog.sync([{ name: "skill:vanishing-guide", source: "skill", sourceInfo: { path: vanishingPath, source: "local", scope: "user", origin: "top-level" } }]);
+		firstRead.rebuild(ctx);
+		const shown = readFileSync(vanishingPath, "utf-8").split("\n").slice(5, 12).join("\n");
+
+		const realEnv = process.env;
+		let removed = false;
+		process.env = new Proxy(realEnv, {
+			get(target, property, receiver) {
+				if (property === OPT_OUT_ENV && !removed) {
+					rmSync(vanishingPath);
+					removed = true;
+				}
+				return Reflect.get(target, property, receiver);
+			},
+		});
+		let outcome: ReturnType<typeof firstRead.completeResult> | undefined;
+		try {
+			outcome = firstRead.completeResult({ toolName: "view_guide", toolCallId: "partial", input: {}, content: [{ type: "text", text: shown }], isError: false }, ctx);
+		} finally {
+			process.env = realEnv;
+		}
+
+		// The file really vanished mid-flight, so the completion has nothing to append.
+		expect(removed).toBe(true);
+		expect(outcome).toEqual({});
+		// The partial output still counted as the skill's first load: a later ranged read stays native.
+		const later = { toolName: "read", toolCallId: "later", input: { path: vanishingPath, offset: 2, limit: 3 } };
+		firstRead.prepareRead(later, ctx);
+		expect(later.input).toEqual({ path: vanishingPath, offset: 2, limit: 3 });
+	});
+
+	it("keeps a read still in flight across the refresh", () => {
+		const { ctx, catalog, firstRead, command } = wired();
+		firstRead.rebuild(ctx);
+		catalog.sync([command]);
+		const event = { toolName: "read", toolCallId: "pending", input: { path: skillPath, offset: 1, limit: 5 } };
+		firstRead.prepareRead(event, ctx);
+
+		firstRead.refreshIfStale(ctx);
+
+		const outcome = firstRead.completeResult({ ...event, content: [{ type: "text", text: "partial" }], isError: false }, ctx);
+		expect(outcome.laterLoad).toBeUndefined();
+		expect(outcome.completion?.content[0]).toEqual({ type: "text", text: readFileSync(skillPath, "utf-8") });
 	});
 });

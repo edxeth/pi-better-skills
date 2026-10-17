@@ -2,7 +2,8 @@ import { describe, it, expect } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
-import { createEventBus, SessionManager } from "@earendil-works/pi-coding-agent";
+import { createEventBus, SessionManager, type SlashCommandInfo } from "@earendil-works/pi-coding-agent";
+import { loadSkillCommands } from "./support/skill-commands";
 
 /**
  * Globs auto-injection through the registered tool_result handler. Structured
@@ -33,7 +34,7 @@ async function loadExtension() {
 	return (await import("../src/index")).default;
 }
 
-function makeFakePi(cwd: string) {
+function makeFakePi(cwd: string, commands: SlashCommandInfo[]) {
 	const handlers = new Map<string, Handler[]>();
 	const sessionManager = SessionManager.inMemory(cwd);
 	const ctx: FakeContext = {
@@ -48,6 +49,7 @@ function makeFakePi(cwd: string) {
 			handlers.set(event, [...(handlers.get(event) ?? []), handler]);
 		},
 		registerMessageRenderer: () => {},
+		getCommands: () => commands,
 		sendMessage: (message: { customType: string; content: string; display: boolean; details?: unknown }) => {
 			// Idle Pi persists this row directly. It does not run extension message_end
 			// handlers, so this deliberately bypasses the harness event dispatcher.
@@ -118,7 +120,7 @@ async function setupProject(files: Record<string, string>) {
 		writeFileSync(full, content, "utf-8");
 	}
 	const extension = await loadExtension();
-	const { pi, ctx, setSessionContext, emit } = makeFakePi(root);
+	const { pi, ctx, setSessionContext, emit } = makeFakePi(root, await loadSkillCommands(root));
 	(extension as (pi: unknown) => void)(pi);
 	await emit("session_start", {});
 	return { root, ctx, pi, setSessionContext, emit, cleanup: () => rmSync(root, { recursive: true, force: true }) };

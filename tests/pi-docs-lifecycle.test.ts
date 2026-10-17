@@ -279,6 +279,9 @@ describe("pi-docs request lifecycle (real Pi session)", () => {
 		const savedOptOut = process.env.PI_BETTER_SKILLS_NO_PI_DOCS;
 		delete process.env.PI_BETTER_SKILLS_NO_PI_DOCS;
 		const built = await buildSession(REAL_EXTENSION_LOADER, agentDir => {
+			// pi lists a plain extensions directory in readdir order, which differs between filesystems
+			// (tmpfs vs. disk). An explicit manifest pins the foreign update ahead of the shipped extension.
+			writeFileSync(join(agentDir, "extensions", "package.json"), JSON.stringify({ pi: { extensions: ["./00-doc-update.ts", "./pi-docs-fix.ts"] } }));
 			writeFileSync(join(agentDir, "extensions", "00-doc-update.ts"), `
 export default function (pi) {
 	pi.on("context_with_system", event => {

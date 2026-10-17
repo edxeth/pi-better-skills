@@ -1,17 +1,19 @@
-import { describe, it, expect } from "bun:test";
+import { afterAll, beforeAll, describe, it, expect } from "bun:test";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { createEventBus, SessionManager } from "@earendil-works/pi-coding-agent";
+import { createEventBus, SessionManager, type SlashCommandInfo } from "@earendil-works/pi-coding-agent";
 import { cliSkillPaths, resultConfirmsSkillBody } from "../src/index";
+import { createSkillCatalog, hasAutoInjectableGlobs, type SkillCommand } from "../src/skill-catalog";
+import { loadSkillCommands } from "./support/skill-commands";
 
 /**
- * Discovery is a canonical bootstrap: DefaultPackageManager.resolve (settings,
- * packages, default roots, .agents roots, trust gating — what pi itself runs)
- * plus one loadSkills over the enabled paths. It runs at session_start and
- * resources_discover only; before_agent_start merges pi's loaded set without
- * touching the filesystem. The bootstrap tests observe the catalog through the
- * tool_result enrichment seam.
+ * The catalog never discovers skills itself: it is a projection of pi's loaded
+ * skill set, read from `pi.getCommands()`. The discovery tests give the fake pi
+ * the answer pi's real resource loader produces (tests/support/skill-commands.ts:
+ * settings, packages, default roots, .agents roots, trust gating) and observe the
+ * catalog through the tool_result enrichment seam. The sync tests drive
+ * `catalog.sync` directly.
  */
 
 type TextBlock = { type: "text"; text: string };
@@ -26,7 +28,7 @@ type ToolResultEvent = {
 type FakeContext = { cwd: string; isProjectTrusted: () => boolean; hasUI: boolean; sessionManager: SessionManager };
 type Handler = (event: unknown, ctx: FakeContext) => unknown | Promise<unknown>;
 
-function makeFakePi(cwd: string, trusted: boolean) {
+function makeFakePi(cwd: string, trusted: boolean, commands: SlashCommandInfo[]) {
 	const handlers = new Map<string, Handler[]>();
 	const sessionManager = SessionManager.inMemory(cwd);
 	const ctx: FakeContext = { cwd, isProjectTrusted: () => trusted, hasUI: false, sessionManager };
@@ -36,6 +38,7 @@ function makeFakePi(cwd: string, trusted: boolean) {
 			handlers.set(event, [...(handlers.get(event) ?? []), handler]);
 		},
 		registerMessageRenderer: () => {},
+		getCommands: () => commands,
 		sendMessage: () => {},
 	};
 	return {
@@ -68,7 +71,7 @@ async function setupProject(files: Record<string, string>, trusted = true) {
 	process.env.PI_CODING_AGENT_DIR = agentDir;
 	process.env.HOME = homeDir;
 	const extension = (await import("../src/index")).default;
-	const { pi, emit } = makeFakePi(root, trusted);
+	const { pi, emit } = makeFakePi(root, trusted, await loadSkillCommands(root, { trusted }));
 	(extension as (pi: unknown) => void)(pi);
 	await emit("session_start", {});
 	return {
@@ -114,7 +117,7 @@ describe("cliSkillPaths", () => {
 	});
 });
 
-describe("bootstrap discovery via pi public APIs", () => {
+describe("discovery through pi's loaded skills (getCommands)", () => {
 	it("discovers project .pi/skills through the canonical resolution", async () => {
 		const project = await setupProject({ ".pi/skills/probe/SKILL.md": SKILL("probe") });
 		try {
@@ -198,6 +201,206 @@ probe body marker.
 		} finally {
 			project.cleanup();
 		}
+	});
+});
+
+describe("catalog sync from pi's loaded skills", () => {
+	let root: string;
+	const skillFile = (name: string, frontmatter = "") => {
+		const path = join(root, name, "SKILL.md");
+		mkdirSync(dirname(path), { recursive: true });
+		writeFileSync(path, `---\nname: ${name}\ndescription: sync fixture\n${frontmatter}---\n\n${name} body.\n`, "utf-8");
+		return path;
+	};
+	const command = (name: string, path: string, source: SkillCommand["source"] = "skill"): SkillCommand => ({
+		name: `skill:${name}`,
+		source,
+		sourceInfo: { path, source: "local", scope: "user", origin: "top-level" },
+	});
+
+	beforeAll(() => {
+		root = mkdtempSync(join(tmpdir(), "pi-better-skills-sync-"));
+	});
+	afterAll(() => {
+		rmSync(root, { recursive: true, force: true });
+	});
+
+	it("projects skill entries: prefix stripped, file path from sourceInfo, baseDir from the file", () => {
+		const catalog = createSkillCatalog();
+		const alpha = skillFile("alpha");
+		catalog.sync([
+			command("alpha", alpha),
+			command("prompt-like", alpha, "prompt"),
+			{ name: "plain-command", source: "extension", sourceInfo: { path: alpha, source: "local", scope: "user", origin: "top-level" } },
+		]);
+
+		expect(catalog.skillList).toEqual([{ name: "alpha", filePath: alpha, baseDir: dirname(alpha), globs: undefined, disableModelInvocation: undefined }]);
+		expect(catalog.skills.get("alpha")).toBe(catalog.skillList[0]);
+	});
+
+	it("takes pi's chosen path when a name moves to another file", () => {
+		const catalog = createSkillCatalog();
+		const shadowed = skillFile("dup-a");
+		const winner = skillFile("dup-b");
+		catalog.sync([command("dup", shadowed)]);
+		catalog.sync([command("dup", winner)]);
+
+		expect(catalog.skills.get("dup")?.filePath).toBe(winner);
+		expect(catalog.skills.get("dup")?.baseDir).toBe(dirname(winner));
+		expect(catalog.skillList).toHaveLength(1);
+	});
+
+	it("drops skills pi no longer loads and clears on an empty snapshot", () => {
+		const catalog = createSkillCatalog();
+		catalog.sync([command("one", skillFile("one")), command("two", skillFile("two"))]);
+		catalog.sync([command("two", skillFile("two"))]);
+		expect([...catalog.skills.keys()]).toEqual(["two"]);
+
+		catalog.sync([]);
+		expect(catalog.skills.size).toBe(0);
+		expect(catalog.skillList).toEqual([]);
+	});
+
+	it("notifies only when the loaded set changes and keeps identity otherwise", () => {
+		let changes = 0;
+		const catalog = createSkillCatalog({ onCatalogChange: () => changes++ });
+		const one = skillFile("one");
+		catalog.sync([command("one", one)]);
+		const first = catalog.skills;
+		catalog.sync([command("one", one)]);
+		expect(changes).toBe(1);
+		expect(catalog.skills).toBe(first);
+
+		catalog.sync([]);
+		expect(changes).toBe(2);
+		catalog.sync([]);
+		expect(changes).toBe(2);
+	});
+
+	it("keeps disable-model-invocation skills, with glob injection off", () => {
+		const catalog = createSkillCatalog();
+		const manual = skillFile("manual", 'disable-model-invocation: true\nglobs: ["**/*.manual"]\n');
+		const auto = skillFile("auto", 'globs: ["**/*.auto"]\n');
+		catalog.sync([command("manual", manual), command("auto", auto)]);
+
+		const manualRecord = catalog.skills.get("manual")!;
+		expect(manualRecord.disableModelInvocation).toBe(true);
+		expect(manualRecord.globs).toEqual(["**/*.manual"]);
+		expect(hasAutoInjectableGlobs(manualRecord)).toBe(false);
+		expect(hasAutoInjectableGlobs(catalog.skills.get("auto")!)).toBe(true);
+	});
+
+	// pi docs/skills.md: "Name collisions keep the first discovered skill"; getCommands lists skills in discovery order.
+	it("keeps the first entry when one snapshot names a skill twice", () => {
+		const catalog = createSkillCatalog();
+		const first = skillFile("twice-a");
+		const second = skillFile("twice-b");
+		catalog.sync([command("twice", first), command("twice", second)]);
+
+		expect(catalog.skills.get("twice")?.filePath).toBe(first);
+		expect(catalog.skillList).toHaveLength(1);
+	});
+
+	// pi names skill commands "skill:<name>" (tests/support/skill-commands.ts mirrors agent-session.js).
+	it("ignores skill-source entries outside the skill:<name> namespace", () => {
+		const catalog = createSkillCatalog();
+		const path = skillFile("namespaced");
+		catalog.sync([
+			{ name: "other:ghost", source: "skill", sourceInfo: { path, source: "local", scope: "user", origin: "top-level" } },
+			command("namespaced", path),
+		]);
+
+		expect([...catalog.skills.keys()]).toEqual(["namespaced"]);
+	});
+
+	it("ignores a skill entry that names no file", () => {
+		const catalog = createSkillCatalog();
+		catalog.sync([command("pathless", "")]);
+
+		expect(catalog.skillList).toEqual([]);
+	});
+
+	it("reads pi's commands only while connected: pi's action methods throw outside the session", () => {
+		const catalog = createSkillCatalog();
+		const one = skillFile("one");
+		let reads = 0;
+		const pi = () => {
+			reads++;
+			return [command("one", one)];
+		};
+
+		catalog.syncFromPi();
+		expect(reads).toBe(0);
+		expect(catalog.skillList).toEqual([]);
+
+		catalog.connect(pi);
+		catalog.syncFromPi();
+		expect(reads).toBe(1);
+		expect([...catalog.skills.keys()]).toEqual(["one"]);
+
+		catalog.disconnect();
+		catalog.syncFromPi();
+		expect(reads).toBe(1);
+		// A disconnected catalog keeps its last projection; it is not emptied.
+		expect([...catalog.skills.keys()]).toEqual(["one"]);
+	});
+});
+
+describe("catalog skill-resource resolution", () => {
+	let root: string;
+	const write = (relative: string) => {
+		const path = join(root, relative);
+		mkdirSync(dirname(path), { recursive: true });
+		writeFileSync(path, "content", "utf-8");
+		return path;
+	};
+	const record = (name: string): SkillCommand => {
+		const path = write(join(name, "SKILL.md"));
+		writeFileSync(path, "---\nname: " + name + "\ndescription: resource fixture\n---\n\nBody.\n", "utf-8");
+		return { name: "skill:" + name, source: "skill", sourceInfo: { path, source: "local", scope: "user", origin: "top-level" } };
+	};
+
+	beforeAll(() => {
+		root = mkdtempSync(join(tmpdir(), "pi-better-skills-resources-"));
+	});
+	afterAll(() => {
+		rmSync(root, { recursive: true, force: true });
+	});
+
+	// resolveRelativeResource: "resolved against one preferred skill or the one skill that owns it".
+	it("resolves against the preferred skill alone, even when another skill has the same file", () => {
+		const catalog = createSkillCatalog();
+		catalog.sync([record("pref-a"), record("pref-b")]);
+		const sharedA = write("pref-a/shared.md");
+		write("pref-b/shared.md");
+		write("pref-b/scripts/only-b.sh");
+		const preferred = catalog.skills.get("pref-a")!;
+
+		expect(catalog.resolveRelativeResource("shared.md", preferred)).toBe(sharedA);
+		expect(catalog.resolveRelativeResource("scripts/only-b.sh", preferred)).toBeUndefined();
+	});
+
+	it("resolves without a preferred skill only when exactly one skill owns the file", () => {
+		const catalog = createSkillCatalog();
+		catalog.sync([record("own-a"), record("own-b")]);
+		write("own-a/shared.md");
+		write("own-b/shared.md");
+		const onlyA = write("own-a/scripts/only-a.sh");
+
+		expect(catalog.resolveRelativeResource("scripts/only-a.sh")).toBe(onlyA);
+		expect(catalog.resolveRelativeResource("shared.md")).toBeUndefined();
+		expect(catalog.resolveRelativeResource("missing.md")).toBeUndefined();
+	});
+
+	it("never resolves a path that climbs out of every skill directory", () => {
+		const catalog = createSkillCatalog();
+		catalog.sync([record("climb")]);
+		write("climb-outside.txt");
+		write("climb/scripts/keep.txt");
+
+		expect(catalog.resolveRelativeResource("scripts/../../climb-outside.txt")).toBeUndefined();
+		expect(catalog.resolveRelativeResource("scripts/../../climb-outside.txt", catalog.skills.get("climb"))).toBeUndefined();
+		expect(catalog.resolveRelativeResource("scripts/keep.txt")).toBe(join(root, "climb/scripts/keep.txt"));
 	});
 });
 

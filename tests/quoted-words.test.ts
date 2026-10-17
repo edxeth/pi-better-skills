@@ -2,7 +2,8 @@ import { describe, expect, it } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
-import { createEventBus, SessionManager } from "@earendil-works/pi-coding-agent";
+import { createEventBus, SessionManager, type SlashCommandInfo } from "@earendil-works/pi-coding-agent";
+import { loadSkillCommands } from "./support/skill-commands";
 
 /**
  * Quoted-literal contract for the bash guard (rewriteCommand in src/index.ts):
@@ -28,7 +29,7 @@ Fixture skill body.
 
 const REFERENCE = "REFERENCE_OK\n";
 
-function makeFakePi(cwd: string) {
+function makeFakePi(cwd: string, commands: SlashCommandInfo[]) {
 	const handlers = new Map<string, Handler[]>();
 	const sessionManager = SessionManager.inMemory(cwd);
 	const ctx = {
@@ -49,7 +50,7 @@ function makeFakePi(cwd: string) {
 		setModel: async () => true,
 		getThinkingLevel: () => "off",
 		setThinkingLevel: () => {},
-		getCommands: () => [],
+		getCommands: () => commands,
 	};
 	const emit = async (event: string, payload: unknown) => {
 		let result: unknown;
@@ -59,8 +60,8 @@ function makeFakePi(cwd: string) {
 	return { pi, emit };
 }
 
-async function setup() {
-	const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-better-skills-quoted-words-")));
+async function setup(rootPrefix = "pi-better-skills-quoted-words-") {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), rootPrefix)));
 	const skillDir = join(root, ".pi/skills/fixture");
 	const skillPath = join(skillDir, "SKILL.md");
 	mkdirSync(dirname(skillPath), { recursive: true });
@@ -79,7 +80,7 @@ async function setup() {
 	process.env.HOME = homeDir;
 
 	const extension = (await import("../src/index")).default;
-	const { pi, emit } = makeFakePi(root);
+	const { pi, emit } = makeFakePi(root, await loadSkillCommands(root));
 	// SAFETY: This registration fake implements the methods exercised by these
 	// lifecycle events; the real-session contract is covered in skill-guidance.test.ts.
 	(extension as (pi: unknown) => void)(pi);
@@ -246,6 +247,19 @@ describe("plain unquoted tokens still resolve and block", () => {
 			expect(await project.decide(substitute(command))).toEqual({
 				blocked: true,
 				reason: `Blocked unresolved skill-relative resource path. Retry with the resolved command: ${resolved}`,
+			});
+		} finally {
+			project.cleanup();
+		}
+	});
+
+	it("shell-quotes a resolved path that holds whitespace and an apostrophe", async () => {
+		const project = await setup("pi-better-skills it's spaced-");
+		try {
+			const quoted = `'${join(project.skillDir, "references/guide.md").replaceAll("'", `'"'"'`)}'`;
+			expect(await project.decide("cat references/guide.md")).toEqual({
+				blocked: true,
+				reason: `Blocked unresolved skill-relative resource path. Retry with the resolved command: cat ${quoted}`,
 			});
 		} finally {
 			project.cleanup();

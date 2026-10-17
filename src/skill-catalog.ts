@@ -2,21 +2,14 @@ import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import picomatch from "picomatch";
-import {
-	DefaultPackageManager,
-	type Skill as PiSkill,
-	SettingsManager,
-	getAgentDir,
-	loadSkills,
-	parseFrontmatter,
-} from "@earendil-works/pi-coding-agent";
+import { parseFrontmatter, type SlashCommandInfo } from "@earendil-works/pi-coding-agent";
 import { neutralizeDynamicPlaceholders } from "./skill-refs";
 
 /**
  * The skill catalog: immutable SkillDocument records (one parse per file
  * revision), glob matching, skill-resource path resolution, and the catalog
- * state built by canonical bootstrap discovery through pi public APIs.
- * Catalog instances are created per extension instance.
+ * state, a projection of pi's own loaded skills (`pi.getCommands()`). Catalog
+ * instances are created per extension instance.
  */
 
 export type SkillRecord = {
@@ -129,33 +122,6 @@ function buildSkillDocument(filePath: string, raw: string): SkillDocument {
 	};
 }
 
-function normalizeSkill(raw: unknown): SkillRecord | undefined {
-	if (!raw || typeof raw !== "object") return undefined;
-	const obj = raw as Record<string, unknown>;
-	const name = typeof obj.name === "string" ? obj.name : undefined;
-	const filePath = typeof obj.filePath === "string" ? obj.filePath : typeof obj.location === "string" ? obj.location : undefined;
-	const baseDir = typeof obj.baseDir === "string" ? obj.baseDir : filePath ? dirname(filePath) : undefined;
-	if (!name || !filePath || !baseDir) return undefined;
-
-	let globs = Array.isArray(obj.globs) ? obj.globs.filter((glob): glob is string => typeof glob === "string") : undefined;
-	let disableModelInvocation: boolean | undefined;
-	if (typeof obj.disableModelInvocation === "boolean") {
-		disableModelInvocation = obj.disableModelInvocation;
-	} else if (typeof obj["disable-model-invocation"] === "boolean") {
-		disableModelInvocation = obj["disable-model-invocation"];
-	}
-
-	if (!globs || disableModelInvocation === undefined) {
-		const doc = skillDocument(filePath);
-		if (doc) {
-			globs = globs ?? doc.globs;
-			disableModelInvocation = disableModelInvocation ?? (doc.disableModelInvocation || undefined);
-		}
-	}
-
-	return { name, filePath, baseDir, globs, disableModelInvocation };
-}
-
 function sameSkillRecords(left: SkillRecord, right: SkillRecord): boolean {
 	if (left.filePath !== right.filePath || left.baseDir !== right.baseDir) return false;
 	if (left.disableModelInvocation !== right.disableModelInvocation) return false;
@@ -252,17 +218,24 @@ export function substitutePiPathVars(value: string, cwd: string, skill?: SkillRe
 
 export type SkillCatalog = ReturnType<typeof createSkillCatalog>;
 
+/** The slice of pi.getCommands() the catalog projects (public SlashCommandInfo shape). */
+export type SkillCommand = Pick<SlashCommandInfo, "name" | "source" | "sourceInfo">;
+
+const SKILL_COMMAND_PREFIX = "skill:";
+
 /**
- * Canonical bootstrap: one DefaultPackageManager.resolve (settings, packages,
- * default roots, .agents roots, trust gating — the same resolution pi itself
- * runs) plus one loadSkills over the enabled paths. Runs only at session
- * start or an explicit resources_discover reload, never per turn. onMissing
- * returns "skip": discovery never installs. --no-skills keeps only explicit
- * CLI --skill entries.
+ * The catalog mirrors pi's loaded skill set exactly: `sync` takes the skill
+ * entries of `pi.getCommands()`, which project pi's live resource loader. That
+ * set already holds every source (settings, packages, default roots, CLI flags,
+ * extension `skillPaths`) under pi's own precedence and `--no-skills` policy,
+ * so the catalog never replays discovery. Extension skills only join that set
+ * after `session_start`, so callers sync at each point of use.
  */
 export function createSkillCatalog(options: { onCatalogChange?: () => void } = {}) {
 	let skills = new Map<string, SkillRecord>();
 	let skillList: SkillRecord[] = [];
+	/** Reads pi's current commands; present only while connected. */
+	let readCommands: (() => ReadonlyArray<SkillCommand>) | undefined;
 
 	function findSkillForPath(path: string): SkillRecord | undefined {
 		const targetPath = resolve(path);
@@ -306,14 +279,15 @@ export function createSkillCatalog(options: { onCatalogChange?: () => void } = {
 		return matches.length === 1 ? matches[0] : undefined;
 	}
 
-	function skillRecordFromPiSkill(skill: PiSkill): SkillRecord {
-		const doc = skillDocument(skill.filePath);
+	/** The record for one loaded skill; globs and the disable flag come from its frontmatter. */
+	function skillRecordFromCommand(name: string, filePath: string): SkillRecord {
+		const doc = skillDocument(filePath);
 		return {
-			name: skill.name,
-			filePath: skill.filePath,
-			baseDir: skill.baseDir,
+			name,
+			filePath,
+			baseDir: dirname(filePath),
 			globs: doc?.globs,
-			disableModelInvocation: skill.disableModelInvocation || undefined,
+			disableModelInvocation: doc?.disableModelInvocation || undefined,
 		};
 	}
 
@@ -324,51 +298,40 @@ export function createSkillCatalog(options: { onCatalogChange?: () => void } = {
 		options.onCatalogChange?.();
 	}
 
-	async function bootstrap(cwd: string, trusted: boolean): Promise<void> {
-		// getAgentDir honors PI_CODING_AGENT_DIR instead of hardcoding the path.
-		const agentDir = getAgentDir();
-		const skillPaths: string[] = [];
-		if (!cliSkillsOnly()) {
-			const settingsManager = SettingsManager.create(cwd, agentDir);
-			settingsManager.setProjectTrusted(trusted);
-			const packageManager = new DefaultPackageManager({ cwd, agentDir, settingsManager });
-			const resolved = await packageManager.resolve(async () => "skip");
-			for (const resource of resolved.skills) {
-				if (resource.enabled) skillPaths.push(resource.path);
-			}
-		}
-		skillPaths.push(...cliSkillPaths());
+	/**
+	 * Replace the catalog with pi's current loaded skills: pi's chosen path wins
+	 * a name collision, skills pi no longer loads disappear, and an empty
+	 * snapshot empties the catalog. Unchanged content keeps the same map, so
+	 * observers only see a change when one happened.
+	 */
+	function sync(commands: ReadonlyArray<SkillCommand>): void {
 		const next = new Map<string, SkillRecord>();
-		for (const skill of loadSkills({ cwd, agentDir, skillPaths, includeDefaults: false }).skills) {
-			next.set(skill.name, skillRecordFromPiSkill(skill));
+		for (const command of commands) {
+			if (command.source !== "skill" || !command.name.startsWith(SKILL_COMMAND_PREFIX)) continue;
+			const filePath = command.sourceInfo?.path;
+			if (!filePath) continue;
+			const name = command.name.slice(SKILL_COMMAND_PREFIX.length);
+			if (!next.has(name)) next.set(name, skillRecordFromCommand(name, filePath));
 		}
 		commitCatalog(next);
 	}
 
 	/**
-	 * Per-turn synchronization: merge pi's authoritative loaded set into the
-	 * bootstrapped catalog. No filesystem or package work happens here.
+	 * Pi's action methods (`getCommands`) throw before the session starts and on
+	 * a stale instance after reload or shutdown. The catalog therefore reads
+	 * them only between `connect` (session start) and `disconnect` (shutdown).
 	 */
-	function mergeLoaded(loaded: unknown[] | undefined): void {
-		if (!loaded || loaded.length === 0) return;
-		const next = new Map(skills);
-		for (const raw of loaded) {
-			const normalized = normalizeSkill(raw);
-			if (!normalized) continue;
-			const existing = next.get(normalized.name);
-			if (existing) {
-				if ((normalized.globs && !existing.globs) || normalized.disableModelInvocation !== undefined) {
-					next.set(normalized.name, {
-						...existing,
-						globs: existing.globs ?? normalized.globs,
-						disableModelInvocation: existing.disableModelInvocation ?? normalized.disableModelInvocation,
-					});
-				}
-			} else {
-				next.set(normalized.name, normalized);
-			}
-		}
-		commitCatalog(next);
+	function connect(read: () => ReadonlyArray<SkillCommand>): void {
+		readCommands = read;
+	}
+
+	function disconnect(): void {
+		readCommands = undefined;
+	}
+
+	/** Sync from the connected source; does nothing while disconnected. */
+	function syncFromPi(): void {
+		if (readCommands) sync(readCommands());
 	}
 
 	return {
@@ -378,8 +341,10 @@ export function createSkillCatalog(options: { onCatalogChange?: () => void } = {
 		get skillList() {
 			return skillList;
 		},
-		bootstrap,
-		mergeLoaded,
+		sync,
+		connect,
+		disconnect,
+		syncFromPi,
 		findSkillForPath,
 		findSkillReferencedByCommand,
 		resolveRelativeResource,
