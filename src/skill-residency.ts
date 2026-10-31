@@ -16,11 +16,12 @@ export type SkillResidency = ReturnType<typeof createSkillResidency>;
 
 type SessionContextMessage = ReturnType<typeof buildSessionContext>["messages"][number];
 
-type ResidencyAnchor =
+/** Where a delivered skill body can start: a generated <skill_context> directory or a <skill name location> wrapper. */
+export type DeliveryAnchor =
 	| { kind: "directory"; directory: string; start: number; end: number }
 	| { kind: "wrapper"; name: string; location: string; start: number; end: number };
 
-type ResidencyMessage = { text: string; anchors: ResidencyAnchor[]; toolCallId?: string };
+type ResidencyMessage = { text: string; anchors: DeliveryAnchor[]; toolCallId?: string };
 
 function sessionMessageText(message: SessionContextMessage): string {
 	if (message.role === "toolResult" && message.isError) return "";
@@ -32,7 +33,12 @@ function sessionMessageText(message: SessionContextMessage): string {
 function residencyMessage(message: SessionContextMessage): ResidencyMessage | undefined {
 	const text = normalizeSkillText(sessionMessageText(message));
 	if (!text) return undefined;
-	const anchors: ResidencyAnchor[] = [];
+	return { text, anchors: deliveryAnchors(text), toolCallId: message.role === "toolResult" ? message.toolCallId : undefined };
+}
+
+/** The delivery anchors of one normalized message text, in order. */
+export function deliveryAnchors(text: string): DeliveryAnchor[] {
+	const anchors: DeliveryAnchor[] = [];
 	for (const match of text.matchAll(/<skill_context> <skill_dir>([^<]+)<\/skill_dir>|<skill\b([^>]*)>/g)) {
 		if (match.index === undefined) continue;
 		const start = match.index;
@@ -50,7 +56,48 @@ function residencyMessage(message: SessionContextMessage): ResidencyMessage | un
 			anchors.push({ kind: "wrapper", name, location, start, end });
 		}
 	}
-	return { text, anchors, toolCallId: message.role === "toolResult" ? message.toolCallId : undefined };
+	return anchors;
+}
+
+/**
+ * Matches complete delivered skill bodies in normalized message text.
+ * Anchor-first: each anchor resolves to the catalog records it can own (a
+ * wrapper binds name+location to one record; a directory binds every skill
+ * rooted there, normally one), and only those records' cached bodies are
+ * validated. A body counts only when it starts after its anchor and no later
+ * than the next anchor, so evidence stays inside one delivery. `skip` names
+ * skills the caller already credited, to save the body check.
+ */
+export function createDeliveredBodyMatcher(skills: Iterable<SkillRecord>) {
+	const byBaseDir = new Map<string, SkillRecord[]>();
+	const byWrapper = new Map<string, SkillRecord>();
+	for (const skill of skills) {
+		byWrapper.set(skill.name + "|" + skill.filePath, skill);
+		const siblings = byBaseDir.get(skill.baseDir);
+		if (siblings) siblings.push(skill);
+		else byBaseDir.set(skill.baseDir, [skill]);
+	}
+	return function deliveredSkills(text: string, anchors: DeliveryAnchor[] = deliveryAnchors(text), skip?: (name: string) => boolean): SkillRecord[] {
+		const found: SkillRecord[] = [];
+		for (const [index, anchor] of anchors.entries()) {
+			const anchorSkills = anchor.kind === "directory" ? byBaseDir.get(anchor.directory) : [byWrapper.get(anchor.name + "|" + anchor.location)];
+			const following = anchors[index + 1];
+			for (const skill of anchorSkills ?? []) {
+				if (!skill || skip?.(skill.name) || found.includes(skill)) continue;
+				const doc = skillDocument(skill.filePath);
+				if (!doc) continue;
+				const delivered = [doc.normalizedBody, doc.passiveNormalizedBody].some((candidate) => {
+					if (!candidate) return false;
+					const bodyStart = text.indexOf(candidate, anchor.end);
+					// A later delivery anchor owns bodies that start after it. An
+					// anchor-like literal at or inside this body does not truncate it.
+					return bodyStart >= 0 && (!following || bodyStart <= following.start);
+				});
+				if (delivered) found.push(skill);
+			}
+		}
+		return found;
+	};
 }
 
 export function createSkillResidency(catalog: SkillCatalog) {
@@ -162,42 +209,13 @@ export function createSkillResidency(catalog: SkillCatalog) {
 			.map(residencyMessage)
 			.filter((message): message is ResidencyMessage => message !== undefined);
 
-		// Anchor-first matching: resolve each anchor to the catalog records it
-		// can own (wrapper anchors bind name+location to one record; directory
-		// anchors bind every skill rooted in that directory, normally one) and
-		// validate only those records' cached bodies. Skill-first scanning would
-		// re-read and re-normalize every catalog body per reconciliation.
-		const byBaseDir = new Map<string, SkillRecord[]>();
-		const byWrapper = new Map<string, SkillRecord>();
-		for (const skill of catalog.skills.values()) {
-			byWrapper.set(skill.name + "|" + skill.filePath, skill);
-			const siblings = byBaseDir.get(skill.baseDir);
-			if (siblings) siblings.push(skill);
-			else byBaseDir.set(skill.baseDir, [skill]);
-		}
+		// Skill-first scanning would re-read and re-normalize every catalog body
+		// per reconciliation; the matcher checks only the bodies anchors name.
+		const deliveredSkills = createDeliveredBodyMatcher(catalog.skills.values());
 
 		const next = new Set<string>();
 		for (const message of messages) {
-			for (const [index, anchor] of message.anchors.entries()) {
-				const anchorSkills =
-					anchor.kind === "directory"
-						? byBaseDir.get(anchor.directory)
-						: [byWrapper.get(anchor.name + "|" + anchor.location)];
-				const following = message.anchors[index + 1];
-				for (const skill of anchorSkills ?? []) {
-					if (!skill || next.has(skill.name)) continue;
-					const doc = skillDocument(skill.filePath);
-					if (!doc) continue;
-					const resident = [doc.normalizedBody, doc.passiveNormalizedBody].some((candidate) => {
-						if (!candidate) return false;
-						const bodyStart = message.text.indexOf(candidate, anchor.end);
-						// A later delivery anchor owns bodies that start after it. An
-						// anchor-like literal at or inside this body does not truncate it.
-						return bodyStart >= 0 && (!following || bodyStart <= following.start);
-					});
-					if (resident) next.add(skill.name);
-				}
-			}
+			for (const skill of deliveredSkills(message.text, message.anchors, (name) => next.has(name))) next.add(skill.name);
 			// Exact delivered-result evidence: a transformed body matches neither
 			// cached document candidate, so credit the skill only when this same
 			// persisted result still carries the text delivery produced for it and

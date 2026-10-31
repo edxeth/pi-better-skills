@@ -1,5 +1,6 @@
 import { exec } from "node:child_process";
 import { existsSync } from "node:fs";
+import { resolve } from "node:path";
 import { promisify } from "node:util";
 import { parseFrontmatter, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
@@ -178,6 +179,12 @@ export type DeliveryEvent = {
 	isError: boolean;
 };
 
+/** A call a codemode script made: its tool and the input it ran with. Its result reached only the script. */
+export type RelatedCall = { toolName: string; input: Record<string, unknown> };
+
+/** Tools whose input names a file they write, not a file they show. */
+const WRITE_TOOLS = new Set(["edit", "write"]);
+
 export function createSkillDelivery(deps: {
 	catalog: SkillCatalog;
 	residency: SkillResidency;
@@ -217,17 +224,18 @@ export function createSkillDelivery(deps: {
 
 	/**
 	 * The reference index for a first load that only content attribution found
-	 * (skill-first-read.ts `firstLoad`): a tool whose input names no SKILL.md
-	 * path, or whose output is escaped text. Empty with the restore switch,
-	 * which keeps injection to the loads that delivery attributes, and when the
-	 * plan's own direct skill is that skill, since the plan carries its index.
+	 * (skill-first-read.ts `attributedLoad`): a tool whose input, and the
+	 * inputs of the calls its codemode script made, name no SKILL.md path, or
+	 * whose output is escaped text. Empty with the restore switch, which keeps
+	 * injection to the loads that delivery attributes, and when the plan's own
+	 * direct skill is that skill, since the plan carries its index.
 	 */
-	function attributedReferenceIndex(firstLoad: SkillRecord | undefined, plan: SkillDeliveryPlan | undefined): string {
-		if (!firstLoad || references.injectBodies()) return "";
+	function attributedReferenceIndex(attributedLoad: SkillRecord | undefined, plan: SkillDeliveryPlan | undefined): string {
+		if (!attributedLoad || references.injectBodies()) return "";
 		const direct = plan?.directSkill;
-		if (direct && realpathOrResolve(direct.filePath) === realpathOrResolve(firstLoad.filePath)) return "";
-		const doc = skillDocument(firstLoad.filePath);
-		return doc ? referenceIndex(firstLoad.name, doc.raw) : "";
+		if (direct && realpathOrResolve(direct.filePath) === realpathOrResolve(attributedLoad.filePath)) return "";
+		const doc = skillDocument(attributedLoad.filePath);
+		return doc ? referenceIndex(attributedLoad.name, doc.raw) : "";
 	}
 
 	function confirmedCompleteSkillRead(event: { content: Array<{ type: string; text?: string }> }, skill: SkillRecord): boolean {
@@ -243,51 +251,94 @@ export function createSkillDelivery(deps: {
 		return resultConfirmsSkillBody(contentText(event.content), body);
 	}
 
+	/** The SKILL.md a read path names, resolved against the workspace. */
+	function skillAtPath(path: unknown, cwd: string): SkillRecord | undefined {
+		return typeof path === "string" ? catalog.findSkillForPath(resolve(cwd, path)) : undefined;
+	}
+
+	/** Every SKILL.md the input strings of a non-writing tool name, in order of mention. */
+	function skillsNamedByInput(toolName: string, input: Record<string, unknown>, cwd: string): SkillRecord[] {
+		if (WRITE_TOOLS.has(toolName)) return [];
+		const named: SkillRecord[] = [];
+		for (const value of Object.values(input ?? {})) {
+			if (typeof value !== "string") continue;
+			for (const skill of catalog.findSkillsReferencedByCommand(value, cwd)) {
+				if (!named.some((known) => known.filePath === skill.filePath)) named.push(skill);
+			}
+		}
+		return named;
+	}
+
+	/**
+	 * Phase 1: the skill whose SKILL.md this result loads. A read names it by
+	 * path. Any other tool names it in an input string, and its output must
+	 * show the body: commands that merely mention the path (echo/stat/ls) get
+	 * no enrichment at all, so they return null. Writes are not loads.
+	 * Tool-agnostic: an MCP exec wrapper or a code-mode tool gets the same
+	 * enrichment as core read/bash. Calls a codemode script made (`related`)
+	 * can name the file too; when the script's output does not show that body,
+	 * the script simply loaded no skill. A skill the session already loaded
+	 * (`loadedEarlier`) is never the direct skill: it stays as the tool
+	 * returned it, and the next named skill that loads for the first time is
+	 * the one enriched. One result enriches one direct skill.
+	 */
+	function directSkillLoad(
+		event: DeliveryEvent,
+		ctx: ExtensionContext,
+		related: readonly RelatedCall[],
+		loadedEarlier: (skill: SkillRecord) => boolean,
+	): { skill: SkillRecord; complete: boolean } | null | undefined {
+		const load = (skill: SkillRecord) => ({ skill, complete: confirmedCompleteSkillRead(event, skill) });
+		if (event.toolName === "read") {
+			const skill = skillAtPath(event.input.path, ctx.cwd);
+			return skill && !loadedEarlier(skill) ? load(skill) : undefined;
+		}
+		const named = skillsNamedByInput(event.toolName, event.input, ctx.cwd).find((skill) => !loadedEarlier(skill));
+		if (named) return confirmedSkillRead(event, named) ? load(named) : null;
+		for (const call of related) {
+			if (WRITE_TOOLS.has(call.toolName)) continue;
+			const candidates = call.toolName === "read" ? [skillAtPath(call.input.path, ctx.cwd)] : skillsNamedByInput(call.toolName, call.input, ctx.cwd);
+			for (const skill of candidates) {
+				if (skill && !loadedEarlier(skill) && confirmedSkillRead(event, skill)) return load(skill);
+			}
+		}
+		return undefined;
+	}
+
+	/**
+	 * The skill a successful result loads, by the Phase 1 rules. For results
+	 * that stay exactly as the tool returned them (calls a codemode script
+	 * made): only the active skill follows them.
+	 */
+	function skillLoadedBy(event: DeliveryEvent, ctx: ExtensionContext): SkillRecord | undefined {
+		return directSkillLoad(event, ctx, [], () => false)?.skill;
+	}
+
 	/** Detection and resolution only: no claims, no mutations, no shell runs. */
 	/**
-	 * `laterLoad` names a skill the session already loaded: its result stays
-	 * exactly as the tool returned it (no context block, no dynamic shell, no
-	 * overrides, no reference appends), so an agent reading the skill again,
-	 * for example to edit it, sees the file's real lines.
+	 * `loadedEarlier` tells whether the session loaded a skill before this
+	 * result: such a load stays exactly as the tool returned it (no context
+	 * block, no dynamic shell, no overrides, no reference appends), so an agent
+	 * reading the skill again, for example to edit it, sees the file's real
+	 * lines. `related` holds the calls a codemode script made: this result is
+	 * the script's output. The result of a call that names several SKILL.md
+	 * files (`severalSkillsNamed`, for example a script that reads several)
+	 * gets nothing added to its text: no context block, no dynamic shell, no
+	 * override, no reference appends.
 	 */
-	function buildDeliveryPlan(event: DeliveryEvent, ctx: ExtensionContext, laterLoad?: SkillRecord): SkillDeliveryPlan | undefined {
+	function buildDeliveryPlan(
+		event: DeliveryEvent,
+		ctx: ExtensionContext,
+		loadedEarlier: (skill: SkillRecord) => boolean = () => false,
+		related: readonly RelatedCall[] = [],
+		severalSkillsNamed = false,
+	): SkillDeliveryPlan | undefined {
 		// Phase 1: identify the directly targeted skill (SKILL.md read / command
 		// referencing SKILL.md).
-		let skill: SkillRecord | undefined;
-		let skillBodyComplete = false;
-
-		if (event.toolName === "read") {
-			const inputPath = typeof event.input.path === "string" ? event.input.path : undefined;
-			if (inputPath) skill = catalog.findSkillForPath(inputPath);
-			if (skill) skillBodyComplete = confirmedCompleteSkillRead(event, skill);
-		} else if (event.toolName === "bash") {
-			const command = typeof event.input.command === "string" ? event.input.command : undefined;
-			if (command) skill = catalog.findSkillReferencedByCommand(command, ctx.cwd);
-			if (skill && !confirmedSkillRead(event, skill)) return undefined;
-			if (skill) skillBodyComplete = confirmedCompleteSkillRead(event, skill);
-		} else {
-			// Tool-agnostic skill detection: any tool (e.g. an MCP exec wrapper)
-			// whose input strings reference a known SKILL.md path counts as a
-			// skill read and gets the same enrichment as core read/bash.
-			// Writes are excluded here (a write is not a skill read), and the
-			// result must actually contain the skill body — commands that merely
-			// mention the path (echo/stat/ls) must not mark a skill loaded or
-			// receive enrichment. Writes still join every other tool in the
-			// globs matching below.
-			if (event.toolName !== "edit" && event.toolName !== "write") {
-				for (const value of Object.values(event.input ?? {})) {
-					if (typeof value !== "string") continue;
-					skill = catalog.findSkillReferencedByCommand(value, ctx.cwd);
-					if (skill) break;
-				}
-			}
-			if (skill && !confirmedSkillRead(event, skill)) return undefined;
-			if (skill) skillBodyComplete = confirmedCompleteSkillRead(event, skill);
-		}
-		if (skill && laterLoad && realpathOrResolve(skill.filePath) === realpathOrResolve(laterLoad.filePath)) {
-			skill = undefined;
-			skillBodyComplete = false;
-		}
+		const direct = directSkillLoad(event, ctx, related, loadedEarlier);
+		if (direct === null) return undefined;
+		const skill = severalSkillsNamed ? undefined : direct?.skill;
+		const skillBodyComplete = skill ? (direct?.complete ?? false) : false;
 
 		// Phase 2: find skills whose globs match a path named by arbitrary tool
 		// input. Bounded extraction keeps this tool-agnostic: structured location
@@ -296,7 +347,9 @@ export function createSkillDelivery(deps: {
 		// Candidates must exist on disk.
 		const injectReferences = references.injectBodies();
 		const prepends: DeliveryPrepend[] = [];
-		const candidatePaths = extractPathCandidates(event.input, ctx.cwd).filter((candidate) => existsSync(candidate));
+		const candidatePaths = [...new Set([event.input, ...related.map((call) => call.input)].flatMap((input) => extractPathCandidates(input, ctx.cwd)))].filter(
+			(candidate) => existsSync(candidate),
+		);
 		for (const candidate of catalog.skills.values()) {
 			if (!hasAutoInjectableGlobs(candidate)) continue;
 			if (skill && skillBodyComplete && skill.name === candidate.name) continue;
@@ -491,5 +544,5 @@ export function createSkillDelivery(deps: {
 		return undefined;
 	}
 
-	return { refDeps, referenceIndex, attributedReferenceIndex, buildDeliveryPlan, applyDeliveryPlan };
+	return { refDeps, referenceIndex, attributedReferenceIndex, buildDeliveryPlan, applyDeliveryPlan, skillLoadedBy };
 }

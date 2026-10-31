@@ -53,7 +53,7 @@ or:
 Read reference/troubleshooting.md before continuing.
 ```
 
-If the relative path does not exist in the workspace, the native `read` and `bash` tools fall back to the skill resource. Existing workspace files and directories take precedence, even when a skill contains the same path. Use `$PI_SKILL_DIR/path` or an absolute skill path to select the bundled resource explicitly.
+If the relative path does not exist in the workspace, the native `read` and `bash` tools fall back to the skill resource. Existing workspace files and directories take precedence, even when a skill contains the same path. Use `$PI_SKILL_DIR/path` or an absolute skill path to select the bundled resource explicitly. `$PI_SKILL_DIR` is the folder of the active skill. That is the skill that a `/skill:name` prompt invokes, or the skill whose `SKILL.md` the agent read last. After a prompt that invokes several skills, no skill is active until the agent reads a `SKILL.md` file.
 
 Path checks use Pi's workspace directory. They do not interpret directory changes inside shell commands. Custom tools keep their own path semantics.
 
@@ -70,7 +70,7 @@ Without this extension, users and skill authors have to over-explain paths:
 
 The path and command guidance travels in two places:
 
-- **System prompt.** A short `<agent_skills>` section sits in the system prompt of every request. It stays exactly the same for the whole conversation, so nothing appears and disappears between replies. It is added as each request is sent and never written into your session files. When another extension forces a whole system prompt for a turn (a `before_agent_start` return, applied after the request transforms), the section is re-asserted on the final payload — but only when the forced text was built from Pi's own prompt (it contains Pi's `<skills>` section); prompts owned entirely by another extension are left untouched.
+- **System prompt.** Every request carries a short `<agent_skills>` section in its system prompt. The text is the same for the whole conversation, and the extension adds it only to the request, not to your session files. The section explains how skill paths work. It also tells the model that a `<skill name="…" location="…">` block in the conversation is the complete skill. The model then works from the block instead of reading its `SKILL.md` again. Without this note, some models (GPT-6 Astra in tests) read the file again right after `/skill:name`. If another extension replaces the whole system prompt, pi-better-skills adds the section back when the new prompt still contains Pi's list of skills.
 - **Skill bodies.** Each delivered skill body carries a small `<skill_context>` block naming the skill's folder and your project folder, so the rules point at the right places.
 
 The extension does not modify the original `SKILL.md` file. If compaction removes the skill text, loading it again restores the directory context too.
@@ -93,10 +93,14 @@ Models often load a `SKILL.md` with a line range, for example `offset=1, limit=2
 The first time a `SKILL.md` loads in a session, the model gets the whole file:
 
 - A `read` of the file loses its `offset`/`limit`, and its result is the complete file, even past pi's 2000-line/50KB read cap.
-- Any other tool whose output shows part of the file gets the skill's complete body appended as an extra block. This works whatever the tool is called and however it names the file: `head` or `sed` in bash, a notebook or code-mode cell, an MCP wrapper, or a tool that keeps only the end of long output. "Part of the file" means at least three consecutive non-blank lines of it (at least 40 characters), in any position. Line-number prefixes (`cat -n`) and text inside escaped strings (JSON, nested JSON, single-quoted) are recognized. A single `grep` hit is not a load.
+- Any other tool whose output shows part of the file gets the skill's complete body appended as an extra block. This works for any tool, whatever its name and however it names the file. Examples are `head` or `sed` in bash, a notebook cell, and a `codemode` script. An MCP wrapper and a tool that shows only the end of long output also count. "Part of the file" means at least three consecutive non-blank lines of it (at least 40 characters), in any position. Line-number prefixes (`cat -n`) and text inside escaped strings (JSON, nested JSON, single-quoted) are recognized. A single `grep` hit is not a load.
 - The appended block holds the body, not the frontmatter, like the skill tools of other agents. It uses the same `<skill name="…" location="…">` tag as pi's own skill blocks, so the file is named even when the tool call did not name it. A one-line note says the frontmatter is omitted, gives the file line where the body starts, and says to read the file only for its exact contents, for example to edit the skill. That read is a later load, so it returns the exact lines.
 
-Every later load of the same file comes back exactly as the tool returned it: no `<skill_context>`, no dynamic shell output, no model or thinking switch, and no reference list or referenced skills. The agent sees the file's real lines, so it can page through or edit a skill safely. The one exception is the active skill used for resolving relative paths, which a later load still updates. Compaction starts a new session for this purpose. Tree navigation and resumed sessions count only loads on the active branch since its latest compaction. A failed or blocked read does not count.
+A complete skill body that is already in the conversation also counts as the first load. Such a body comes from a `/skill:name` prompt or a `[skill]` row, or from another extension that delivers a skill. A `globs` skill also counts, and so does a referenced skill whose full text `PI_BETTER_SKILLS_INJECT_REFERENCES=1` injects (see the sections below). A reference list does not load the skills that it names. Before the agent's next tool call, the extension compares the body with the file. If they match, the skill counts as loaded for the rest of the session, even after the file changes. If they do not match, the next read of the file returns the whole file.
+
+Every later load of the same file comes back exactly as the tool returned it. It gets no `<skill_context>`, no dynamic shell output, no model or thinking switch, and no reference list or referenced skills. The agent sees the file's real lines, so it can page through or edit a skill safely. For example, after `/skill:name`, a read of part of that `SKILL.md` returns only the lines that the agent asked for. The one exception is the active skill used for resolving relative paths, which a later load still updates. Compaction starts a new session for this purpose. Tree navigation and resumed sessions count only loads on the active branch since its latest compaction. A failed or blocked read does not count.
+
+With Pi's `codemode` tool, the model writes a script that calls the other tools. The script gets the exact result of each `tools.read()` and `tools.bash()` call, so `tools.bash()` keeps its `output` and `exit_code` fields. Only the script's output reaches the model, so pi-better-skills makes its additions there. For example, it adds the complete body of a skill that the script printed in part. If a script reads several `SKILL.md` files, pi-better-skills adds nothing for those skills to its output. Each skill that such a script printed whole counts as loaded.
 
 To keep pi's native partial reads:
 
@@ -162,7 +166,7 @@ You can mention multiple skills in one message:
 /skill:visual-explainer What's docs.lakebed.dev about? /skill:firecrawl
 ```
 
-For multi-skill messages, `pi-better-skills` handles the skill expansion itself: each resolvable skill appears as its own `[skill] <name>` conversation row before the cleaned user prompt, and the model receives the skill content before the question. A leading `/skill:name` declaration is stripped from the sent prompt (like vanilla pi); skills mentioned later keep their bare name in the sentence. Ordinary single leading `/skill:name` commands retain Pi's single-skill message layout and receive the same saved guidance as file reads.
+For multi-skill messages, `pi-better-skills` handles the skill expansion itself. Each skill appears as its own `[skill] <name>` row before your prompt. The model gets those skills and your prompt in one message. When each skill arrives in a separate message, some models (GPT-6 Astra in tests) read the `SKILL.md` files again. The extension removes a leading `/skill:name` from the prompt, like vanilla pi. A skill named later in the prompt keeps its bare name in the sentence. A prompt that names only one skill, at its start, keeps Pi's usual layout and gets the same guidance as a file read.
 
 After installing or editing the extension in an existing pi session, reload pi:
 
@@ -386,7 +390,7 @@ Where the reference list goes depends on how the skill loads:
 | `globs` auto-injection | After the injected skill |
 | Another tool shows the text of a `SKILL.md` | At the end of the tool result, also when the tool call does not name the file |
 
-A message with `/skill:` names sends the skill text with its reference list every time. The other ways give the list only with the first load of the skill in a session. Later loads come back as the tool returned them.
+A message with `/skill:` names sends the skill text with its reference list every time. The other ways give the list only with the first load of the skill in a session. Later loads come back as the tool returned them. A tool call that names several `SKILL.md` files, such as a `codemode` script that reads several skills, gets no reference list for them.
 
 ### Which skills are in the list
 

@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ToolCallEvent, ToolCallEventResult } from "@earendil-works/pi-coding-agent";
 import { getAgentDir, SkillInvocationMessageComponent } from "@earendil-works/pi-coding-agent";
 import { Container, Spacer } from "@earendil-works/pi-tui";
 import { existsSync } from "node:fs";
@@ -13,12 +13,20 @@ import {
 	type ReferenceSettings,
 	type SettingsProblem,
 } from "./reference-settings";
-import { createSkillCatalog, cwdPathExists, skillDocument, substitutePiPathVars } from "./skill-catalog";
+import { createSkillCatalog, cwdPathExists, realpathOrResolve, skillDocument, substitutePiPathVars, type SkillRecord } from "./skill-catalog";
 import { createSkillResidency } from "./skill-residency";
-import { createSkillDelivery, insertSkillContext, withReferenceIndex, type DeliveryEvent, type ReferencePolicy } from "./skill-delivery";
+import {
+	createSkillDelivery,
+	insertSkillContext,
+	withReferenceIndex,
+	type DeliveryEvent,
+	type ReferencePolicy,
+	type RelatedCall,
+} from "./skill-delivery";
 import { createSkillFirstRead } from "./skill-first-read";
 import { collectSkillReferences, hasResolvableReference, neutralizeDynamicPlaceholders, type RefDeps } from "./skill-refs";
 import { setupSkillAutocomplete } from "./skill-autocomplete";
+import { registerSkillRowMerge } from "./skill-row-merge";
 import { registerSkillApi, type SkillDeliveryOutcome } from "./skill-events";
 
 export { cliSkillPaths, cliSkillsOnly, resultConfirmsSkillBody } from "./skill-catalog";
@@ -369,6 +377,24 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 	// between (agent-loop.js), so a running-agent request while this is set comes
 	// from a later turn_end handler or from agent_end: too late for this turn.
 	let turnFlushed = false;
+	// The calls each running codemode script made, by the script's tool call id.
+	// Their results reach only the script and stay exactly as the tools returned
+	// them; completion and delivery act on the script's own result, which these
+	// inputs help attribute (a path built at run time is named only here).
+	let nestedCalls = new Map<string, RelatedCall[]>();
+
+	function rememberNestedCall(parentToolCallId: string, toolName: string, input: Record<string, unknown>): void {
+		const calls = nestedCalls.get(parentToolCallId);
+		const call = { toolName, input: { ...input } };
+		if (calls) calls.push(call);
+		else nestedCalls.set(parentToolCallId, [call]);
+	}
+
+	function takeNestedCalls(toolCallId: string): RelatedCall[] {
+		const calls = nestedCalls.get(toolCallId) ?? [];
+		nestedCalls.delete(toolCallId);
+		return calls;
+	}
 
 	/**
 	 * Sync the catalog (cheap enough for every use point, and a no-op when
@@ -638,6 +664,7 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		catalog.connect(() => pi.getCommands());
 		apiContext = ctx;
 		pendingApiSkills = [];
+		nestedCalls = new Map();
 		residency.clear();
 		catalog.syncFromPi();
 		residency.reconcile(ctx);
@@ -667,6 +694,7 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		catalog.disconnect();
 		apiContext = undefined;
 		pendingApiSkills = [];
+		nestedCalls = new Map();
 		residency.clear();
 		firstRead.clear();
 	});
@@ -691,6 +719,8 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		flushPendingApiSkills();
 		residency.releaseAll();
 		firstRead.settle();
+		// Every script of this turn has returned its result by now.
+		nestedCalls = new Map();
 	});
 
 	// Multi-skill prompts are handled entirely by the extension so both the TUI
@@ -726,6 +756,11 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 			{ includeLeading: true },
 		);
 		if (!result) return;
+		// The one skill a prompt invokes is the skill in use: $PI_SKILL_DIR and
+		// skill-relative paths resolve against it, as after a read of its
+		// SKILL.md. A prompt that invokes several skills leaves none in use, so
+		// an earlier skill's directory cannot stand in for the ones now invoked.
+		residency.activeSkill = result.skills.length === 1 ? catalog.skills.get(result.skills[0]!.name) : undefined;
 		if (isOrdinarySingleLeadingSkillCommand(event.text, result.skills)) {
 			// Keep core's layout without letting its expansion bypass the guidance.
 			// Only injected referenced bodies need rows of their own.
@@ -754,6 +789,8 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 	// General skill guidance rides in the system prompt of every request; the
 	// per-skill blocks stay dirs-only (skill-delivery.ts skillContextBlock).
 	registerAgentSkillsPrompt(pi);
+	// [skill] rows reach the model inside the prompt that follows them (skill-row-merge.ts).
+	registerSkillRowMerge(pi);
 	// Forced prompts replace the request head after context_with_system; this
 	// re-asserts the guidance on the final payload when the forced text was
 	// built from pi's own prompt (agent-skills-prompt.ts reassertAgentSkillsSection).
@@ -773,11 +810,26 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 	});
 
 	pi.on("tool_call", async (event, ctx) => {
-		const input = event.input as Record<string, unknown>;
 		// A run can span discovery (startup turns), and pi before 1.3.0 skipped
 		// before_agent_start for idle-triggered turns: catch up before this tool runs.
 		refreshFirstReadIfStale(ctx);
+		// Pi sets parentToolCallId on calls another tool made (a codemode script).
+		const parentToolCallId = event.parentToolCallId;
+		// Check delivered skill bodies against their files before this tool can change one:
+		// a delivery the agent then edits stays the first load. Outside the session
+		// (before session_start, after shutdown) pi's ctx must not be read.
+		if (parentToolCallId === undefined && sessionInitialized) firstRead.observeDeliveries(ctx);
+		const decision = guardToolCall(event, ctx, parentToolCallId === undefined);
+		if (!decision?.block && parentToolCallId !== undefined) rememberNestedCall(parentToolCallId, event.toolName, event.input as Record<string, unknown>);
+		return decision;
+	});
 
+	/**
+	 * Path guards for one tool call. Input corrections apply to every call; only
+	 * a top-level read can be a first load, because only its result reaches the model.
+	 */
+	function guardToolCall(event: ToolCallEvent, ctx: ExtensionContext, topLevel: boolean): ToolCallEventResult | undefined {
+		const input = event.input as Record<string, unknown>;
 		if (event.toolName === "bash" && typeof input.command === "string") {
 			const original = input.command;
 			process.env.PI_WORKSPACE = ctx.cwd;
@@ -826,11 +878,26 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 					if (uniqueSkillResource) input.path = uniqueSkillResource;
 				}
 			}
-			firstRead.prepareRead(event, ctx);
+			if (topLevel) firstRead.prepareRead(event as Parameters<typeof firstRead.prepareRead>[0], ctx);
 		}
-	});
+		return undefined;
+	}
 
 	pi.on("tool_result", async (event, ctx) => {
+		if (event.parentToolCallId !== undefined) {
+			// A call a codemode script made. The script receives this result as a
+			// program value (a structured value when the tool declares one), so it
+			// stays exactly as the tool returned it; changing its content would make
+			// pi drop that value. Only the script's own result reaches the model, and
+			// completion and delivery act there. A skill read still makes that skill
+			// active, so the script's later commands can use $PI_SKILL_DIR.
+			if (!event.isError) {
+				const skill = delivery.skillLoadedBy(event as unknown as DeliveryEvent, ctx);
+				if (skill) residency.activeSkill = skill;
+			}
+			return;
+		}
+		const related = takeNestedCalls(event.toolCallId);
 		// Discovery can complete while the tool ran: result handling must see the skills pi has now.
 		refreshFirstReadIfStale(ctx);
 		if (sessionInitialized) residency.reconcile(ctx);
@@ -842,15 +909,25 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		// v1 explicit ownership: the producing tool owns raw reads and skill loading (see README).
 		const owner = (event as { details?: { piBetterSkills?: { version?: unknown; handling?: unknown } } }).details?.piBetterSkills;
 		if (owner?.version === 1 && owner.handling === "explicit") return;
+		// A call that names several SKILL.md files (a script that reads several) gets nothing added.
+		const severalNamed = firstRead.namesSeveralSkills(event.toolName, event.input as Record<string, unknown>, related, ctx.cwd);
 		// A first SKILL.md load becomes complete before delivery decorates it.
-		const { completion: completed, laterLoad, firstLoad } = firstRead.completeResult(event as unknown as DeliveryEvent, ctx);
+		const { completion: completed, laterLoad, firstLoads = [], attributedLoad } = firstRead.completeResult(
+			event as unknown as DeliveryEvent,
+			ctx,
+			related,
+			severalNamed,
+		);
 		// A later load stays native, but it still names the skill in use.
 		if (laterLoad) residency.activeSkill = laterLoad;
 		const toolEvent = { ...event, content: completed?.content ?? event.content } as unknown as DeliveryEvent;
-		const plan = delivery.buildDeliveryPlan(toolEvent, ctx, laterLoad);
+		// Only a skill this result loads for the first time gets delivery's additions.
+		const firstLoadKeys = new Set(firstLoads.map((skill) => realpathOrResolve(skill.filePath)));
+		const loadedEarlier = (skill: SkillRecord) => !firstLoadKeys.has(realpathOrResolve(skill.filePath)) && firstRead.isLoaded(skill);
+		const plan = delivery.buildDeliveryPlan(toolEvent, ctx, loadedEarlier, related, severalNamed);
 		const delivered = plan ? await delivery.applyDeliveryPlan(toolEvent, plan, ctx) : undefined;
 		// A load that only output content identifies still lists its references.
-		const attributedIndex = delivery.attributedReferenceIndex(firstLoad, plan);
+		const attributedIndex = delivery.attributedReferenceIndex(attributedLoad, plan);
 		if (!completed && !attributedIndex) return delivered;
 		const content = [...(delivered?.content ?? toolEvent.content), ...(attributedIndex ? [{ type: "text" as const, text: attributedIndex }] : [])];
 		return completed ? { content, details: completed.details } : { content };

@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
 	contentText,
+	normalizeSkillText,
 	realpathOrResolve,
 	resultConfirmsFullSkillBody,
 	skillDocument,
@@ -12,6 +13,7 @@ import {
 } from "./skill-catalog";
 import { skillContextBlock } from "./skill-delivery";
 import { outputViews, skillLoadEvidence } from "./skill-load-evidence";
+import { createDeliveredBodyMatcher } from "./skill-residency";
 
 /**
  * First-load completeness. Models often load a SKILL.md with a line range
@@ -22,6 +24,10 @@ import { outputViews, skillLoadEvidence } from "./skill-load-evidence";
  * any other tool whose output shows part of the file gets the complete body
  * appended, whatever the tool is called and however it names the file. Every later load is
  * left native, so the agent can page through a skill it is editing.
+ *
+ * A complete body already delivered into the conversation is the first load
+ * too: a /skill: prompt, a [skill] row, a skill API delivery, or a reference
+ * or glob skill inside a tool result. A read after it is a later load.
  *
  * "Session" means the active branch since its latest compaction: compaction
  * starts over, and tree navigation or resume rebuilds from the branch.
@@ -45,12 +51,35 @@ type Block = ToolResultEvent["content"][number];
 type Completion = { content: Block[]; details?: Record<string, unknown> };
 /**
  * A first load may need completing; a later load names its skill so delivery
- * leaves the result exactly as the tool returned it. `firstLoad` names a
- * first load that content attribution found, once the result holds the whole
- * body (complete, or completed here): delivery's own attribution needs a
- * SKILL.md path in the input and the body as plain text.
+ * leaves the result exactly as the tool returned it. `firstLoads` lists the
+ * skills this result loaded for the first time (a script can print several).
+ * `attributedLoad` names the first load that content attribution found, once
+ * the result holds the whole body (complete, or completed here): delivery's
+ * own attribution needs a SKILL.md path in the input of the call, or of a
+ * call its codemode script made, and the body as plain text. A call that
+ * names several SKILL.md files has none, because it gets nothing added.
  */
-export type LoadOutcome = { completion?: Completion; laterLoad?: SkillRecord; firstLoad?: SkillRecord };
+export type LoadOutcome = { completion?: Completion; laterLoad?: SkillRecord; firstLoads?: SkillRecord[]; attributedLoad?: SkillRecord };
+
+/** A call another tool made (a codemode script), as it ran or as pi recorded it on the result. */
+export type NestedCall = { toolName: string; input: Record<string, unknown> };
+
+/**
+ * The calls pi recorded on a stored tool result (`nestedCalls`, pi 0.99+;
+ * none on older results). pi drops arguments over its size limits and marks
+ * the record `complete: false`; such a record cannot show every SKILL.md the
+ * calls named, so `complete` is false then.
+ */
+function recordedNestedCalls(result: ToolResultMessage): { calls: NestedCall[]; complete: boolean } {
+	const record = (result as { nestedCalls?: { calls?: Array<{ name?: unknown; arguments?: unknown }>; complete?: unknown } }).nestedCalls;
+	if (!record || !Array.isArray(record.calls)) return { calls: [], complete: true };
+	const calls = record.calls.flatMap((call) =>
+		typeof call.name === "string" && call.arguments !== null && typeof call.arguments === "object"
+			? [{ toolName: call.name, input: call.arguments as Record<string, unknown> }]
+			: [],
+	);
+	return { calls, complete: record.complete !== false && calls.length === record.calls.length };
+}
 
 /**
  * pi's read renderer warns "Truncated: showing N of M lines" from
@@ -83,11 +112,28 @@ function rememberToolCalls(calls: Map<string, Record<string, unknown>>, content:
 	}
 }
 
+/** Index of the first branch entry after the branch's latest compaction (0 when it has none). */
+function epochStart(branch: readonly SessionEntry[]): number {
+	return branch.map((entry) => entry.type).lastIndexOf("compaction") + 1;
+}
+
 /** The messages after the branch's latest compaction (all of them when it has none). */
 function messagesSinceCompaction(branch: readonly SessionEntry[]): BranchMessage[] {
-	return branch
-		.slice(branch.map((entry) => entry.type).lastIndexOf("compaction") + 1)
-		.flatMap((entry) => (entry.type === "message" ? [entry.message] : []));
+	return branch.slice(epochStart(branch)).flatMap((entry) => (entry.type === "message" ? [entry.message] : []));
+}
+
+/**
+ * The model-visible text of an entry that can carry a delivered skill body:
+ * a prompt, an extension message ([skill] rows, API deliveries), or a
+ * successful tool result (references, glob skills, completed loads).
+ */
+function deliveryCarrierText(entry: SessionEntry): string | undefined {
+	if (entry.type === "custom_message") return contentText(entry.content);
+	if (entry.type !== "message") return undefined;
+	const { message } = entry;
+	if (message.role === "user") return contentText(message.content);
+	if (message.role === "toolResult" && !message.isError) return contentText(message.content);
+	return undefined;
 }
 
 /**
@@ -105,8 +151,16 @@ function* toolResultsSinceCompaction(branch: readonly SessionEntry[]): Generator
 export type SkillFirstRead = ReturnType<typeof createSkillFirstRead>;
 
 export function createSkillFirstRead(catalog: SkillCatalog) {
-	/** SKILL.md files (by real path) loaded on this branch since its latest compaction. */
+	/**
+	 * SKILL.md files (by real path) loaded on this branch since its latest
+	 * compaction, by a tool or by a delivered complete body. Like a first read,
+	 * a delivery counts for the rest of the session, even after the file changes.
+	 */
 	let loaded = new Set<string>();
+	/** The last branch entry already scanned for delivered bodies; later entries are scanned on demand. */
+	let deliveryTail: string | undefined;
+	/** Delivered-body matcher for the catalog's current skill map. */
+	let matcher: { skills: SkillCatalog["skills"]; match: ReturnType<typeof createDeliveredBodyMatcher> } | undefined;
 	/** First reads whose result has not arrived yet, by tool call id. */
 	let inFlight = new Map<string, SkillRecord>();
 	/**
@@ -125,6 +179,39 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 	}
 
 	/**
+	 * Keys of the skills whose complete body this entry delivered to the model.
+	 * The body is compared with the file as it is now: a delivery the file no
+	 * longer matches when it is first scanned does not count.
+	 */
+	function deliveredKeys(entry: SessionEntry): string[] {
+		const text = deliveryCarrierText(entry);
+		if (!text) return [];
+		if (matcher?.skills !== catalog.skills) matcher = { skills: catalog.skills, match: createDeliveredBodyMatcher(catalog.skills.values()) };
+		return matcher.match(normalizeSkillText(text)).map(keyOf);
+	}
+
+	/**
+	 * Count bodies delivered since the last scan. Runs before every top-level
+	 * tool call (`observeDeliveries`), so a delivery is checked against the
+	 * file before any tool can change it, and again before deciding whether a
+	 * load is the first. The prompt that delivers a /skill: body is stored after
+	 * before_agent_start, the last hook before the run's first tool call.
+	 */
+	function syncDeliveries(ctx: ExtensionContext): void {
+		const branch = ctx.sessionManager.getBranch();
+		const start = epochStart(branch);
+		let from = start;
+		for (let index = branch.length - 1; index >= start; index--) {
+			if (branch[index]!.id === deliveryTail) {
+				from = index + 1;
+				break;
+			}
+		}
+		for (const entry of branch.slice(from)) for (const key of deliveredKeys(entry)) loaded.add(key);
+		deliveryTail = branch.at(-1)?.id;
+	}
+
+	/**
 	 * The SKILL.md a successful result loaded, and whether the result already
 	 * holds all of it. Any `read` of the file counts, even a ranged one. Any
 	 * other tool counts when its output shows a run of consecutive file lines
@@ -138,35 +225,67 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 		input: Record<string, unknown>,
 		text: string,
 		cwd: string,
-	): { skill: SkillRecord; complete: boolean } | undefined {
+		related: readonly Record<string, unknown>[] = [],
+	): { skill?: SkillRecord; complete: boolean; completeSkills: SkillRecord[] } | undefined {
 		if (toolName === "read") {
 			const skill = readTarget(input, cwd);
-			return skill ? { skill, complete: false } : undefined;
+			return skill ? { skill, complete: false, completeSkills: [] } : undefined;
 		}
 		if (toolName === "edit" || toolName === "write") return undefined;
 
 		const candidates = new Map<string, SkillRecord>();
 		for (const skill of catalog.skills.values()) candidates.set(skill.filePath, skill);
-		for (const value of Object.values(input ?? {})) {
-			const named = typeof value === "string" ? catalog.findSkillReferencedByCommand(value, cwd) : undefined;
-			if (named && !candidates.has(named.filePath)) candidates.set(named.filePath, named);
+		// Calls a codemode script made can name a SKILL.md the script's own input does not.
+		for (const value of [input ?? {}, ...related].flatMap((values) => Object.values(values))) {
+			if (typeof value !== "string") continue;
+			for (const named of catalog.findSkillsReferencedByCommand(value, cwd)) {
+				if (!candidates.has(named.filePath)) candidates.set(named.filePath, named);
+			}
 		}
 
 		const views = outputViews(text);
 		let best: { skill: SkillRecord; complete: boolean; lines: number } | undefined;
 		let tied = false;
+		// A script can print several SKILL.md files: each one shown whole is a load of its own.
+		const completeSkills: SkillRecord[] = [];
 		for (const skill of candidates.values()) {
 			const doc = skillDocument(skill.filePath);
 			const evidence = doc ? skillLoadEvidence(doc, views) : undefined;
 			if (!doc || !evidence) continue;
+			const complete = evidence.complete || resultConfirmsFullSkillBody(text, doc.body);
+			if (complete) completeSkills.push(skill);
 			if (best && evidence.lines === best.lines) tied = true;
 			if (!best || evidence.lines > best.lines) {
-				const complete = evidence.complete || resultConfirmsFullSkillBody(text, doc.body);
 				best = { skill, complete, lines: evidence.lines };
 				tied = false;
 			}
 		}
-		return best && !tied ? { skill: best.skill, complete: best.complete } : undefined;
+		if (best && !tied) return { skill: best.skill, complete: best.complete, completeSkills };
+		// A tie names no single skill, but every skill shown whole is still a load.
+		return completeSkills.length > 0 ? { complete: false, completeSkills } : undefined;
+	}
+
+	/**
+	 * Whether a call names more than one SKILL.md, counting the calls its
+	 * codemode script made. A result of such a call gets nothing added
+	 * (index.ts). The decision rests on what the call names, never on what its
+	 * output happens to show, which shared lines, ties, and partial prints blur.
+	 */
+	function namesSeveralSkills(toolName: string, input: Record<string, unknown>, nested: readonly NestedCall[], cwd: string): boolean {
+		const named = new Set<string>();
+		for (const call of [{ toolName, input }, ...nested]) {
+			if (call.toolName === "edit" || call.toolName === "write") continue;
+			if (call.toolName === "read") {
+				const skill = readTarget(call.input ?? {}, cwd);
+				if (skill) named.add(keyOf(skill));
+				continue;
+			}
+			for (const value of Object.values(call.input ?? {})) {
+				if (typeof value !== "string") continue;
+				for (const skill of catalog.findSkillsReferencedByCommand(value, cwd)) named.add(keyOf(skill));
+			}
+		}
+		return named.size > 1;
 	}
 
 	/**
@@ -201,14 +320,27 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 		}
 	}
 
-	/** SKILL.md files (by real path) loaded on the active branch, counting only entries after its latest compaction. */
+	/**
+	 * SKILL.md files (by real path) loaded on the active branch, counting only
+	 * entries after its latest compaction: tool loads and delivered bodies. The
+	 * scan also moves the delivery scan to the branch's end.
+	 */
 	function loadedOnBranch(ctx: ExtensionContext): Set<string> {
+		const branch = ctx.sessionManager.getBranch();
 		const found = new Set<string>();
-		for (const { result, input } of toolResultsSinceCompaction(ctx.sessionManager.getBranch())) {
+		for (const { result, input } of toolResultsSinceCompaction(branch)) {
 			if (result.isError) continue;
-			const load = loadedSkill(result.toolName, input, contentText(result.content), ctx.cwd);
-			if (load) found.add(keyOf(load.skill));
+			const nested = recordedNestedCalls(result);
+			const load = loadedSkill(result.toolName, input, contentText(result.content), ctx.cwd, nested.calls.map((call) => call.input));
+			if (!load) continue;
+			// As live: a call that names several SKILL.md files loaded only the skills it showed whole.
+			// A record that lost call arguments may hide a name, so it counts the same way.
+			const severalNamed = !nested.complete || namesSeveralSkills(result.toolName, input, nested.calls, ctx.cwd);
+			if (load.skill && (load.complete || !severalNamed)) found.add(keyOf(load.skill));
+			for (const skill of load.completeSkills) found.add(keyOf(skill));
 		}
+		for (const entry of branch.slice(epochStart(branch))) for (const key of deliveredKeys(entry)) found.add(key);
+		deliveryTail = branch.at(-1)?.id;
 		return found;
 	}
 
@@ -240,7 +372,9 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 	function prepareRead(event: ToolCallEvent, ctx: ExtensionContext): void {
 		if (event.toolName !== "read" || !fullFirstSkillReadEnabled()) return;
 		const skill = readTarget(event.input, ctx.cwd);
-		if (!skill || seen(keyOf(skill))) return;
+		if (!skill) return;
+		syncDeliveries(ctx);
+		if (seen(keyOf(skill))) return;
 		inFlight.set(event.toolCallId, skill);
 		delete event.input.offset;
 		delete event.input.limit;
@@ -249,43 +383,65 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 	/**
 	 * Record the load. A first load that is not complete yet gets a
 	 * completion; a later load is reported so it stays native. Failed results
-	 * never count.
+	 * never count. `related` holds the calls a codemode script made, which can
+	 * name the file the script printed. `severalNamed` (namesSeveralSkills):
+	 * the result gets nothing added, so a skill it shows only in part is not
+	 * loaded and a later read still completes it.
 	 */
-	function completeResult(event: ToolResultEvent, ctx: ExtensionContext): LoadOutcome {
+	function completeResult(event: ToolResultEvent, ctx: ExtensionContext, related: readonly NestedCall[] = [], severalNamed = false): LoadOutcome {
 		const firstRead = inFlight.get(event.toolCallId);
 		inFlight.delete(event.toolCallId);
 		if (event.isError) return {};
 
 		if (firstRead) {
 			loaded.add(keyOf(firstRead));
+			const firstLoads = [firstRead];
 			const raw = readRaw(firstRead);
-			if (raw === undefined || contentText(event.content) === raw) return {};
+			if (raw === undefined || contentText(event.content) === raw) return { firstLoads };
 			// Keep non-text blocks; the whole file replaces pi's (possibly capped) text.
 			return {
 				completion: {
 					content: [{ type: "text", text: raw }, ...event.content.filter((block) => block.type !== "text")],
 					details: detailsWithoutTruncation(event.details),
 				},
+				firstLoads,
 			};
 		}
 
 		const text = contentText(event.content);
-		const load = loadedSkill(event.toolName, event.input, text, ctx.cwd);
+		const load = loadedSkill(event.toolName, event.input, text, ctx.cwd, related.map((call) => call.input));
 		if (!load) return {};
 		const { skill, complete } = load;
-		const key = keyOf(skill);
+		syncDeliveries(ctx);
 		// A parallel first read still in flight makes this one a later load.
-		const first = !seen(key);
-		loaded.add(key);
-		if (!first) return { laterLoad: skill };
-		if (complete) return { firstLoad: skill };
-		if (event.toolName === "read" || !fullFirstSkillReadEnabled()) return {};
+		const first = skill !== undefined && !seen(keyOf(skill));
+		const firstLoads: SkillRecord[] = [];
+		if (skill && (complete || !severalNamed)) {
+			if (first) firstLoads.push(skill);
+			loaded.add(keyOf(skill));
+		}
+		for (const shown of load.completeSkills) {
+			if (seen(keyOf(shown))) continue;
+			loaded.add(keyOf(shown));
+			firstLoads.push(shown);
+		}
+		if (!skill) return { firstLoads };
+		if (!first) return { laterLoad: skill, firstLoads };
+		if (severalNamed) return { firstLoads };
+		if (complete) return { firstLoads, attributedLoad: skill };
+		if (event.toolName === "read" || !fullFirstSkillReadEnabled()) return { firstLoads };
 		const doc = skillDocument(skill.filePath);
-		if (!doc) return {};
+		if (!doc) return { firstLoads };
 		return {
 			completion: { content: [...event.content, { type: "text", text: completeBodyBlock(skill, doc, ctx.cwd) }] },
-			firstLoad: skill,
+			firstLoads,
+			attributedLoad: skill,
 		};
+	}
+
+	/** Whether the session has loaded this skill: by a tool, by a delivered body, or by a first read still in flight. */
+	function isLoaded(skill: SkillRecord): boolean {
+		return seen(keyOf(skill));
 	}
 
 	/** Calls that were blocked before running never produce a result; drop them at turn end. */
@@ -296,7 +452,8 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 	function clear(): void {
 		loaded = new Set();
 		inFlight = new Map();
+		deliveryTail = undefined;
 	}
 
-	return { rebuild, invalidate, refreshIfStale, prepareRead, completeResult, settle, clear };
+	return { rebuild, invalidate, refreshIfStale, observeDeliveries: syncDeliveries, prepareRead, completeResult, namesSeveralSkills, isLoaded, settle, clear };
 }

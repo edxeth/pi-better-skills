@@ -15,6 +15,9 @@ const SHELL_RULES = [
 	"Dynamic SKILL.md shell placeholders receive PI_SKILL_DIR and PI_WORKSPACE.",
 	"Do not run dynamic shell placeholders yourself or rerun their commands unless the user asks. The skill loader supplies their output or a skipped notice.",
 ];
+// Models (GPT-6 Astra in live runs) open a SKILL.md whose body a <skill> block already delivered.
+const LOADED_SKILL_RULE =
+	'A <skill name="…" location="…"> block in the conversation is that skill, already loaded: its complete SKILL.md body, frontmatter omitted. Work from that block. Open the file only for its exact lines, for example to edit the skill.';
 
 function head(messages: RequestMessages): { sections?: Record<string, string | null>; content: unknown } {
 	const first = messages[0];
@@ -31,6 +34,12 @@ describe("AGENT_SKILLS_SECTION wording", () => {
 		for (const rule of [...PATH_RULES, ...SHELL_RULES]) {
 			expect(AGENT_SKILLS_SECTION).toContain(rule);
 		}
+	});
+
+	it("tells the model that a delivered <skill> block is the loaded skill", () => {
+		expect(AGENT_SKILLS_SECTION).toContain("<loaded_skills>");
+		expect(AGENT_SKILLS_SECTION).toContain(LOADED_SKILL_RULE);
+		expect(AGENT_SKILLS_SECTION.indexOf("</loaded_skills>")).toBeGreaterThan(AGENT_SKILLS_SECTION.indexOf(LOADED_SKILL_RULE));
 	});
 
 	it("carries no per-skill fields", () => {

@@ -4,8 +4,8 @@ import { payloadSystemSlots } from "./payload-system-slots";
 /**
  * General skill guidance at system-prompt level, injected on EVERY model
  * request through the public context_with_system hook (the same seam the
- * pi-docs strip uses in pi-docs.ts). The <path_policy> and
- * <dynamic_skill_shell> rules are shared across skills. Per-skill
+ * pi-docs strip uses in pi-docs.ts). The <path_policy>,
+ * <dynamic_skill_shell> and <loaded_skills> rules are shared across skills. Per-skill
  * <skill_context> blocks keep only <skill_dir>/<workspace_dir>
  * (skill-delivery.ts), so the general rules exist exactly once per request
  * instead of once per delivered body.
@@ -29,6 +29,9 @@ export const AGENT_SKILLS_SECTION = [
 	"    Dynamic SKILL.md shell placeholders receive PI_SKILL_DIR and PI_WORKSPACE.",
 	"    Do not run dynamic shell placeholders yourself or rerun their commands unless the user asks. The skill loader supplies their output or a skipped notice.",
 	"  </dynamic_skill_shell>",
+	"  <loaded_skills>",
+	'    A <skill name="…" location="…"> block in the conversation is that skill, already loaded: its complete SKILL.md body, frontmatter omitted. Work from that block. Open the file only for its exact lines, for example to edit the skill.',
+	"  </loaded_skills>",
 	"</agent_skills>",
 ].join("\n");
 

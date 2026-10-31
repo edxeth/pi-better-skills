@@ -254,16 +254,19 @@ export function createSkillCatalog(options: { onCatalogChange?: () => void } = {
 		return matching;
 	}
 
-	function findSkillReferencedByCommand(command: string, cwd: string): SkillRecord | undefined {
+	/** Every skill whose SKILL.md the command names, in order of first mention. */
+	function findSkillsReferencedByCommand(command: string, cwd: string): SkillRecord[] {
+		const found: SkillRecord[] = [];
 		for (const match of command.matchAll(/(?:^|[\s"'])((?:\.?\.?\/|\/)?[^\s"']*SKILL\.md)\b/g)) {
 			const rawPath = match[1];
 			if (!rawPath) continue;
 			const path = isAbsolute(rawPath) ? rawPath : resolve(cwd, rawPath);
 			const skill = findSkillForPath(path);
-			if (skill) return skill;
+			if (skill && !found.some((known) => known.filePath === skill.filePath)) found.push(skill);
 		}
-		return undefined;
+		return found;
 	}
+
 
 	/** A skill-resource path, resolved against one preferred skill or the one skill that owns it. */
 	function resolveRelativeResource(relPath: string, preferredSkill?: SkillRecord): string | undefined {
@@ -346,7 +349,7 @@ export function createSkillCatalog(options: { onCatalogChange?: () => void } = {
 		disconnect,
 		syncFromPi,
 		findSkillForPath,
-		findSkillReferencedByCommand,
+		findSkillsReferencedByCommand,
 		resolveRelativeResource,
 	};
 }
