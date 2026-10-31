@@ -6,6 +6,7 @@ import { createEventBus, SessionManager, createBashTool, createReadTool, type Ex
 import { createSkillCatalog } from "../src/skill-catalog";
 import { createSkillFirstRead } from "../src/skill-first-read";
 import { loadSkillCommands } from "./support/skill-commands";
+import { withInjectedReferences } from "./support/env";
 
 /**
  * First-load completeness: the first time a SKILL.md is loaded in a session
@@ -1421,6 +1422,98 @@ describe("calls made inside a codemode script", () => {
 
 		expect(helper!.blocked).toBeUndefined();
 		expect(textOf(helper!.content)).toContain("HELLO-FROM-SKILL");
+	});
+});
+
+describe("reference lists with delivered bodies and codemode scripts", () => {
+	// README "Composing skills with inline references": a loaded skill gets a list of the skills that it
+	// names, and the list loads none of them. README "Skills load whole the first time": a delivered
+	// body is a first load, and codemode additions go on the script's result, once.
+	const PARENT_REL = ".pi/skills/parent-guide/SKILL.md";
+	const OTHER_PARENT_REL = ".pi/skills/other-parent/SKILL.md";
+	const CHILD_REL = ".pi/skills/child-guide/SKILL.md";
+	const CHILD_LAST_STEP = "Step 400: follow rule number 400 of the child-guide guide.";
+	/** A skill that names child-guide with a backticked reference. */
+	const parentSkill = (name: string, steps: number) => longSkill(name, steps).replace("# " + name + "\n", "# " + name + "\n\nUse `/child-guide` for the details.\n");
+	const files = () => ({ [PARENT_REL]: parentSkill("parent-guide", 20), [CHILD_REL]: longSkill("child-guide", 400) });
+	/** The script builds the parent's path at run time: the code names no SKILL.md. */
+	const RUNTIME_PATH = 'const p = [".pi", "skills", "parent-guide", "SKILL" + ".md"].join("/");';
+
+	it("still gives a skill that only a reference list names its whole first load", async () => {
+		const project = await setup(files());
+		const parentPath = join(project.root, PARENT_REL);
+		const childPath = join(project.root, CHILD_REL);
+		const sent = await project.prompt("/skill:parent-guide check the steps");
+		expect(sent).toContain("<referenced_skills>");
+		expect(sent).toContain("<location>" + childPath + "</location>");
+		expect(sent).not.toContain(CHILD_LAST_STEP);
+
+		const child = await project.run("read", { path: childPath, offset: 1, limit: 30 });
+		expect(child.args).toEqual({ path: childPath });
+		expect(child.text).toContain(CHILD_LAST_STEP);
+
+		// The /skill: block delivered the parent, reference list included: its read is a later load.
+		const parent = await project.run("read", { path: parentPath, offset: 1, limit: 5 });
+		expect(parent.args).toEqual({ path: parentPath, offset: 1, limit: 5 });
+		expect(parent.text).toBe(await project.native("read", { path: parentPath, offset: 1, limit: 5 }));
+	});
+
+	it("counts a referenced body that the restore switch injected as loaded", async () => {
+		await withInjectedReferences(async () => {
+			const project = await setup(files());
+			const childPath = join(project.root, CHILD_REL);
+			await project.prompt("/skill:parent-guide check the steps");
+			const rows = project.sessionManager.getEntries().flatMap((entry) => (entry.type === "custom_message" ? [String(entry.content)] : []));
+			expect(rows.some((row) => row.includes(CHILD_LAST_STEP))).toBe(true);
+
+			const child = await project.run("read", { path: childPath, offset: 1, limit: 30 });
+
+			expect(child.args).toEqual({ path: childPath, offset: 1, limit: 30 });
+			expect(child.text).toBe(await project.native("read", { path: childPath, offset: 1, limit: 30 }));
+		});
+	});
+
+	it("puts one reference list on the codemode result and leaves the nested read exact", async () => {
+		const project = await setup(files());
+		const childPath = join(project.root, CHILD_REL);
+		let nested: Awaited<ReturnType<Parameters<Parameters<typeof project.codemode>[1]>[0]>> | undefined;
+
+		const result = await project.codemode(RUNTIME_PATH + " text(await tools.read({path: p}));", async (call) => {
+			nested = await call("read", { path: PARENT_REL });
+			return textOf(nested.content);
+		});
+
+		expect(nested!.handlerResult).toBeUndefined();
+		expect(textOf(nested!.content)).not.toContain("<referenced_skills>");
+		expect(countOf(result.text, "<referenced_skills>")).toBe(1);
+		expect(result.text).toContain("<location>" + childPath + "</location>");
+	});
+
+	it("puts one reference list on a codemode result that prints the skill JSON-escaped", async () => {
+		const project = await setup(files());
+		const childPath = join(project.root, CHILD_REL);
+
+		const result = await project.codemode(RUNTIME_PATH + " text(JSON.stringify(await tools.read({path: p})));", async (call) =>
+			JSON.stringify(textOf((await call("read", { path: PARENT_REL })).content)),
+		);
+
+		expect(countOf(result.text, "<referenced_skills>")).toBe(1);
+		expect(result.text).toContain("<location>" + childPath + "</location>");
+	});
+
+	// User decision (2026-10-31): a result that shows several skills gets nothing added; a reference list is an addition.
+	it("adds no reference list to a script that reads several skills", async () => {
+		const project = await setup({ ...files(), [OTHER_PARENT_REL]: parentSkill("other-parent", 40) });
+		const code = "for (const path of " + JSON.stringify([PARENT_REL, OTHER_PARENT_REL]) + ") text(await tools.read({path}));";
+		const printed = { text: "" };
+
+		const result = await project.codemode(code, async (call) => {
+			printed.text = textOf((await call("read", { path: PARENT_REL })).content) + "\n" + textOf((await call("read", { path: OTHER_PARENT_REL })).content);
+			return printed.text;
+		});
+
+		expect(result.text).toBe(printed.text);
+		expect(result.text).not.toContain("<referenced_skills>");
 	});
 });
 
