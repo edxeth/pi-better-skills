@@ -21,6 +21,8 @@ import {
 	DYNAMIC_BLOCK_PATTERN,
 	DYNAMIC_INLINE_PATTERN,
 	collectSkillReferences,
+	directSkillReferences,
+	formatReferenceIndex,
 	neutralizeDynamicPlaceholders,
 	type RefDeps,
 } from "./skill-refs";
@@ -134,11 +136,27 @@ async function executeDynamicShell(content: string, skill: SkillRecord, workspac
 	return transformed;
 }
 
+/** A delivered skill text followed by its reference index, when it has one. */
+export function withReferenceIndex(text: string, referenceIndex: string): string {
+	return referenceIndex ? text + "\n\n" + referenceIndex : text;
+}
+
+/** How a loaded skill's backticked references reach the model (reference-settings.ts). */
+export type ReferencePolicy = {
+	/** The restore switch: inject referenced bodies instead of listing them. */
+	injectBodies(): boolean;
+	/** False for a skill on the user's exclusion list: its references are ignored. */
+	expands(name: string): boolean;
+};
+
 export type SkillDelivery = ReturnType<typeof createSkillDelivery>;
 
 type DeliveryRef = ReturnType<typeof collectSkillReferences>[number];
-/** One glob-matched skill to prepend, with its document and carried references. */
-type DeliveryPrepend = { skill: SkillRecord; doc: SkillDocument; refs: DeliveryRef[] };
+/**
+ * One glob-matched skill to prepend, with its document and its references:
+ * injected bodies with the restore switch, otherwise a reference index.
+ */
+type DeliveryPrepend = { skill: SkillRecord; doc: SkillDocument; refs: DeliveryRef[]; referenceIndex: string };
 /** A fully built, not-yet-applied skill delivery for one tool result. */
 type SkillDeliveryPlan = {
 	directSkill: SkillRecord | undefined;
@@ -149,6 +167,8 @@ type SkillDeliveryPlan = {
 	modelOverride: { model?: string; thinking?: string } | undefined;
 	prepends: DeliveryPrepend[];
 	appends: DeliveryRef[];
+	/** The direct skill's reference index, appended as one trailing block; empty with the restore switch. */
+	referenceIndex: string;
 };
 export type DeliveryEvent = {
 	toolName: string;
@@ -161,9 +181,10 @@ export type DeliveryEvent = {
 export function createSkillDelivery(deps: {
 	catalog: SkillCatalog;
 	residency: SkillResidency;
+	references: ReferencePolicy;
 	applyOverrides: (fields: { model?: string; thinking?: string }, ctx: ExtensionContext) => Promise<void>;
 }) {
-	const { catalog, residency, applyOverrides } = deps;
+	const { catalog, residency, references, applyOverrides } = deps;
 
 	function refDeps(cwd: string): RefDeps {
 		return {
@@ -174,7 +195,39 @@ export function createSkillDelivery(deps: {
 			readBody: (skill) => skillDocument(skill.filePath)?.body,
 			decorate: (body, skill) => insertSkillContext(body, skill, cwd),
 			alreadyInjected: (name) => residency.hasKnown(name),
+			expandsReferences: (name) => references.expands(name),
 		};
+	}
+
+	/**
+	 * The reference index for one loaded skill text: the name, description and
+	 * location of each skill it names. Empty when it names none, or when the
+	 * skill is on the exclusion list. Like injection, it claims nothing: the
+	 * named skills are not loaded, so a later read of one is a first load.
+	 */
+	function referenceIndex(parentName: string, text: string): string {
+		if (!references.expands(parentName)) return "";
+		const entries = directSkillReferences(parentName, text, (name) => catalog.skills.get(name)).flatMap((skill) => {
+			const doc = skillDocument(skill.filePath);
+			// An unreadable skill is left out, as injection leaves it out.
+			return doc ? [{ name: skill.name, description: doc.description ?? "", filePath: skill.filePath }] : [];
+		});
+		return formatReferenceIndex(entries);
+	}
+
+	/**
+	 * The reference index for a first load that only content attribution found
+	 * (skill-first-read.ts `firstLoad`): a tool whose input names no SKILL.md
+	 * path, or whose output is escaped text. Empty with the restore switch,
+	 * which keeps injection to the loads that delivery attributes, and when the
+	 * plan's own direct skill is that skill, since the plan carries its index.
+	 */
+	function attributedReferenceIndex(firstLoad: SkillRecord | undefined, plan: SkillDeliveryPlan | undefined): string {
+		if (!firstLoad || references.injectBodies()) return "";
+		const direct = plan?.directSkill;
+		if (direct && realpathOrResolve(direct.filePath) === realpathOrResolve(firstLoad.filePath)) return "";
+		const doc = skillDocument(firstLoad.filePath);
+		return doc ? referenceIndex(firstLoad.name, doc.raw) : "";
 	}
 
 	function confirmedCompleteSkillRead(event: { content: Array<{ type: string; text?: string }> }, skill: SkillRecord): boolean {
@@ -241,6 +294,7 @@ export function createSkillDelivery(deps: {
 		// keys, lists, bases, and path-looking strings can all trigger a match,
 		// so wrapped file tools and shell tools keep the same behavior.
 		// Candidates must exist on disk.
+		const injectReferences = references.injectBodies();
 		const prepends: DeliveryPrepend[] = [];
 		const candidatePaths = extractPathCandidates(event.input, ctx.cwd).filter((candidate) => existsSync(candidate));
 		for (const candidate of catalog.skills.values()) {
@@ -252,8 +306,11 @@ export function createSkillDelivery(deps: {
 			if (!candidatePaths.some((path) => matchesGlobs(path, candidate.globs!))) continue;
 			const doc = skillDocument(candidate.filePath);
 			if (!doc) continue; // unreadable skills are skipped without claims
-			const refs = collectSkillReferences(candidate.name, doc.raw, refDeps(ctx.cwd));
-			prepends.push({ skill: candidate, doc, refs });
+			prepends.push(
+				injectReferences
+					? { skill: candidate, doc, refs: collectSkillReferences(candidate.name, doc.raw, refDeps(ctx.cwd)), referenceIndex: "" }
+					: { skill: candidate, doc, refs: [], referenceIndex: referenceIndex(candidate.name, doc.raw) },
+			);
 		}
 
 		if (!skill && prepends.length === 0) return undefined;
@@ -272,6 +329,7 @@ export function createSkillDelivery(deps: {
 		const decorateIndex = bodyBlockIndex >= 0 ? bodyBlockIndex : event.content.findIndex((block) => block.type === "text");
 		let modelOverride: { model?: string; thinking?: string } | undefined;
 		const appends: DeliveryRef[] = [];
+		let directReferenceIndex = "";
 		if (skill && decorateIndex >= 0) {
 			const decorated = event.content[decorateIndex];
 			if (bodyBlockIndex >= 0) {
@@ -291,7 +349,9 @@ export function createSkillDelivery(deps: {
 			}
 			// Collect references from every original text block, not just the
 			// decorated one: wrapped tools can split a body across blocks.
-			appends.push(...collectSkillReferences(skill.name, contentText(event.content), refDeps(ctx.cwd)));
+			const resultText = contentText(event.content);
+			if (injectReferences) appends.push(...collectSkillReferences(skill.name, resultText, refDeps(ctx.cwd)));
+			else directReferenceIndex = referenceIndex(skill.name, resultText);
 		}
 
 		return {
@@ -302,6 +362,7 @@ export function createSkillDelivery(deps: {
 			modelOverride,
 			prepends,
 			appends,
+			referenceIndex: directReferenceIndex,
 		};
 	}
 
@@ -331,14 +392,17 @@ export function createSkillDelivery(deps: {
 				completedByThisResult.add(skill.name);
 			}
 
-			// Prepend glob-matched skills. Passive injection: collect backticked
-			// references, add path context, and neutralize (never execute)
-			// dynamic shell placeholders. The skill's own text is never rewritten.
+			// Prepend glob-matched skills. Passive injection: add path context,
+			// neutralize (never execute) dynamic shell placeholders, and carry the
+			// skill's references. The skill's own text is never rewritten.
 			for (const prepend of plan.prepends) {
 				if (!claimForResult(prepend.skill.name)) continue;
 				const injectionClaims = new Set([prepend.skill.name]);
 				try {
-					let injectedText = neutralizeDynamicPlaceholders(insertSkillContext(prepend.doc.raw, prepend.skill, ctx.cwd));
+					let injectedText = withReferenceIndex(
+						neutralizeDynamicPlaceholders(insertSkillContext(prepend.doc.raw, prepend.skill, ctx.cwd)),
+						prepend.referenceIndex,
+					);
 					for (const ref of prepend.refs) {
 						if (!claimForResult(ref.skill.name)) continue;
 						injectionClaims.add(ref.skill.name);
@@ -396,6 +460,10 @@ export function createSkillDelivery(deps: {
 				}
 				changed = true;
 			}
+			if (plan.referenceIndex) {
+				content.push({ type: "text", text: plan.referenceIndex });
+				changed = true;
+			}
 
 			// Apply model/thinking overrides from frontmatter. Awaiting keeps
 			// this handler's completion ordered before any agent_end
@@ -423,5 +491,5 @@ export function createSkillDelivery(deps: {
 		return undefined;
 	}
 
-	return { refDeps, buildDeliveryPlan, applyDeliveryPlan };
+	return { refDeps, referenceIndex, attributedReferenceIndex, buildDeliveryPlan, applyDeliveryPlan };
 }

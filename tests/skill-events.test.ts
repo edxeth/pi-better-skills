@@ -10,6 +10,7 @@ import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxProviderHand
 import type { AutocompleteProvider } from "@earendil-works/pi-tui";
 import extension from "../src/index";
 import { projectSkillCommands } from "./support/skill-commands";
+import { withInjectedReferences } from "./support/env";
 import {
 	SKILL_API_CHANNEL, type SkillApiDeliverReply, type SkillApiProbeReply, type SkillApiSuggestReply,
 } from "../src/skill-events";
@@ -221,7 +222,7 @@ test("delivering a skill whose file pi still lists but can no longer be read rep
 	}
 });
 
-test("idle delivery uses inline blocks, references, and persisted session residency", async () => {
+test("idle delivery lists the references of a delivered skill and detects persisted residency", async () => {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "pbs-delivery-")));
 	try {
 		writeSkill(root, "parent", PARENT);
@@ -239,20 +240,59 @@ test("idle delivery uses inline blocks, references, and persisted session reside
 		expect(pi.sent).toHaveLength(1);
 		// Idle: Pi appends the message at once and starts no turn.
 		expect(pi.sent[0].options).toBeUndefined();
-		expect(pi.sent[0].details.skills.map((skill) => skill.name)).toEqual(["parent", "child"]);
+		expect(pi.sent[0].details.skills.map((skill) => skill.name)).toEqual(["parent"]);
 		expect(pi.sent[0].content).toContain(`<skill_dir>${join(root, ".pi/skills/parent")}</skill_dir>`);
 		expect(pi.sent[0].content).toContain(`<workspace_dir>${root}</workspace_dir>`);
-		// A new request must detect the persisted message through the public session context APIs.
+		expect(pi.sent[0].content).toContain(`<location>${join(root, ".pi/skills/child/SKILL.md")}</location>`);
+		expect(pi.sent[0].content).not.toContain("Child instructions.");
+		// A new request must detect the persisted message through the public session
+		// context APIs. The child was only listed, so it is delivered now.
 		expect(pi.request("deliver", { names: ["parent", "child"] })).toEqual({
 			version: 1, operation: "deliver", outcomes: [
 				{ name: "parent", status: "already-resident" },
-				{ name: "child", status: "already-resident" },
+				{ name: "child", status: "delivered" },
 			],
 		});
-		expect(pi.sent).toHaveLength(1);
+		expect(pi.sent).toHaveLength(2);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
+});
+
+test("with the restore switch, idle delivery uses inline blocks, references, and persisted session residency", async () => {
+	await withInjectedReferences(async () => {
+		const root = realpathSync(mkdtempSync(join(tmpdir(), "pbs-delivery-")));
+		try {
+			writeSkill(root, "parent", PARENT);
+			writeSkill(root, "child", CHILD);
+			const pi = fakePi(root);
+			extension(pi.api as never);
+			await pi.start();
+			expect(pi.request("deliver", { names: ["missing", "parent", "parent"] })).toEqual({
+				version: 1, operation: "deliver", outcomes: [
+					{ name: "missing", status: "unknown" },
+					{ name: "parent", status: "delivered" },
+					{ name: "parent", status: "already-resident" },
+				],
+			});
+			expect(pi.sent).toHaveLength(1);
+			// Idle: Pi appends the message at once and starts no turn.
+			expect(pi.sent[0].options).toBeUndefined();
+			expect(pi.sent[0].details.skills.map((skill) => skill.name)).toEqual(["parent", "child"]);
+			expect(pi.sent[0].content).toContain(`<skill_dir>${join(root, ".pi/skills/parent")}</skill_dir>`);
+			expect(pi.sent[0].content).toContain(`<workspace_dir>${root}</workspace_dir>`);
+			// A new request must detect the persisted message through the public session context APIs.
+			expect(pi.request("deliver", { names: ["parent", "child"] })).toEqual({
+				version: 1, operation: "deliver", outcomes: [
+					{ name: "parent", status: "already-resident" },
+					{ name: "child", status: "already-resident" },
+				],
+			});
+			expect(pi.sent).toHaveLength(1);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
 });
 
 test("an idle delivery does not stay reserved on a branch without its message", async () => {

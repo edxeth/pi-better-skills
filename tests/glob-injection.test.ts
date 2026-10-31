@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { createEventBus, SessionManager, type SlashCommandInfo } from "@earendil-works/pi-coding-agent";
 import { loadSkillCommands } from "./support/skill-commands";
+import { withEnv, withInjectedReferences } from "./support/env";
 
 /**
  * Globs auto-injection through the registered tool_result handler. Structured
@@ -26,6 +27,11 @@ type FakeContext = {
 	cwd: string;
 	isProjectTrusted: () => boolean;
 	hasUI: boolean;
+	ui?: {
+		notify: (message: string, level: string) => void;
+		addAutocompleteProvider: () => void;
+		getEditorComponent: () => boolean;
+	};
 	sessionManager: SessionManager;
 };
 type Handler = (event: unknown, ctx: FakeContext) => unknown | Promise<unknown>;
@@ -112,7 +118,14 @@ function makeFakePi(cwd: string, commands: SlashCommandInfo[]) {
 	};
 }
 
-async function setupProject(files: Record<string, string>) {
+type ProjectOptions = {
+	/** Contents of pi-better-skills.json in the project's own agent directory. */
+	settings?: string;
+	/** Run with a UI whose notifications the test records. */
+	notify?: (message: string, level: string) => void;
+};
+
+async function setupProject(files: Record<string, string>, options: ProjectOptions = {}) {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-better-skills-globs-")));
 	for (const [relative, content] of Object.entries(files)) {
 		const full = join(root, relative);
@@ -121,9 +134,25 @@ async function setupProject(files: Record<string, string>) {
 	}
 	const extension = await loadExtension();
 	const { pi, ctx, setSessionContext, emit } = makeFakePi(root, await loadSkillCommands(root));
+	if (options.notify) {
+		ctx.hasUI = true;
+		// getEditorComponent reports another editor, so the ghost editor stays out of the fake UI.
+		ctx.ui = { notify: options.notify, addAutocompleteProvider: () => {}, getEditorComponent: () => true };
+	}
 	(extension as (pi: unknown) => void)(pi);
-	await emit("session_start", {});
+	// The extension reads its settings file at session start, from pi's agent directory.
+	if (options.settings === undefined) await emit("session_start", {});
+	else {
+		const agentDir = join(root, "agent");
+		mkdirSync(agentDir, { recursive: true });
+		writeFileSync(join(agentDir, "pi-better-skills.json"), options.settings);
+		await withEnv("PI_CODING_AGENT_DIR", agentDir, () => emit("session_start", {}));
+	}
 	return { root, ctx, pi, setSessionContext, emit, cleanup: () => rmSync(root, { recursive: true, force: true }) };
+}
+
+function copies(text: string, needle: string): number {
+	return text.split(needle).length - 1;
 }
 
 let nextToolCallId = 0;
@@ -762,59 +791,324 @@ describe("parallel final message delivery", () => {
 });
 
 describe("skill references in multi-block tool results", () => {
-	it("appends a shared referenced child only once when a prepend claims it first", async () => {
-		const parentBody = "---\nname: parent\ndescription: Parent guidance\n---\nParent marker. See \`/child\`.\n";
-		const childBody = "---\nname: child\ndescription: Child guidance\n---\nChild marker.\n";
-		const globbyBody = '---\nname: globby\ndescription: Glob guidance\nglobs: ["**/*.md"]\n---\nGlob marker. See \`/child\`.\n';
-		const project = await setupProject({
-			".pi/skills/parent/SKILL.md": parentBody,
-			".pi/skills/child/SKILL.md": childBody,
-			".pi/skills/globby/SKILL.md": globbyBody,
-		});
+	const parentBody = "---\nname: parent\ndescription: Parent guidance\n---\nParent marker. See \`/child\`.\n";
+	const childBody = "---\nname: child\ndescription: Child guidance\n---\nChild marker.\n";
+	const globbyBody = '---\nname: globby\ndescription: Glob guidance\nglobs: ["**/*.md"]\n---\nGlob marker. See \`/child\`.\n';
+	const sharedChildProject = (options?: ProjectOptions) =>
+		setupProject(
+			{
+				".pi/skills/parent/SKILL.md": parentBody,
+				".pi/skills/child/SKILL.md": childBody,
+				".pi/skills/globby/SKILL.md": globbyBody,
+			},
+			options,
+		);
+
+	it("lists a shared referenced child in each skill's index without injecting its body", async () => {
+		const project = await sharedChildProject();
 		try {
 			// The direct read of parent also names a .md path, so globby is
-			// prepended in the same plan. Both reference /child: the child
-			// body must be delivered exactly once (nested in the prepend).
+			// prepended in the same plan. Both name /child: each lists it once.
 			const skillPath = join(project.root, ".pi/skills/parent/SKILL.md");
-			const result = await deliverToolResult(project, toolResult("read", { path: skillPath }, parentBody));
-			const text = resultText(result);
-			expect(text.split("Child marker.").length - 1).toBe(1);
+			const childPath = join(project.root, ".pi/skills/child/SKILL.md");
+			const text = resultText(await deliverToolResult(project, toolResult("read", { path: skillPath }, parentBody)));
 			expect(text).toContain("Parent marker.");
 			expect(text).toContain("Glob marker.");
+			expect(text).not.toContain("Child marker.");
+			const entry = "    <name>child</name>\n    <description>Child guidance</description>\n    <location>" + childPath + "</location>";
+			expect(copies(text, entry)).toBe(2);
+			expect(copies(text, "This skill names these skills. Their text is not loaded.")).toBe(2);
 		} finally {
 			project.cleanup();
 		}
 	});
 
-	it("loads siblings from the skill body after notebook status blocks and deduplicates later reads", async () => {
-		const parentBody = "---\nname: notebook-parent\ndescription: Parent guidance\n---\nParent marker. See `/notebook-child`.\n";
-		const childBody = "---\nname: notebook-child\ndescription: Child guidance\n---\nNotebook child marker.\n";
+	it("with the restore switch, appends a shared referenced child only once when a prepend claims it first", async () => {
+		await withInjectedReferences(async () => {
+			const project = await sharedChildProject();
+			try {
+				// Both reference /child: the child body must be delivered exactly once (nested in the prepend).
+				const skillPath = join(project.root, ".pi/skills/parent/SKILL.md");
+				const text = resultText(await deliverToolResult(project, toolResult("read", { path: skillPath }, parentBody)));
+				expect(copies(text, "Child marker.")).toBe(1);
+				expect(text).toContain("Parent marker.");
+				expect(text).toContain("Glob marker.");
+				expect(text).not.toContain("<referenced_skills>");
+			} finally {
+				project.cleanup();
+			}
+		});
+	});
+
+	it("gives a skill on the exclusion list no reference index and keeps the index of the others", async () => {
+		const project = await sharedChildProject({ settings: JSON.stringify({ references: { exclude: ["parent"] } }) });
+		try {
+			const skillPath = join(project.root, ".pi/skills/parent/SKILL.md");
+			const childPath = join(project.root, ".pi/skills/child/SKILL.md");
+			const text = resultText(await deliverToolResult(project, toolResult("read", { path: skillPath }, parentBody)));
+			// parent is still delivered with its context; only globby lists the child.
+			expect(text).toContain("<skill_context>");
+			expect(text).toContain("Parent marker.");
+			expect(copies(text, "<location>" + childPath + "</location>")).toBe(1);
+			expect(text).not.toContain("Child marker.");
+		} finally {
+			project.cleanup();
+		}
+	});
+
+	it("with the restore switch, injects no referenced body for an excluded skill", async () => {
+		await withInjectedReferences(async () => {
+			const otherBody = "---\nname: other\ndescription: Other guidance\n---\nOther marker. See \`/child\`.\n";
+			const project = await setupProject(
+				{
+					".pi/skills/parent/SKILL.md": parentBody,
+					".pi/skills/other/SKILL.md": otherBody,
+					".pi/skills/child/SKILL.md": childBody,
+				},
+				{ settings: JSON.stringify({ references: { exclude: ["parent"] } }) },
+			);
+			try {
+				const parentPath = join(project.root, ".pi/skills/parent/SKILL.md");
+				const excluded = resultText(await deliverToolResult(project, toolResult("read", { path: parentPath }, parentBody)));
+				expect(excluded).toContain("Parent marker.");
+				expect(excluded).not.toContain("Child marker.");
+				const otherPath = join(project.root, ".pi/skills/other/SKILL.md");
+				const other = resultText(await deliverToolResult(project, toolResult("read", { path: otherPath }, otherBody)));
+				expect(copies(other, "Child marker.")).toBe(1);
+			} finally {
+				project.cleanup();
+			}
+		});
+	});
+
+	const notebookParent = "---\nname: notebook-parent\ndescription: Parent guidance\n---\nParent marker. See `/notebook-child`.\n";
+	const notebookChild = "---\nname: notebook-child\ndescription: Child guidance\n---\nNotebook child marker.\n";
+	/** A notebook-style read: status blocks first, then the skill text. */
+	const notebookRead = (skillPath: string) => {
+		const event = toolResult("exec", { code: "text(await Deno.readTextFile(" + JSON.stringify(skillPath) + "));" });
+		event.content = [
+			{ type: "text", text: "Script completed" },
+			{ type: "text", text: "Notebook startup information" },
+			{ type: "text", text: notebookParent },
+		];
+		return event;
+	};
+	const notebookRepeat = (first: ToolResultEvent) => {
+		const event = toolResult("exec", first.input);
+		event.content = [{ type: "text", text: "Script completed" }, { type: "text", text: notebookParent }];
+		return event;
+	};
+
+	it("lists siblings named in the skill body after notebook status blocks, on the first load only", async () => {
 		const project = await setupProject({
-			".pi/skills/notebook-parent/SKILL.md": parentBody,
-			".pi/skills/notebook-child/SKILL.md": childBody,
+			".pi/skills/notebook-parent/SKILL.md": notebookParent,
+			".pi/skills/notebook-child/SKILL.md": notebookChild,
 		});
 		try {
 			const skillPath = join(project.root, ".pi/skills/notebook-parent/SKILL.md");
-			const first = toolResult("exec", { code: "text(await Deno.readTextFile(" + JSON.stringify(skillPath) + "));" });
-			first.content = [
-				{ type: "text", text: "Script completed" },
-				{ type: "text", text: "Notebook startup information" },
-				{ type: "text", text: parentBody },
-			];
-			const result = await deliverToolResult(project, first);
-			expect(resultText(result).split("Notebook child marker.").length - 1).toBe(1);
+			const childPath = join(project.root, ".pi/skills/notebook-child/SKILL.md");
+			const first = notebookRead(skillPath);
+			const text = resultText(await deliverToolResult(project, first));
+			expect(text).toContain("    <name>notebook-child</name>\n    <description>Child guidance</description>\n    <location>" + childPath + "</location>");
+			expect(text).not.toContain("Notebook child marker.");
 			// Issue 9: the body-bearing block is the decorated one; status blocks
 			// stay verbatim and the context lands after the frontmatter.
-			expect(resultText(result)).toContain(
-				"---\nname: notebook-parent\ndescription: Parent guidance\n---\n\n<skill_context>",
-			);
-			expect(resultText(result)).toContain("Parent marker. See `/notebook-child`.");
-			expect(resultText(result).startsWith("Script completed")).toBe(true);
+			expect(text).toContain("---\nname: notebook-parent\ndescription: Parent guidance\n---\n\n<skill_context>");
+			expect(text).toContain("Parent marker. See `/notebook-child`.");
+			expect(text.startsWith("Script completed")).toBe(true);
 
-			const second = toolResult("exec", first.input);
-			second.content = [{ type: "text", text: "Script completed" }, { type: "text", text: parentBody }];
-			const repeated = await deliverToolResult(project, second);
-			expect(resultText(repeated)).not.toContain("Notebook child marker.");
+			// Path attribution and content attribution both name this load: one index.
+			expect(copies(text, "<referenced_skills>")).toBe(1);
+
+			const repeated = await deliverToolResult(project, notebookRepeat(first));
+			expect(resultText(repeated)).not.toContain("<referenced_skills>");
+		} finally {
+			project.cleanup();
+		}
+	});
+
+	// Content attribution (src/skill-load-evidence.ts) finds loads that name no
+	// SKILL.md path, and output that arrives JSON-escaped; their index must not
+	// depend on the path that delivery's own attribution needs.
+	const attributedParent =
+		"---\nname: attributed-parent\ndescription: Parent guide\n---\n\n# Unique parent guide\nRead this complete guidance for the parent.\nUse `/attributed-child`.\nFinish with a checklist for this task.\nThe final line confirms the entire parent text.\n";
+	const attributedChild = "---\nname: attributed-child\ndescription: Child guide\ndisable-model-invocation: true\n---\n\nCHILD PRIVATE BODY\n";
+	const attributedLoads: Array<[string, (skillPath: string) => ToolResultEvent]> = [
+		["a full read that names no path", () => toolResult("exec", { code: "print(open(p).read())" }, attributedParent)],
+		[
+			"a partial read that names no path",
+			() => toolResult("exec", { code: "print(open(p).read()[:n])" }, attributedParent.split("\n").slice(5, 9).join("\n")),
+		],
+		["a named read returned as JSON-escaped text", (skillPath) => toolResult("exec", { code: "cat " + skillPath }, JSON.stringify(attributedParent))],
+	];
+	for (const [label, load] of attributedLoads) {
+		it("lists the references of " + label + ", on the first load only", async () => {
+			const project = await setupProject({
+				".pi/skills/attributed-parent/SKILL.md": attributedParent,
+				".pi/skills/attributed-child/SKILL.md": attributedChild,
+			});
+			try {
+				const skillPath = join(project.root, ".pi/skills/attributed-parent/SKILL.md");
+				const childPath = join(project.root, ".pi/skills/attributed-child/SKILL.md");
+				const first = load(skillPath);
+				const text = resultText(await deliverToolResult(project, first));
+				expect(copies(text, "<referenced_skills>")).toBe(1);
+				expect(text).toContain("    <name>attributed-child</name>\n    <description>Child guide</description>\n    <location>" + childPath + "</location>");
+				expect(text).not.toContain("CHILD PRIVATE BODY");
+
+				const repeated = await deliverToolResult(project, { ...load(skillPath), input: first.input });
+				expect(resultText(repeated)).not.toContain("<referenced_skills>");
+			} finally {
+				project.cleanup();
+			}
+		});
+	}
+
+	it("with the restore switch, loads siblings from the skill body after notebook status blocks and deduplicates later reads", async () => {
+		await withInjectedReferences(async () => {
+			const project = await setupProject({
+				".pi/skills/notebook-parent/SKILL.md": notebookParent,
+				".pi/skills/notebook-child/SKILL.md": notebookChild,
+			});
+			try {
+				const skillPath = join(project.root, ".pi/skills/notebook-parent/SKILL.md");
+				const first = notebookRead(skillPath);
+				const text = resultText(await deliverToolResult(project, first));
+				expect(copies(text, "Notebook child marker.")).toBe(1);
+				expect(text).toContain("---\nname: notebook-parent\ndescription: Parent guidance\n---\n\n<skill_context>");
+				expect(text).toContain("Parent marker. See `/notebook-child`.");
+				expect(text.startsWith("Script completed")).toBe(true);
+
+				const repeated = await deliverToolResult(project, notebookRepeat(first));
+				expect(resultText(repeated)).not.toContain("Notebook child marker.");
+			} finally {
+				project.cleanup();
+			}
+		});
+	});
+});
+
+describe("skill references in /skill: commands", () => {
+	const parentBody = "---\nname: parent\ndescription: Parent guidance\n---\nParent marker. See `/child`.\n";
+	const childBody = "---\nname: child\ndescription: Child guidance\n---\nChild marker.\n";
+	const files = { ".pi/skills/parent/SKILL.md": parentBody, ".pi/skills/child/SKILL.md": childBody };
+	/** The [skill] rows sent as separate messages; the fake persists each one. */
+	const skillRows = (project: { ctx: FakeContext }) =>
+		project.ctx.sessionManager.getEntries().flatMap((entry) => (entry.type === "custom_message" ? [String(entry.content)] : []));
+
+	it("keeps core's single block for a leading command and carries the index inside it", async () => {
+		const project = await setupProject(files);
+		try {
+			const parentPath = join(project.root, ".pi/skills/parent/SKILL.md");
+			const childPath = join(project.root, ".pi/skills/child/SKILL.md");
+			const transformed = (await project.emit("input", { source: "user", text: "/skill:parent go" })) as { action?: string; text?: string };
+			expect(transformed.action).toBe("transform");
+			const text = transformed.text ?? "";
+			expect(text.startsWith('<skill name="parent" location="' + parentPath + '">')).toBe(true);
+			expect(text.endsWith("</referenced_skills>\n</skill>\n\ngo")).toBe(true);
+			expect(text).toContain("<location>" + childPath + "</location>");
+			expect(text).not.toContain("Child marker.");
+			expect(skillRows(project)).toEqual([]);
+		} finally {
+			project.cleanup();
+		}
+	});
+
+	it("gives a skill row its own index and adds no rows for the skills it names", async () => {
+		const project = await setupProject(files);
+		try {
+			const childPath = join(project.root, ".pi/skills/child/SKILL.md");
+			const transformed = (await project.emit("input", { source: "user", text: "please use /skill:parent now" })) as { text?: string };
+			expect(transformed.text).toBe("please use parent now");
+			const rows = skillRows(project);
+			expect(rows).toHaveLength(1);
+			expect(rows[0]).toContain("Parent marker.");
+			expect(rows[0]).toContain("<location>" + childPath + "</location>");
+			expect(rows[0]).not.toContain("Child marker.");
+		} finally {
+			project.cleanup();
+		}
+	});
+
+	it("gives an excluded skill no index in a command", async () => {
+		const project = await setupProject(files, { settings: JSON.stringify({ references: { exclude: ["parent"] } }) });
+		try {
+			const transformed = (await project.emit("input", { source: "user", text: "/skill:parent go" })) as { text?: string };
+			expect(transformed.text ?? "").toContain("Parent marker.");
+			expect(transformed.text ?? "").not.toContain("<referenced_skills>");
+		} finally {
+			project.cleanup();
+		}
+	});
+
+	it("with the restore switch, sends referenced skills as their own rows", async () => {
+		await withInjectedReferences(async () => {
+			const project = await setupProject(files);
+			try {
+				const transformed = (await project.emit("input", { source: "user", text: "/skill:parent go" })) as { text?: string };
+				expect(transformed.text).toBe("go");
+				const rows = skillRows(project);
+				expect(rows).toHaveLength(2);
+				expect(rows[0]).toContain("Parent marker.");
+				expect(rows[1]).toContain("Child marker.");
+				expect(rows.join("\n")).not.toContain("<referenced_skills>");
+			} finally {
+				project.cleanup();
+			}
+		});
+	});
+});
+
+describe("reference settings problems", () => {
+	const parentBody = "---\nname: parent\ndescription: Parent guidance\n---\nParent marker. See `/child`.\n";
+	const childBody = "---\nname: child\ndescription: Child guidance\n---\nChild marker.\n";
+	const files = { ".pi/skills/parent/SKILL.md": parentBody, ".pi/skills/child/SKILL.md": childBody };
+
+	it("reports a broken settings file at session start and applies no exclusions", async () => {
+		const notes: Array<[string, string]> = [];
+		const project = await setupProject(files, { settings: "{ broken", notify: (message, level) => notes.push([message, level]) });
+		try {
+			const settingsPath = join(project.root, "agent", "pi-better-skills.json");
+			expect(notes).toHaveLength(1);
+			expect(notes[0]?.[1]).toBe("error");
+			expect(notes[0]?.[0]).toStartWith("pi-better-skills: " + settingsPath + " is not valid JSON: ");
+			const parentPath = join(project.root, ".pi/skills/parent/SKILL.md");
+			const text = resultText(await deliverToolResult(project, toolResult("read", { path: parentPath }, parentBody)));
+			expect(text).toContain("<location>" + join(project.root, ".pi/skills/child/SKILL.md") + "</location>");
+		} finally {
+			project.cleanup();
+		}
+	});
+
+	it("prints settings problems to stderr when pi runs without a UI", async () => {
+		const printed: string[] = [];
+		const original = console.error;
+		console.error = (...args: unknown[]) => printed.push(args.join(" "));
+		try {
+			const project = await setupProject(files, { settings: '{ "references": { "exclude": "parent" } }' });
+			project.cleanup();
+		} finally {
+			console.error = original;
+		}
+		expect(printed).toHaveLength(1);
+		expect(printed[0]).toStartWith("pi-better-skills: ");
+		expect(printed[0]).toEndWith(': "references.exclude" must be an array of skill names, got "parent"');
+	});
+
+	it("warns once per session about excluded names that match no loaded skill", async () => {
+		const notes: Array<[string, string]> = [];
+		const project = await setupProject(files, {
+			settings: JSON.stringify({ references: { exclude: ["parent", "ghost-skill"] } }),
+			notify: (message, level) => notes.push([message, level]),
+		});
+		try {
+			const settingsPath = join(project.root, "agent", "pi-better-skills.json");
+			expect(notes).toEqual([]);
+			await project.emit("before_agent_start", { type: "before_agent_start", prompt: "go", systemPrompt: "" });
+			await project.emit("before_agent_start", { type: "before_agent_start", prompt: "again", systemPrompt: "" });
+			expect(notes).toEqual([
+				["pi-better-skills: " + settingsPath + ': "references.exclude" names skills that are not loaded: ghost-skill', "warning"],
+			]);
 		} finally {
 			project.cleanup();
 		}

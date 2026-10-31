@@ -138,6 +138,22 @@ describe("collectSkillReferences", () => {
 		expect(refs[0]?.decoratedBody).toContain("[dynamic shell skipped: passive reference injection]");
 	});
 
+	it("collects nothing for a root on the exclusion list", () => {
+		const refs = collectSkillReferences("parent", "Run `/grilling`.", {
+			...deps(["grilling"]),
+			expandsReferences: (name) => name !== "parent",
+		});
+		expect(refs).toEqual([]);
+	});
+
+	it("still injects an excluded referenced skill but ignores its own references", () => {
+		const refs = collectSkillReferences("parent", "Run `/child`.", {
+			...deps(["child", "grandchild"], { child: "Use `/grandchild`." }),
+			expandsReferences: (name) => name !== "child",
+		});
+		expect(refs.map((ref) => ref.skill.name)).toEqual(["child"]);
+	});
+
 	it("resolves disable-model-invocation skills (explicit author choice)", () => {
 		// resolve() is the caller's policy; DMI skills stay referenceable.
 		const refs = collectSkillReferences("parent", "Use `/secret`.", deps(["secret"]));

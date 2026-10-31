@@ -21,6 +21,7 @@ import { KeybindingsManager as TuiKeybindings, TUI_KEYBINDINGS, type Autocomplet
 import extension from "../src/index";
 import { SKILL_API_CHANNEL, type SkillApiDeliverReply, type SkillApiSuggestReply } from "../src/skill-events";
 import { piDocsSkillFilePath } from "../src/pi-docs";
+import { withInjectedReferences } from "./support/env";
 
 /**
  * Skills that extensions contribute through `resources_discover\`.skillPaths` reach
@@ -645,20 +646,60 @@ describe("history refresh and residency across the discovery boundary (real pi s
 		}
 	});
 
-	it("does not inject an extension child skill again after reload when the first input references it", async () => {
+	it("with the restore switch, does not inject an extension child skill again after reload when the first input references it", async () => {
+		await withInjectedReferences(async () => {
+			const ws = workspace();
+			const skillDir = join(ws.root, "ext-skills");
+			writeFile(join(skillDir, "child", "SKILL.md"), "---\nname: child\ndescription: Child\n---\n\nCHILD-UNIQUE-MARKER instructions.\n");
+			writeFile(join(ws.cwd, ".pi", "skills", "parent", "SKILL.md"), "---\nname: parent\ndescription: Parent\n---\n\nPARENT-UNIQUE-MARKER. Use `/child`.\n");
+			const started = await startSession(ws, { skillDirs: [skillDir] });
+			try {
+				expect(deliverViaApi(started, ["child"])).toEqual([{ name: "child", status: "delivered" }]);
+				await started.session.reload();
+				// No popup or API call between the reload and the first input.
+				await promptAndCapture(started, "x use /skill:parent now");
+				const rows = skillRows(started.session).join("\n");
+				expect(copies(rows, "PARENT-UNIQUE-MARKER")).toBe(1);
+				expect(copies(rows, "CHILD-UNIQUE-MARKER")).toBe(1);
+				expect(started.errors).toEqual([]);
+			} finally {
+				started.dispose();
+				ws.cleanup();
+			}
+		});
+	});
+
+	it("lists an extension child skill in the parent's index on the first input", async () => {
 		const ws = workspace();
 		const skillDir = join(ws.root, "ext-skills");
-		writeFile(join(skillDir, "child", "SKILL.md"), "---\nname: child\ndescription: Child\n---\n\nCHILD-UNIQUE-MARKER instructions.\n");
+		const childPath = writeFile(join(skillDir, "child", "SKILL.md"), "---\nname: child\ndescription: Child\n---\n\nCHILD-UNIQUE-MARKER instructions.\n");
 		writeFile(join(ws.cwd, ".pi", "skills", "parent", "SKILL.md"), "---\nname: parent\ndescription: Parent\n---\n\nPARENT-UNIQUE-MARKER. Use `/child`.\n");
 		const started = await startSession(ws, { skillDirs: [skillDir] });
 		try {
-			expect(deliverViaApi(started, ["child"])).toEqual([{ name: "child", status: "delivered" }]);
-			await started.session.reload();
-			// No popup or API call between the reload and the first input.
 			await promptAndCapture(started, "x use /skill:parent now");
 			const rows = skillRows(started.session).join("\n");
 			expect(copies(rows, "PARENT-UNIQUE-MARKER")).toBe(1);
-			expect(copies(rows, "CHILD-UNIQUE-MARKER")).toBe(1);
+			expect(copies(rows, "<location>" + childPath + "</location>")).toBe(1);
+			expect(copies(rows, "CHILD-UNIQUE-MARKER")).toBe(0);
+			expect(started.errors).toEqual([]);
+		} finally {
+			started.dispose();
+			ws.cleanup();
+		}
+	});
+
+	it("reads the exclusion list from the settings file in pi's agent directory", async () => {
+		const ws = workspace();
+		writeFile(join(ws.agentDir, "pi-better-skills.json"), JSON.stringify({ references: { exclude: ["parent"] } }));
+		writeFile(join(ws.cwd, ".pi", "skills", "child", "SKILL.md"), "---\nname: child\ndescription: Child\n---\n\nCHILD-UNIQUE-MARKER instructions.\n");
+		writeFile(join(ws.cwd, ".pi", "skills", "parent", "SKILL.md"), "---\nname: parent\ndescription: Parent\n---\n\nPARENT-UNIQUE-MARKER. Use `/child`.\n");
+		const started = await startSession(ws);
+		try {
+			await promptAndCapture(started, "x use /skill:parent now");
+			const rows = skillRows(started.session).join("\n");
+			expect(copies(rows, "PARENT-UNIQUE-MARKER")).toBe(1);
+			expect(rows).not.toContain("<referenced_skills>");
+			expect(rows).not.toContain("CHILD-UNIQUE-MARKER");
 			expect(started.errors).toEqual([]);
 		} finally {
 			started.dispose();

@@ -1,14 +1,21 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { SkillInvocationMessageComponent } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, SkillInvocationMessageComponent } from "@earendil-works/pi-coding-agent";
 import { Container, Spacer } from "@earendil-works/pi-tui";
 import { existsSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { registerAgentSkillsPayloadReassertion, registerAgentSkillsPrompt } from "./agent-skills-prompt";
 import { commandBaseLookup, isRewritableToken, plainWordSpans } from "./command-bases";
 import { registerPiDocsRequestStrip } from "./pi-docs";
+import {
+	readReferenceSettings,
+	referenceInjectionEnabled,
+	settingsFilePath,
+	type ReferenceSettings,
+	type SettingsProblem,
+} from "./reference-settings";
 import { createSkillCatalog, cwdPathExists, skillDocument, substitutePiPathVars } from "./skill-catalog";
 import { createSkillResidency } from "./skill-residency";
-import { createSkillDelivery, insertSkillContext, type DeliveryEvent } from "./skill-delivery";
+import { createSkillDelivery, insertSkillContext, withReferenceIndex, type DeliveryEvent, type ReferencePolicy } from "./skill-delivery";
 import { createSkillFirstRead } from "./skill-first-read";
 import { collectSkillReferences, hasResolvableReference, neutralizeDynamicPlaceholders, type RefDeps } from "./skill-refs";
 import { setupSkillAutocomplete } from "./skill-autocomplete";
@@ -342,7 +349,15 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		},
 	});
 	const residency = createSkillResidency(catalog);
-	const delivery = createSkillDelivery({ catalog, residency, applyOverrides: applySkillOverrides });
+	// Reference settings: read from pi's agent directory at each session start.
+	let referenceSettings: ReferenceSettings = { exclude: new Set(), problems: [] };
+	let referenceSettingsPath = "";
+	let excludedNamesChecked = false;
+	const references: ReferencePolicy = {
+		injectBodies: () => referenceInjectionEnabled(),
+		expands: (name) => !referenceSettings.exclude.has(name),
+	};
+	const delivery = createSkillDelivery({ catalog, residency, references, applyOverrides: applySkillOverrides });
 	const firstRead = createSkillFirstRead(catalog);
 	let sessionInitialized = false;
 	let apiContext: ExtensionContext | undefined;
@@ -379,6 +394,7 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		const outcomes: SkillDeliveryOutcome[] = [];
 		const staged = residency.stagedNames;
 		const direct: InlineSkillDisplay[] = [];
+		const injectReferences = references.injectBodies();
 		for (const name of names) {
 			const skill = catalog.skills.get(name);
 			const doc = skill && skillDocument(skill.filePath);
@@ -389,12 +405,15 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 			} else {
 				outcomes.push({ name, status: "delivered" });
 				staged.add(name);
-				// Same decoration as an inline /skill: invocation: passive placeholders plus <skill_context>.
-				direct.push(formatInlineSkillDisplay(skill, insertSkillContext(neutralizeDynamicPlaceholders(doc.body), skill, ctx.cwd)));
+				// Same decoration as an inline /skill: invocation: passive placeholders,
+				// <skill_context>, and the reference index unless the restore switch is set.
+				const body = neutralizeDynamicPlaceholders(doc.body);
+				const referenceIndex = injectReferences ? "" : delivery.referenceIndex(skill.name, body);
+				direct.push(formatInlineSkillDisplay(skill, withReferenceIndex(insertSkillContext(body, skill, ctx.cwd), referenceIndex)));
 			}
 		}
 		if (direct.length === 0) return outcomes;
-		const batch = commitRefExpansion(direct, delivery.refDeps(ctx.cwd), staged);
+		const batch = injectReferences ? commitRefExpansion(direct, delivery.refDeps(ctx.cwd), staged) : direct;
 		for (const skill of batch) residency.reserveQueued(skill.name);
 		if (ctx.isIdle()) {
 			pi.sendMessage(inlineSkillMessage(batch));
@@ -411,6 +430,35 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		const skills = pendingApiSkills.filter((skill) => residency.isQueued(skill.name));
 		pendingApiSkills = [];
 		if (skills.length > 0) pi.sendMessage(inlineSkillMessage(skills), { triggerTurn: false });
+	}
+
+	/** Settings problems show in the UI (interactive and RPC clients), or on stderr without one, as in print mode. */
+	function reportSettingsProblem(ctx: ExtensionContext, problem: SettingsProblem): void {
+		const message = "pi-better-skills: " + problem.message;
+		if (ctx.hasUI) ctx.ui.notify(message, problem.level);
+		else console.error(message);
+	}
+
+	function loadReferenceSettings(ctx: ExtensionContext): void {
+		referenceSettingsPath = settingsFilePath(getAgentDir());
+		referenceSettings = readReferenceSettings(referenceSettingsPath);
+		excludedNamesChecked = false;
+		for (const problem of referenceSettings.problems) reportSettingsProblem(ctx, problem);
+	}
+
+	/**
+	 * Once per session, at the first run: extension skills join pi's loaded set
+	 * only after session_start, so an earlier check would flag them.
+	 */
+	function warnUnknownExcludedSkills(ctx: ExtensionContext): void {
+		if (excludedNamesChecked) return;
+		excludedNamesChecked = true;
+		const unknown = [...referenceSettings.exclude].filter((name) => !catalog.skills.has(name));
+		if (unknown.length === 0) return;
+		reportSettingsProblem(ctx, {
+			level: "warning",
+			message: referenceSettingsPath + ': "references.exclude" names skills that are not loaded: ' + unknown.join(", "),
+		});
 	}
 
 	registerSkillApi(
@@ -586,6 +634,7 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 
 	pi.on("session_start", async (_event, ctx) => {
 		sessionInitialized = true;
+		loadReferenceSettings(ctx);
 		catalog.connect(() => pi.getCommands());
 		apiContext = ctx;
 		pendingApiSkills = [];
@@ -647,14 +696,16 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 	// Multi-skill prompts are handled entirely by the extension so both the TUI
 	// and the LLM see: skill rows first, cleaned user prompt second. Ordinary
 	// single leading `/skill:name` commands retain core's single-block layout,
-	// but include the same saved guidance as tool reads. Composite skills use
-	// the shared delivery plan so parents and referenced skills travel together.
+	// but include the same saved guidance as tool reads. A skill's reference
+	// index rides inside its own block; with the restore switch, referenced
+	// skills use the shared delivery plan so parents and children travel together.
 	pi.on("input", async (event, ctx) => {
 		if (event.source === "extension") return; // don't rewrite extension-injected text
 		// The first message can name a skill that only an extension's resources_discover added.
 		// Residency must see extension skills too before references are expanded against it.
 		catalog.syncFromPi();
 		residency.reconcile(ctx);
+		const injectReferences = references.injectBodies();
 		const result = extractInlineSkillDisplays(
 			event.text,
 			(name) => catalog.skills.get(name),
@@ -669,21 +720,26 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 			// Wrap the body with the same <skill_context> block the extension injects
 			// when a SKILL.md is read, so relative-path resolution applies to these
 			// multi-skill invocations too (core's own leading-skill block lacks it).
-			(body, skill) => insertSkillContext(body, skill, ctx.cwd),
+			// The reference index follows the body inside the same block.
+			(body, skill) =>
+				withReferenceIndex(insertSkillContext(body, skill, ctx.cwd), injectReferences ? "" : delivery.referenceIndex(skill.name, body)),
 			{ includeLeading: true },
 		);
 		if (!result) return;
 		if (isOrdinarySingleLeadingSkillCommand(event.text, result.skills)) {
 			// Keep core's layout without letting its expansion bypass the guidance.
-			if (!hasResolvableReference(result.skills[0].content, (name) => catalog.skills.get(name))) {
+			// Only injected referenced bodies need rows of their own.
+			const parent = result.skills[0];
+			const injectsBodies =
+				injectReferences && references.expands(parent.name) && hasResolvableReference(parent.content, (name) => catalog.skills.get(name));
+			if (!injectsBodies) {
 				return { action: "transform" as const, text: inlineSkillsIntoText(result.text, result.skills) };
 			}
 		}
 
 		// This local set prevents duplicate references within the transformed
 		// prompt without claiming that the prompt was actually delivered.
-		const stagedSkillNames = residency.stagedNames;
-		const batch = commitRefExpansion(result.skills, delivery.refDeps(ctx.cwd), stagedSkillNames);
+		const batch = injectReferences ? commitRefExpansion(result.skills, delivery.refDeps(ctx.cwd), residency.stagedNames) : result.skills;
 
 		const { text, messages } = planInlineSkillDelivery({ text: result.text, skills: batch }, Boolean(event.streamingBehavior));
 		const options = event.streamingBehavior ? { deliverAs: event.streamingBehavior } : undefined;
@@ -713,6 +769,7 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 	pi.on("before_agent_start", async (_event, ctx) => {
 		refreshFirstReadIfStale(ctx);
 		if (sessionInitialized) residency.reconcile(ctx);
+		warnUnknownExcludedSkills(ctx);
 	});
 
 	pi.on("tool_call", async (event, ctx) => {
@@ -786,14 +843,17 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		const owner = (event as { details?: { piBetterSkills?: { version?: unknown; handling?: unknown } } }).details?.piBetterSkills;
 		if (owner?.version === 1 && owner.handling === "explicit") return;
 		// A first SKILL.md load becomes complete before delivery decorates it.
-		const { completion: completed, laterLoad } = firstRead.completeResult(event as unknown as DeliveryEvent, ctx);
+		const { completion: completed, laterLoad, firstLoad } = firstRead.completeResult(event as unknown as DeliveryEvent, ctx);
 		// A later load stays native, but it still names the skill in use.
 		if (laterLoad) residency.activeSkill = laterLoad;
 		const toolEvent = { ...event, content: completed?.content ?? event.content } as unknown as DeliveryEvent;
 		const plan = delivery.buildDeliveryPlan(toolEvent, ctx, laterLoad);
 		const delivered = plan ? await delivery.applyDeliveryPlan(toolEvent, plan, ctx) : undefined;
-		if (!completed) return delivered;
-		return { content: delivered?.content ?? completed.content, details: completed.details };
+		// A load that only output content identifies still lists its references.
+		const attributedIndex = delivery.attributedReferenceIndex(firstLoad, plan);
+		if (!completed && !attributedIndex) return delivered;
+		const content = [...(delivered?.content ?? toolEvent.content), ...(attributedIndex ? [{ type: "text" as const, text: attributedIndex }] : [])];
+		return completed ? { content, details: completed.details } : { content };
 	});
 
 	// Restore original model/thinking when the agent finishes processing a user request.

@@ -45,9 +45,12 @@ type Block = ToolResultEvent["content"][number];
 type Completion = { content: Block[]; details?: Record<string, unknown> };
 /**
  * A first load may need completing; a later load names its skill so delivery
- * leaves the result exactly as the tool returned it.
+ * leaves the result exactly as the tool returned it. `firstLoad` names a
+ * first load that content attribution found, once the result holds the whole
+ * body (complete, or completed here): delivery's own attribution needs a
+ * SKILL.md path in the input and the body as plain text.
  */
-export type LoadOutcome = { completion?: Completion; laterLoad?: SkillRecord };
+export type LoadOutcome = { completion?: Completion; laterLoad?: SkillRecord; firstLoad?: SkillRecord };
 
 /**
  * pi's read renderer warns "Truncated: showing N of M lines" from
@@ -275,10 +278,14 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 		const first = !seen(key);
 		loaded.add(key);
 		if (!first) return { laterLoad: skill };
-		if (complete || event.toolName === "read" || !fullFirstSkillReadEnabled()) return {};
+		if (complete) return { firstLoad: skill };
+		if (event.toolName === "read" || !fullFirstSkillReadEnabled()) return {};
 		const doc = skillDocument(skill.filePath);
 		if (!doc) return {};
-		return { completion: { content: [...event.content, { type: "text", text: completeBodyBlock(skill, doc, ctx.cwd) }] } };
+		return {
+			completion: { content: [...event.content, { type: "text", text: completeBodyBlock(skill, doc, ctx.cwd) }] },
+			firstLoad: skill,
+		};
 	}
 
 	/** Calls that were blocked before running never produce a result; drop them at turn end. */

@@ -96,7 +96,7 @@ The first time a `SKILL.md` loads in a session, the model gets the whole file:
 - Any other tool whose output shows part of the file gets the skill's complete body appended as an extra block. This works whatever the tool is called and however it names the file: `head` or `sed` in bash, a notebook or code-mode cell, an MCP wrapper, or a tool that keeps only the end of long output. "Part of the file" means at least three consecutive non-blank lines of it (at least 40 characters), in any position. Line-number prefixes (`cat -n`) and text inside escaped strings (JSON, nested JSON, single-quoted) are recognized. A single `grep` hit is not a load.
 - The appended block holds the body, not the frontmatter, like the skill tools of other agents. It uses the same `<skill name="…" location="…">` tag as pi's own skill blocks, so the file is named even when the tool call did not name it. A one-line note says the frontmatter is omitted, gives the file line where the body starts, and says to read the file only for its exact contents, for example to edit the skill. That read is a later load, so it returns the exact lines.
 
-Every later load of the same file comes back exactly as the tool returned it: no `<skill_context>`, no dynamic shell output, no model or thinking switch, and no referenced skills. The agent sees the file's real lines, so it can page through or edit a skill safely. The one exception is the active skill used for resolving relative paths, which a later load still updates. Compaction starts a new session for this purpose. Tree navigation and resumed sessions count only loads on the active branch since its latest compaction. A failed or blocked read does not count.
+Every later load of the same file comes back exactly as the tool returned it: no `<skill_context>`, no dynamic shell output, no model or thinking switch, and no reference list or referenced skills. The agent sees the file's real lines, so it can page through or edit a skill safely. The one exception is the active skill used for resolving relative paths, which a later load still updates. Compaction starts a new session for this purpose. Tree navigation and resumed sessions count only loads on the active branch since its latest compaction. A failed or blocked read does not count.
 
 To keep pi's native partial reads:
 
@@ -345,51 +345,92 @@ The extension is a no-op. Skills without `globs` behave like before.
 
 ## Composing skills with inline references
 
-A `SKILL.md` body can include backticked slash references to other skills. The extension recognizes two token forms:
+A `SKILL.md` body can name other skills with backticked slash references. The extension recognizes two forms:
 
-- `` `/<skill-name>` `` — for example `` `/grilling` ``
-- `` `/skill:<skill-name>` `` — for example `` `/skill:grilling` ``
+- `` `/<skill-name>` ``, for example `` `/grilling` ``
+- `` `/skill:<skill-name>` ``, for example `` `/skill:grilling` ``
 
 ```md
 Run a `/grilling` session, using the `/skill:prototype` skill.
 ```
 
-When that skill loads, `pi-better-skills` injects the body of each referenced skill alongside it. The extension never rewrites a body. Injection is purely additive: references stay exactly as the author wrote them.
+The whole backticked text must be the reference. Other backticked text, such as `` `git status` ``, `` `/usr/bin/env` ``, or `` `./scripts/foo.sh` ``, is ordinary text.
 
-The entire backticked content must be the token. Anything else — `` `git status` ``, `` `/usr/bin/env` ``, `` `./scripts/foo.sh` `` — is ordinary text and never matches.
+When a skill loads, `pi-better-skills` adds a reference list after it. The skill text stays unchanged. The reference list gives the name, the description, and the file path of each skill that the loaded skill names. It uses the same `<skill>` format as the skill list in the pi system prompt:
 
-### Where references expand
+```xml
+<referenced_skills>
+This skill names these skills. Their text is not loaded.
+  <skill>
+    <name>grilling</name>
+    <description>Grill the user relentlessly about a plan, decision, or idea.</description>
+    <location>/home/me/.pi/agent/skills/grilling/SKILL.md</location>
+  </skill>
+  <skill>
+    <name>prototype</name>
+    <description>Build a throwaway prototype to answer a design question.</description>
+    <location>/home/me/.pi/agent/skills/prototype/SKILL.md</location>
+  </skill>
+</referenced_skills>
+```
 
-References expand wherever a skill body enters context:
+The reference list gives only facts, not instructions. The agent decides which of the listed skills to read, as it does with the skill list in the pi system prompt. A skill that the agent reads also loads whole, with its own reference list. An entry costs only the tokens of a name, a description, and a path, whatever the size of the skill that it names. A skill that names twenty other skills therefore stays small.
 
-| Load path | Behavior |
+Where the reference list goes depends on how the skill loads:
+
+| How the skill loads | Where the reference list goes |
 |----------|----------|
-| `/skill:name` command | The extension attaches guidance to every resolvable skill. Skills with references get extra `[skill]` rows before your prompt; ordinary single-skill commands keep Pi's single-block layout. |
-| Model reads a `SKILL.md` | Referenced skill bodies are appended to the read result. |
-| `globs` auto-injection | Referenced skill bodies are appended to the injected block. |
-| Multi-skill input (`/skill:a ... /skill:b`) | Referenced skills arrive as their own `[skill]` rows. |
-| Any tool reading a `SKILL.md` | Detection is tool-agnostic: if a tool's input strings (for example the `cmd` of an `exec_command`) name a known `SKILL.md` path, the result gets the same enrichment as a core `read`. |
+| A `/skill:name` command | In the skill block, after the skill text |
+| Other messages with `/skill:` names | In the `[skill]` row of each skill |
+| The model reads a `SKILL.md` | At the end of the read result |
+| `globs` auto-injection | After the injected skill |
+| Another tool shows the text of a `SKILL.md` | At the end of the tool result, also when the tool call does not name the file |
 
-### Rules
+A message with `/skill:` names sends the skill text with its reference list every time. The other ways give the list only with the first load of the skill in a session. Later loads come back as the tool returned them.
 
-- **Transitive, cycle-safe.** References of references expand too. One expansion never injects the same skill twice (diamonds collapse).
-- **Referenced skills can set `disable-model-invocation: true`.** Unlike passive `globs` injection, a backticked reference is an explicit author choice, so those skills inject anyway.
-- **No duplicates.** A referenced skill injects once while its body is in the context; compaction or tree navigation can make it eligible again.
-- **Unresolvable references inject nothing.** `` `/typo` `` stays as written and no block is appended when the name does not match an installed skill.
-- **Dynamic shell placeholders never run in referenced bodies.** The extension neutralizes them with a visible note. This keeps the promise that loaded content already contains command output.
-- **No model/thinking overrides from referenced skills.** Frontmatter `model`/`thinking` only apply to the skill you explicitly load.
+### Which skills are in the list
 
-### Enabled state and session flags
+A reference goes in the list when its name matches a skill that pi loaded for the session. This includes skills with `disable-model-invocation: true`. Pi keeps these skills out of its system prompt, so the reference list is often the only place where the agent finds them. Any other reference stays plain text and goes in no list. Examples are a typo such as `` `/typo` `` and a skill from a project that you did not trust. Another example is a skill that a package `skills` filter or `--no-skills` excludes.
 
-Resolution asks one question: does the skill exist at a known location? A reference injects even when pi did not load the skill for the current session. These cases include:
+### Turn off the reference list for a skill
 
-- a session started with `--no-skills`,
-- a package skill excluded by its `skills` filter,
-- a skill that pi hides from the system prompt.
+To turn off the reference list for a skill:
 
-`--no-skills` and package filters control discovery. They do not control access to files on disk. When you invoke a skill explicitly, you also ask for the skills that it references. If the extension refused a disabled dependency, the parent skill would operate without a skill that its author declared as necessary.
+1. Create or open the configuration file `~/.pi/agent/pi-better-skills.json`. If `PI_CODING_AGENT_DIR` is set, use `pi-better-skills.json` in that directory.
+2. Add the skill name to `exclude`:
 
-Project trust still applies. The extension does not discover skills from a project that you did not trust, disabled or not. Dynamic shell placeholders in injected bodies never execute.
+   ```json
+   { "references": { "exclude": ["ask-matt"] } }
+   ```
+
+3. If pi is running, run `/reload`. The extension reads the file only when a session starts.
+
+The skill then gets no reference list, and its references stay plain text, as in pi without this extension. Other skills that name this skill still list it.
+
+If the file has a problem, the extension shows a message that names the file and the problem:
+
+- It shows an error if it cannot read the file, if the file is not valid JSON, or if a value has the wrong type. Until you correct the file, no skill is excluded.
+- It shows a warning if the file has an unknown key, or if a name in `exclude` matches no loaded skill.
+
+When pi runs without a UI, for example in print mode, these messages go to stderr.
+
+### Inject full skills instead
+
+To inject the full text of each referenced skill instead of the reference list, set this environment variable:
+
+```bash
+PI_BETTER_SKILLS_INJECT_REFERENCES=1 pi
+```
+
+When this variable is set:
+
+- The extension also injects the skills that a referenced skill names.
+- It injects each skill once while its text is in the context. After compaction or tree navigation, it can inject the skill again.
+- A `/skill:name` command sends each referenced skill as a separate `[skill]` row before your prompt.
+- For a skill in `exclude`, the extension injects no referenced skills. When another skill names it, its text is still injected, but the skills that it names are not.
+- When a tool call names no `SKILL.md` path, or returns the skill as escaped text such as JSON, the extension adds nothing for its references.
+- Dynamic shell placeholders in injected skills do not run. The extension replaces them with a visible note.
+- The `model` and `thinking` fields of an injected skill have no effect. They apply only to the skill that you load.
 
 ## Trust and safety
 
