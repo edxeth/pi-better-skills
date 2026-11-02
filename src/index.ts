@@ -72,7 +72,7 @@ function formatInlineSkillDisplay(skill: InlineSkillRef, inner: string): InlineS
 	};
 }
 
-function renderInlineSkillDisplay(skill: InlineSkillDisplay, expanded: boolean): SkillInvocationMessageComponent {
+function renderInlineSkillDisplay(skill: SkillRow, expanded: boolean): SkillInvocationMessageComponent {
 	const component = new SkillInvocationMessageComponent({
 		name: skill.name,
 		location: skill.filePath,
@@ -87,15 +87,76 @@ function renderInlineSkillDisplay(skill: InlineSkillDisplay, expanded: boolean):
 
 function renderInlineSkillBatch(message: { details?: unknown }, options: { expanded: boolean }) {
 	const details = message.details as InlineSkillBatchDetails | undefined;
-	if (!details?.skills?.length) return undefined;
-	if (details.skills.length === 1) return renderInlineSkillDisplay(details.skills[0], options.expanded);
+	return renderSkillRows(details?.skills, options.expanded);
+}
+
+/** One [skill] row per skill, like Pi's own row for a leading skill block. */
+function renderSkillRows(skills: SkillRow[] | undefined, expanded: boolean) {
+	if (!skills?.length) return undefined;
+	if (skills.length === 1) return renderInlineSkillDisplay(skills[0], expanded);
 
 	const container = new Container();
-	details.skills.forEach((skill, index) => {
+	skills.forEach((skill, index) => {
 		if (index > 0) container.addChild(new Spacer(1));
-		container.addChild(renderInlineSkillDisplay(skill, options.expanded));
+		container.addChild(renderInlineSkillDisplay(skill, expanded));
 	});
 	return container;
+}
+
+/** What a [skill] row shows. */
+type SkillRow = Pick<InlineSkillDisplay, "name" | "filePath" | "content">;
+
+// ---------------------------------------------------------------------------
+// Split prompts: several skills in a prompt sent while the agent runs
+// ---------------------------------------------------------------------------
+// Such a prompt carries every skill block in its own text, so the skills and
+// the prompt stay one queued message (planInlineSkillDelivery). Pi's TUI shows
+// only the first leading block as a [skill] row and the rest as raw text. A
+// split prompt therefore starts with one newline: Pi then draws no row itself.
+// When Pi delivers the prompt, the extension stores one display-only entry
+// with a row per block, and the message shows only the prompt text. The model
+// gets the same text as an unsplit prompt, after that newline.
+
+const SPLIT_PROMPT_PREFIX = "\n";
+/** The display-only entry that holds a split prompt's rows. Entries never reach the model. */
+const SKILL_ROWS_ENTRY = "skill-rows";
+const LEADING_SKILL_BLOCK = /^<skill name="([^"]+)" location="([^"]+)">\n([\s\S]*?)\n<\/skill>(?:\n\n|$)/;
+
+/**
+ * The skill blocks and the prompt text of a split prompt: a text that starts
+ * with the prefix followed by two or more blocks. Undefined for any other text.
+ */
+export function parseSplitPrompt(text: string): { skills: SkillRow[]; prompt: string } | undefined {
+	if (!text.startsWith(SPLIT_PROMPT_PREFIX + "<skill name=")) return undefined;
+	let rest = text.slice(SPLIT_PROMPT_PREFIX.length);
+	const skills: SkillRow[] = [];
+	for (let match = rest.match(LEADING_SKILL_BLOCK); match; match = rest.match(LEADING_SKILL_BLOCK)) {
+		skills.push({ name: match[1]!, filePath: match[2]!, content: match[3]! });
+		rest = rest.slice(match[0].length);
+	}
+	return skills.length > 1 ? { skills, prompt: rest } : undefined;
+}
+
+/**
+ * True when the split text parses back to exactly these skills, in order, and
+ * this prompt. A skill body can hold its own "</skill>" line (for example in
+ * an example block), which would end a block early.
+ */
+function splitsLosslessly(text: string, skills: InlineSkillDisplay[], prompt: string): boolean {
+	const parsed = parseSplitPrompt(text);
+	return (
+		parsed !== undefined &&
+		parsed.prompt === prompt &&
+		parsed.skills.length === skills.length &&
+		parsed.skills.every(
+			(row, index) => row.name === skills[index]!.name && row.filePath === skills[index]!.filePath && row.content === skills[index]!.content,
+		)
+	);
+}
+
+/** What a user message shows: a split prompt shows only its prompt text, since its rows are an entry. */
+export function splitPromptDisplay(markdown: string): string {
+	return parseSplitPrompt(markdown)?.prompt ?? markdown;
 }
 
 function inlineSkillMessage(skills: InlineSkillDisplay[]): {
@@ -657,6 +718,26 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 	// ---------------------------------------------------------------------------
 
 	pi.registerMessageRenderer("skill", renderInlineSkillBatch as any);
+	// Pi versions without entry renderers or Markdown transformers keep the
+	// unsplit layout for prompts sent while the agent runs.
+	const splitPrompts = typeof pi.registerEntryRenderer === "function" && typeof pi.registerMarkdownTransformer === "function";
+	if (splitPrompts) {
+		pi.registerEntryRenderer(SKILL_ROWS_ENTRY, (entry, options) =>
+			renderSkillRows((entry.data as { skills?: SkillRow[] } | undefined)?.skills, options.expanded),
+		);
+		pi.registerMarkdownTransformer((markdown, context) => (context.messageType === "user" ? splitPromptDisplay(markdown) : markdown));
+	}
+
+	// Pi draws a delivered prompt right after these handlers. A split prompt gets
+	// its rows first, stored only now that Pi delivers it: a prompt taken back
+	// out of the queue (Alt+Up) leaves no rows.
+	pi.on("message_start", async (event) => {
+		if (!splitPrompts || event.message.role !== "user") return;
+		const content = (event.message as { content: string | Array<{ type: string; text?: string }> }).content;
+		const text = typeof content === "string" ? content : content.map((block) => (block.type === "text" ? (block.text ?? "") : "")).join("");
+		const split = parseSplitPrompt(text);
+		if (split) pi.appendEntry(SKILL_ROWS_ENTRY, { skills: split.skills });
+	});
 
 	pi.on("session_start", async (_event, ctx) => {
 		sessionInitialized = true;
@@ -776,7 +857,18 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		// prompt without claiming that the prompt was actually delivered.
 		const batch = injectReferences ? commitRefExpansion(result.skills, delivery.refDeps(ctx.cwd), residency.stagedNames) : result.skills;
 
-		const { text, messages } = planInlineSkillDelivery({ text: result.text, skills: batch }, Boolean(event.streamingBehavior));
+		const plan = planInlineSkillDelivery({ text: result.text, skills: batch }, Boolean(event.streamingBehavior));
+		const { messages } = plan;
+		// Several blocks inline in a prompt sent while the agent runs: split it,
+		// unless the split would not parse back losslessly; then Pi's own display stays.
+		const splitText = SPLIT_PROMPT_PREFIX + plan.text;
+		const split =
+			splitPrompts &&
+			Boolean(event.streamingBehavior) &&
+			messages.length === 0 &&
+			batch.length > 1 &&
+			splitsLosslessly(splitText, batch, result.text);
+		const text = split ? splitText : plan.text;
 		const options = event.streamingBehavior ? { deliverAs: event.streamingBehavior } : undefined;
 		for (const skill of messages) {
 			pi.sendMessage(inlineSkillMessage([skill]), options);
