@@ -667,3 +667,18 @@ test.each(["replaced", "incomplete", "error"] as const)("%s transformed results 
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+test("API skills delivered before the first prompt keep the initial system guidance", async () => {
+	const built = await realSession();
+	try {
+		expect(built.deliver()?.outcomes).toEqual([{ name: "api-skill", status: "delivered" }]);
+		built.faux.setResponses([(context) => {
+			built.requests.push(structuredClone(context));
+			return fauxAssistantMessage("OK");
+		}]);
+		await built.session.prompt("Use the delivered skill.");
+		expect(built.requests[0].messages[0].role).toBe("system");
+		expect(JSON.stringify(built.requests[0].messages[0])).toContain("<agent_skills>");
+		expect(bodyCopies(built.requests[0])).toBe(1);
+	} finally { built.cleanup(); }
+});

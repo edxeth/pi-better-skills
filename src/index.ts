@@ -26,7 +26,6 @@ import {
 import { createSkillFirstRead } from "./skill-first-read";
 import { collectSkillReferences, hasResolvableReference, neutralizeDynamicPlaceholders, type RefDeps } from "./skill-refs";
 import { setupSkillAutocomplete } from "./skill-autocomplete";
-import { registerSkillRowMerge } from "./skill-row-merge";
 import { registerSkillApi, type SkillDeliveryOutcome } from "./skill-events";
 
 export { cliSkillPaths, cliSkillsOnly, resultConfirmsSkillBody } from "./skill-catalog";
@@ -881,8 +880,6 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 	// General skill guidance rides in the system prompt of every request; the
 	// per-skill blocks stay dirs-only (skill-delivery.ts skillContextBlock).
 	registerAgentSkillsPrompt(pi);
-	// [skill] rows reach the model inside the prompt that follows them (skill-row-merge.ts).
-	registerSkillRowMerge(pi);
 	// Forced prompts replace the request head after context_with_system; this
 	// re-asserts the guidance on the final payload when the forced text was
 	// built from pi's own prompt (agent-skills-prompt.ts reassertAgentSkillsSection).

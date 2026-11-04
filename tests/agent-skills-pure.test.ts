@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { AGENT_SKILLS_SECTION, injectAgentSkillsSection, type RequestMessages } from "../src/agent-skills-prompt";
+import { AGENT_SKILLS_SECTION, injectAgentSkillsSection, restoreInitialSystemPosition, type RequestMessages } from "../src/agent-skills-prompt";
 
 // Shared path precedence and dynamic-shell rules, pinned independently of
 // the block's construction so contradictory guidance cannot silently return.
@@ -89,5 +89,31 @@ describe("injectAgentSkillsSection (pure, request clone)", () => {
 			{ role: "system", content: [{ type: "text", text: "blocks only" }], timestamp: 1 } as unknown as RequestMessages[number],
 		];
 		expect(injectAgentSkillsSection(blockContent)).toBeUndefined();
+	});
+});
+
+describe("initial system position after idle skill delivery", () => {
+	const row: RequestMessages[number] = { role: "custom", customType: "skill", content: "Skill body", display: true, details: { skills: [{ name: "fixture" }] }, timestamp: 1 };
+	const initial: RequestMessages[number] = { role: "system", content: "Original", sections: { cwd: "/original" }, timestamp: 2 };
+	const update: RequestMessages[number] = { role: "system", content: "", sections: { cwd: "/moved" }, timestamp: 4 };
+	it("moves only the initial system message, preserves later deltas, and is idempotent", () => {
+		const user: RequestMessages[number] = { role: "user", content: "Request", timestamp: 3 };
+		const messages = [row, initial, user, update];
+		const result = restoreInitialSystemPosition(messages)!;
+		expect(result).toEqual([initial, row, user, update]);
+		expect(result[0]).toBe(initial);
+		expect(result[3]).toBe(update);
+		expect(messages).toEqual([row, initial, user, update]);
+		expect(restoreInitialSystemPosition(result)).toBeUndefined();
+	});
+	it("leaves missing heads, conversation prefixes and foreign rows untouched", () => {
+		for (const messages of [
+			[], [row], [initial, row],
+			[{ role: "user", content: "Earlier conversation", timestamp: 0 }, row, initial],
+			[{ role: "custom", customType: "note", content: "Foreign", display: true, timestamp: 0 }, initial],
+			[{ role: "custom", customType: "skill", content: "Foreign skill", display: true, timestamp: 0 }, initial],
+		] as RequestMessages[]) {
+			expect(restoreInitialSystemPosition(messages)).toBeUndefined();
+		}
 	});
 });

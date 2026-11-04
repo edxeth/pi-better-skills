@@ -83,6 +83,23 @@ export function injectAgentSkillsSection(messages: RequestMessages): RequestMess
 }
 
 /**
+ * Idle skill delivery can persist our rows before Pi appends its first system
+ * message. Put that original message first on each request, without combining
+ * it with later prompt updates or changing the saved transcript. Never move a
+ * system message past an actual conversation turn or another extension's row.
+ */
+export function restoreInitialSystemPosition(messages: RequestMessages): RequestMessages | undefined {
+	const index = messages.findIndex((message) => message.role === "system");
+	if (index <= 0) return undefined;
+	const prefix = messages.slice(0, index);
+	if (!prefix.every((message) =>
+		message.role === "custom" && message.customType === "skill" &&
+		Array.isArray((message.details as { skills?: unknown } | undefined)?.skills),
+	)) return undefined;
+	return [messages[index]!, ...prefix, ...messages.slice(index + 1)];
+}
+
+/**
  * Register the per-request injection on one extension instance. Composition
  * with the pi-docs strip or any other context_with_system handler is plain
  * handler chaining: each handler sees the previous handler's messages, and
@@ -90,7 +107,8 @@ export function injectAgentSkillsSection(messages: RequestMessages): RequestMess
  */
 export function registerAgentSkillsPrompt(pi: ExtensionAPI): void {
 	pi.on("context_with_system", async (event) => {
-		const injected = injectAgentSkillsSection(event.messages);
+		const ordered = restoreInitialSystemPosition(event.messages);
+		const injected = injectAgentSkillsSection(ordered ?? event.messages) ?? ordered;
 		return injected ? { messages: injected } : undefined;
 	});
 }
