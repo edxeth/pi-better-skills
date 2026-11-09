@@ -40,7 +40,8 @@ import { piDocsSkillFilePath, piDocsSkillDirPath } from "../src/pi-docs";
 
 const SRC_DIR = join(fileURLToPath(new URL(".", import.meta.url)), "..", "src");
 const DOCS_MARKER = "Pi documentation (read only";
-const DOCS_HEADER_LINE = "Pi documentation (read only when the user asks about pi itself";
+/** Header wording of the pi version under test (pi >= 1.5.0; devDependencies pin the floor). */
+const DOCS_HEADER_LINE = "Pi documentation (read only when the user asks about the harness itself";
 const DEFAULT_TOOL_NAMES = ["read", "bash", "edit", "write"];
 
 /** Load the actual shipped extension (src/index.ts) through pi's real jiti pipeline. */
@@ -267,7 +268,7 @@ function expectRequestIntactBeyondDocs(request: CapturedRequest, cwd: string): v
 	expect(sectionNames).toContain("skills");
 	expect(sectionNames).not.toContain("docs");
 	// Unrelated text survives verbatim.
-	expect(request.systemPrompt).toContain("expert coding assistant");
+	expect(request.systemPrompt).toContain("running inside pi, a coding agent harness");
 	expect(request.systemPrompt).toContain(`<cwd>\n${cwd.replace(/\\/g, "/")}\n</cwd>`);
 	expect(request.systemPrompt).not.toContain(DOCS_MARKER);
 	// Tool declarations survive the strip.

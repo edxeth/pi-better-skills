@@ -7,7 +7,17 @@ import { applyPiDocsPayloadStrip, piDocsSkillFilePath, registerPiDocsRequestStri
 import { payloadSystemSlots } from "../src/payload-system-slots";
 
 /** Mirrors pi core's built-in block (dist/core/system-prompt.js) — independent source of truth. */
-const REAL_BLOCK = `Pi documentation (read only when the user asks about pi itself, its SDK, extensions, themes, skills, or TUI):
+/** The block as pi >= 1.5.0 renders it (dist/core/system-prompt.js). */
+const REAL_BLOCK = `Pi documentation (read only when the user asks about the harness itself, its SDK, extensions, themes, skills, or TUI):
+- Main documentation: /opt/pi/pi-coding-agent/README.md
+- Additional docs: /opt/pi/pi-coding-agent/docs
+- Examples: /opt/pi/pi-coding-agent/examples (extensions, custom tools, SDK)
+- When reading pi docs or examples, resolve docs/... under Additional docs and examples/... under Examples, not the current working directory
+- When asked about: extensions (docs/extensions.md, examples/extensions/), themes (docs/themes.md), skills (docs/skills.md), prompt templates (docs/prompt-templates.md), TUI components (docs/tui.md), keybindings (docs/keybindings.md), SDK integrations (docs/sdk.md), custom providers (docs/custom-provider.md), adding models (docs/models.md), packages (docs/packages.md), environment variables (docs/environment-variables.md), MCP servers (docs/mcp.md), codemode scripts and non-LLM models such as classifiers and image models (docs/codemode.md)
+- Before implementing harness changes, read the relevant docs and examples in full, following related cross-references.`;
+
+/** The block as pi 1.0 to 1.4 rendered it; the peer range still allows those versions. */
+const LEGACY_BLOCK = `Pi documentation (read only when the user asks about pi itself, its SDK, extensions, themes, skills, or TUI):
 - Main documentation: /opt/pi/pi-coding-agent/README.md
 - Additional docs: /opt/pi/pi-coding-agent/docs
 - Examples: /opt/pi/pi-coding-agent/examples (extensions, custom tools, SDK)
@@ -16,8 +26,12 @@ const REAL_BLOCK = `Pi documentation (read only when the user asks about pi itse
 - When working on pi topics, read the docs and examples, and follow .md cross-references before implementing
 - Always read pi .md files completely and follow links to related docs (e.g., tui.md for TUI API details)`;
 
+const REAL_HEADER = REAL_BLOCK.slice(0, REAL_BLOCK.indexOf("\n"));
+/** The label of REAL_BLOCK's last bullet, which the drift tests reword. */
+const REAL_LAST_BULLET_LABEL = "- Before implementing harness changes";
+
 /** A legitimately evolved block, as a pi update would produce; a second instance may capture it. */
-const EVOLVED_BLOCK = `${REAL_BLOCK.replace("- When working on pi topics", "- When building anything pi-related")}\n- Brand new bullet about docs/widgets.md`;
+const EVOLVED_BLOCK = `${REAL_BLOCK.replace(REAL_LAST_BULLET_LABEL, "- When building anything pi-related")}\n- Brand new bullet about docs/widgets.md`;
 
 function promptWithBlock(block: string): string {
 	return `You are an expert coding assistant operating inside pi.\n\nGuidelines:\n- Be concise in your responses\n\n${block}\n\nCurrent working directory: /tmp`;
@@ -51,7 +65,7 @@ describe("stripPiDocsBlock", () => {
 describe("stripPiDocsBlock drift tolerance", () => {
 	it("still strips when pi rewords bullets or appends new ones", () => {
 		const evolved = REAL_BLOCK
-			.replace("- When working on pi topics", "- When building anything pi-related")
+			.replace(REAL_LAST_BULLET_LABEL, "- When building anything pi-related")
 			+ "\n- Brand new bullet about docs/widgets.md and its cross-references";
 		const result = stripPiDocsBlock(promptWithBlock(evolved));
 		expect(result).toBeDefined();
@@ -60,11 +74,26 @@ describe("stripPiDocsBlock drift tolerance", () => {
 	});
 
 	it("fails open when the header line is renamed", () => {
-		const renamed = REAL_BLOCK.replace(
-			"Pi documentation (read only when the user asks about pi itself, its SDK, extensions, themes, skills, or TUI):",
-			"Pi manual (consult for pi internals):",
-		);
+		const renamed = REAL_BLOCK.replace(REAL_HEADER, "Pi manual (consult for pi internals):");
 		expect(stripPiDocsBlock(promptWithBlock(renamed))).toBeUndefined();
+	});
+
+	it("strips the pi 1.0 to 1.4 header wording in flat and section-wrapped prompts", () => {
+		expect(stripPiDocsBlock(promptWithBlock(LEGACY_BLOCK))?.block).toBe(LEGACY_BLOCK);
+		const sectioned = stripPiDocsBlock(promptWithDocsSection(LEGACY_BLOCK));
+		expect(sectioned?.block).toBe(LEGACY_BLOCK);
+		expect(sectioned?.prompt).not.toContain("<docs>");
+	});
+
+	it("still strips when pi rewords the text inside the header parentheses", () => {
+		const reworded = REAL_BLOCK.replace(REAL_HEADER, "Pi documentation (read when the task concerns this agent):");
+		expect(stripPiDocsBlock(promptWithDocsSection(reworded))?.block).toBe(reworded);
+	});
+
+	it("fails open when the header line does not end with the parenthesis and colon", () => {
+		const unframed = REAL_BLOCK.replace(REAL_HEADER, `${REAL_HEADER} Read them first.`);
+		expect(stripPiDocsBlock(promptWithBlock(unframed))).toBeUndefined();
+		expect(stripPiDocsBlock(promptWithDocsSection(unframed))).toBeUndefined();
 	});
 
 	it("fails open when the first bullet label changes", () => {
@@ -104,7 +133,8 @@ describe("stripPiDocsBlock drift tolerance", () => {
 	});
 
 	it("fails open when the bullet run exceeds its safety bound", () => {
-		const tooManyBullets = `${REAL_BLOCK}\n${Array.from({ length: 26 }, (_, index) => `- Extra bullet ${index}`).join("\n")}`;
+		// 32 extra bullets exceed the 32-bullet bound whatever the fixture's own bullet count.
+		const tooManyBullets = `${REAL_BLOCK}\n${Array.from({ length: 32 }, (_, index) => `- Extra bullet ${index}`).join("\n")}`;
 		expect(stripPiDocsBlock(promptWithBlock(tooManyBullets))).toBeUndefined();
 	});
 });
@@ -174,7 +204,7 @@ describe("pi >= 0.87 section-wrapped prompts", () => {
 	});
 
 	it("still strips when pi rewords or appends bullets inside the section", () => {
-		const evolved = REAL_BLOCK.replace("- When working on pi topics", "- When building pi things") +
+		const evolved = REAL_BLOCK.replace(REAL_LAST_BULLET_LABEL, "- When building pi things") +
 			"\n- New bullet about docs/widgets.md and its cross-references";
 		const result = stripPiDocsBlock(promptWithDocsSection(evolved));
 		expect(result?.block).toBe(evolved);

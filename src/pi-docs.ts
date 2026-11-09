@@ -13,19 +13,25 @@ import { payloadSystemSlots } from "./payload-system-slots";
 
 export const PI_DOCS_SKILL_NAME = "pi-docs";
 
-const BLOCK_HEADER =
-	"Pi documentation (read only when the user asks about pi itself, its SDK, extensions, themes, skills, or TUI):";
+/**
+ * The fixed frame of the block's header line. Pi rewords the text inside the
+ * parentheses between releases (pi 1.5.0 changed "asks about pi itself" to
+ * "asks about the harness itself"), so the anchor is the frame, not the wording.
+ */
+const BLOCK_HEADER_PREFIX = "Pi documentation (";
+const BLOCK_HEADER_SUFFIX = "):";
 /** Flat prompts (pi < 0.87) blank-line join the block to the previous section. */
-const FLAT_BLOCK_START_ANCHOR = `\n\n${BLOCK_HEADER}`;
+const FLAT_BLOCK_START_ANCHOR = `\n\n${BLOCK_HEADER_PREFIX}`;
 /** pi >= 0.87 wraps each prompt section in a <name> tag; the block sits inside <docs>. */
 const DOCS_SECTION_OPEN = "<docs>\n";
-const DOCS_SECTION_START_ANCHOR = `${DOCS_SECTION_OPEN}${BLOCK_HEADER}`;
+const DOCS_SECTION_START_ANCHOR = `${DOCS_SECTION_OPEN}${BLOCK_HEADER_PREFIX}`;
 const DOCS_SECTION_CLOSE = "\n</docs>";
 const FIRST_BULLET_PREFIX = "- Main documentation: ";
-/** Positive bound on the bullet run: pi's block has 7; a longer run means the anchors drifted. */
+/** Positive bound on the bullet run: pi's block has 6 or 7; a longer run means the anchors drifted. */
 const MAX_BLOCK_BULLETS = 32;
 
 function findPiDocsBulletRunEnd(lines: readonly string[]): number | undefined {
+	if (!lines[0]?.endsWith(BLOCK_HEADER_SUFFIX)) return undefined;
 	let index = 1; // lines[0] is the header itself
 	if (lines[index] === "") index += 1;
 	if (!lines[index]?.startsWith(FIRST_BULLET_PREFIX)) return undefined;
@@ -41,8 +47,9 @@ function findPiDocsBulletRunEnd(lines: readonly string[]): number | undefined {
 
 /**
  * Detects pi's built-in documentation block and removes it from the prompt.
- * Structural, not verbatim: anchors on the header line and the first bullet
- * label, then consumes the bullet run regardless of wording inside bullets.
+ * Structural, not verbatim: anchors on the header line's frame
+ * ("Pi documentation (...):") and the first bullet label, then consumes the
+ * bullet run regardless of wording inside the header parentheses or bullets.
  * Handles both prompt shapes: pi < 0.87 blank-line joins the block to the
  * previous section, while pi >= 0.87 wraps it in a <docs> section tag (the
  * whole section is removed so no empty wrapper is left behind).
@@ -58,8 +65,8 @@ export function stripPiDocsBlock(systemPrompt: string): { prompt: string; block:
 	// A prompt carries only one of the two shapes; prefer whichever matches first.
 	const sectionWrapped = sectionStart >= 0 && (flatStart < 0 || sectionStart < flatStart);
 	const headerIndex = sectionWrapped
-		? sectionStart + DOCS_SECTION_START_ANCHOR.length - BLOCK_HEADER.length
-		: flatStart + FLAT_BLOCK_START_ANCHOR.length - BLOCK_HEADER.length;
+		? sectionStart + DOCS_SECTION_START_ANCHOR.length - BLOCK_HEADER_PREFIX.length
+		: flatStart + FLAT_BLOCK_START_ANCHOR.length - BLOCK_HEADER_PREFIX.length;
 
 	const lines = systemPrompt.slice(headerIndex).split("\n");
 	const end = findPiDocsBulletRunEnd(lines);
