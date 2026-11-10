@@ -18,12 +18,19 @@ import type { SkillDocument } from "./skill-catalog";
 const MIN_RUN_LINES = 3;
 /** Runs of short structural lines (---, ```, }) are not evidence. */
 const MIN_RUN_CHARS = 40;
+/**
+ * The longer run that a call needs when it names no skill file and so rests on its output alone: three lines of
+ * common Markdown (a heading, a table header and its separator) appear in many files that are not this skill.
+ */
+const UNNAMED_MIN_RUN_LINES = 6;
+const UNNAMED_MIN_RUN_CHARS = 200;
 const LINE_NUMBER_PREFIX = /^\d+(?:[\t:|→]|\s{2,})\s*/;
 /** A bare number: a numbered blank line (cat -n) or a real line holding only a number. */
 const BARE_NUMBER = /^\d+$/;
 
 type LineIndex = { lines: string[]; positions: Map<string, number[]>; bodyStart: number };
-export type LoadEvidence = { lines: number; complete: boolean };
+/** `long`: the run is also long enough for a call that names no skill file. */
+export type LoadEvidence = { lines: number; complete: boolean; long: boolean };
 
 const indexCache = new WeakMap<SkillDocument, LineIndex>();
 
@@ -156,7 +163,8 @@ export function skillLoadEvidence(doc: SkillDocument, views: OutputLines[]): Loa
 		complete ||= found.complete;
 	}
 	if (!best || best.length < MIN_RUN_LINES || best.chars < MIN_RUN_CHARS) return undefined;
-	return { lines: best.length, complete };
+	const long = best.length >= UNNAMED_MIN_RUN_LINES && best.chars >= UNNAMED_MIN_RUN_CHARS;
+	return { lines: best.length, complete, long };
 }
 
 function longestRun(index: LineIndex, output: OutputLines): { best: Run | undefined; complete: boolean } {

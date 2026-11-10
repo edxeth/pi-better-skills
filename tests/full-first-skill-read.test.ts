@@ -773,6 +773,121 @@ describe("tool-agnostic loads", () => {
 		expect(read.args).toEqual({ path });
 	});
 
+	// `cat AGENTS.md` in another project once printed a heading, a table header and its separator. A skill's
+	// template held the same three lines, so the whole skill was appended to a result that never named it.
+	it("ignores a short run in the output of a call that does not name the skill", async () => {
+		const table = "## Commands\n| Command | What it does |\n| --- | --- |\n";
+		const project = await setup({ [SKILL_REL]: longSkill("long-guide", 400) + table });
+		const path = join(project.root, SKILL_REL);
+
+		const other = await project.run("bash", { command: "printf '## Commands\\n| Command | What it does |\\n| --- | --- |\\n'" });
+		const read = await project.run("read", { path, offset: 1, limit: 30 });
+
+		expect(other.content.length).toBe(1);
+		expect(read.args).toEqual({ path });
+	});
+
+	it("counts six consecutive lines from a call that does not name the skill, and not five", async () => {
+		const project = await setup({ [SKILL_REL]: longSkill("long-guide", 400) });
+		const path = join(project.root, SKILL_REL);
+
+		const five = await project.run("exec", { code: "cell 1" }, { command: `sed -n '10,14p' ${path}` });
+		const six = await project.run("exec", { code: "cell 2" }, { command: `sed -n '10,15p' ${path}` });
+
+		expect(five.content.length).toBe(1);
+		expect(six.content.length).toBe(2);
+	});
+
+	it("keeps the three-line rule for a call that names the skill", async () => {
+		const project = await setup({ [SKILL_REL]: longSkill("long-guide", 400) });
+
+		const named = await project.run("bash", { command: `sed -n '10,12p' ${SKILL_REL}` });
+
+		expect(named.content.length).toBe(2);
+	});
+
+	/** A skill file with frontmatter and the given body lines. */
+	function skillFile(name: string, body: string[]): string {
+		return ["---", `name: ${name}`, `description: ${name} guide for load tests`, "---", "", ...body, ""].join("\n");
+	}
+
+	const SHARED = ["Shared heading for the skill guide", "Apply this important shared instruction.", "Always observe the shared safety rule."];
+
+	it("treats a path in a shell variable, behind a workspace variable, or in a nested input object as naming a skill file", async () => {
+		for (const input of [
+			{ tool: "bash", args: { command: `p=${SKILL_REL}; sed -n '10,12p' "$p"` } },
+			{ tool: "bash", args: { command: `PI_WORKSPACE=$PWD; sed -n '10,12p' "$PI_WORKSPACE/${SKILL_REL}"` } },
+			{ tool: "view", args: { request: { path: SKILL_REL } }, command: `sed -n '10,12p' ${SKILL_REL}` },
+		]) {
+			const project = await setup({ [SKILL_REL]: longSkill("long-guide", 400) });
+
+			const result = await project.run(input.tool, input.args, { command: input.command });
+
+			expect(result.content.length).toBe(2);
+		}
+	});
+
+	it("names no skill when a named skill and another skill tie on the same short run", async () => {
+		const files = {
+			".pi/skills/a/SKILL.md": skillFile("a", [...SHARED, "A UNIQUE PRIVATE TAIL.", "A FINAL RULE."]),
+			".pi/skills/b/SKILL.md": skillFile("b", [...SHARED, "B UNIQUE PRIVATE TAIL.", "B FINAL RULE."]),
+		};
+
+		// Each command names one skill, and prints the three shared lines from the other through a variable and a
+		// glob. Both directions run, so the result cannot depend on the order in which the catalog lists the skills.
+		for (const [named, printed] of [["a", "b"], ["b", "a"]]) {
+			const project = await setup(files);
+			const command = `test -f .pi/skills/${named}/SKILL.md && d=.pi/skills/${printed} && sed -n '6,8p' "$d"/SKILL*`;
+
+			const result = await project.run("bash", { command });
+
+			expect(result.content.length).toBe(1);
+			expect(result.text).not.toContain("PRIVATE TAIL");
+		}
+	});
+
+	it("counts a whole body from a call that names no skill file when a short run of it is beside the body on one line", async () => {
+		const body = Array.from({ length: 8 }, (_, index) => `Unique whole-body instruction number ${index}: observe this requirement.`);
+		const project = await setup({ ".pi/skills/wrapped/SKILL.md": skillFile("wrapped", body) });
+		const path = join(project.root, ".pi/skills/wrapped/SKILL.md");
+
+		await project.run("exec", { code: "print(body)" }, { command: `sed -n '6,8p' ${path}; sed -n '6,13p' ${path} | tr '\\n' ' '` });
+		const read = await project.run("read", { path, offset: 1, limit: 3 });
+
+		expect(read.args).toEqual({ path, offset: 1, limit: 3 });
+	});
+
+	it("takes the skill whose run counts when another skill shows a longer run that does not", async () => {
+		const short = Array.from({ length: 7 }, (_, index) => `short line ${index}`);
+		const long = Array.from({ length: 6 }, (_, index) => `A long and unique instruction with ample characters on numbered line ${index}.`);
+		const project = await setup({
+			".pi/skills/terse/SKILL.md": skillFile("terse", ["# Terse guide", ...short, "TERSE TAIL"]),
+			".pi/skills/wordy/SKILL.md": skillFile("wordy", ["# Wordy guide", ...long, "WORDY TAIL"]),
+		});
+
+		// Neither file is named. Seven lines of terse (84 characters) do not count; six lines of wordy do.
+		const result = await project.run("exec", { code: "print(windows)" }, { command: "sed -n '7,13p' .pi/skills/terse/SKILL*; sed -n '7,12p' .pi/skills/wordy/SKILL*" });
+
+		expect(result.content.length).toBe(2);
+		expect(result.content[1]!.text).toContain("WORDY TAIL");
+		expect(result.content[1]!.text).not.toContain("TERSE TAIL");
+	});
+
+	it("needs 200 characters as well as six lines from a call that names no skill file", async () => {
+		const short = Array.from({ length: 7 }, (_, index) => `short line ${index}`);
+		const long = Array.from({ length: 6 }, (_, index) => `A long and unique instruction with ample characters on numbered line ${index}.`);
+		const files = { ".pi/skills/multi/SKILL.md": skillFile("multi", ["# Multi guide", ...short, "file separator", ...long, "UNPRINTED TAIL"]) };
+		const path = ".pi/skills/multi/SKILL.md";
+
+		// Seven lines, 84 characters: enough lines, too few characters.
+		const onlyShort = await (await setup(files)).run("exec", { code: "print(a)" }, { command: `sed -n '7,13p' ${path}` });
+		// Six lines, more than 400 characters.
+		const onlyLong = await (await setup(files)).run("exec", { code: "print(b)" }, { command: `sed -n '15,20p' ${path}` });
+
+		expect(onlyShort.content.length).toBe(1);
+		expect(onlyLong.content.length).toBe(2);
+	});
+
 	it("rebuilds tool-agnostic loads on resume", async () => {
 		const first = await setup({ [SKILL_REL]: longSkill("long-guide", 400) });
 		const path = join(first.root, SKILL_REL);

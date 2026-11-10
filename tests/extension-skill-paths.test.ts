@@ -616,7 +616,8 @@ describe("history refresh and residency across the discovery boundary (real pi s
 				parameters: noInput,
 				execute: async () => {
 					await discovered;
-					return { content: [{ type: "text", text: rules.split("\n").slice(0, 4).join("\n") }], details: {} };
+					// Six lines: this tool names no path, so a shorter run would not count as a load (skill-load-evidence.ts).
+					return { content: [{ type: "text", text: rules.split("\n").slice(0, 6).join("\n") }], details: {} };
 				},
 			});
 			pi.on("session_start", async () => {

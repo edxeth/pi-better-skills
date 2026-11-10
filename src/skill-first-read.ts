@@ -217,9 +217,19 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 	 * other tool counts when its output shows a run of consecutive file lines
 	 * (skill-load-evidence.ts), so a grep hit or a stat that names the file is
 	 * not a load. Candidates are the catalog plus a SKILL.md the input names,
-	 * which covers files outside the catalog. The strongest run wins; a tie
+	 * which covers files outside the catalog. When no input of the call
+	 * names a skill file, a run counts only when it is the longer run or the
+	 * output holds the whole body. The strongest run that counts wins; a tie
 	 * (identical text in two skills) names no skill.
 	 */
+	/** Every string in a tool input, however deep it sits. */
+	function stringsIn(value: unknown, found: string[] = []): string[] {
+		if (typeof value === "string") found.push(value);
+		else if (Array.isArray(value)) for (const item of value) stringsIn(item, found);
+		else if (value && typeof value === "object") for (const item of Object.values(value)) stringsIn(item, found);
+		return found;
+	}
+
 	function loadedSkill(
 		toolName: string,
 		input: Record<string, unknown>,
@@ -243,6 +253,9 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 			}
 		}
 
+		// Some input string, at any depth, of the call or of a call its script made holds "SKILL.md": a plain path,
+		// a path in a shell variable or behind a variable prefix, a symlink. Without one, only the output shows a skill.
+		const namesSkillFile = stringsIn([input ?? {}, ...related]).some((value) => value.includes("SKILL.md"));
 		const views = outputViews(text);
 		let best: { skill: SkillRecord; complete: boolean; lines: number } | undefined;
 		let tied = false;
@@ -254,6 +267,8 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 			if (!doc || !evidence) continue;
 			const complete = evidence.complete || resultConfirmsFullSkillBody(text, doc.body);
 			if (complete) completeSkills.push(skill);
+			// A few lines of common Markdown match many files, so output alone needs the longer run or the whole body.
+			if (!namesSkillFile && !complete && !evidence.long) continue;
 			if (best && evidence.lines === best.lines) tied = true;
 			if (!best || evidence.lines > best.lines) {
 				best = { skill, complete, lines: evidence.lines };

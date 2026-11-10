@@ -931,16 +931,35 @@ describe("skill references in multi-block tool results", () => {
 	// SKILL.md path, and output that arrives JSON-escaped; their index must not
 	// depend on the path that delivery's own attribution needs.
 	const attributedParent =
-		"---\nname: attributed-parent\ndescription: Parent guide\n---\n\n# Unique parent guide\nRead this complete guidance for the parent.\nUse `/attributed-child`.\nFinish with a checklist for this task.\nThe final line confirms the entire parent text.\n";
+		"---\nname: attributed-parent\ndescription: Parent guide\n---\n\n# Unique parent guide\nRead this complete guidance for the parent.\nUse `/attributed-child`.\nFinish with a checklist for this task.\nName each file that the task changes in that checklist.\nRecord every command that a checklist item ran, with its result.\nThe final line confirms the entire parent text.\n";
 	const attributedChild = "---\nname: attributed-child\ndescription: Child guide\ndisable-model-invocation: true\n---\n\nCHILD PRIVATE BODY\n";
 	const attributedLoads: Array<[string, (skillPath: string) => ToolResultEvent]> = [
 		["a full read that names no path", () => toolResult("exec", { code: "print(open(p).read())" }, attributedParent)],
 		[
 			"a partial read that names no path",
-			() => toolResult("exec", { code: "print(open(p).read()[:n])" }, attributedParent.split("\n").slice(5, 9).join("\n")),
+			// Six body lines: a call that names no path needs that many to count as a load (skill-load-evidence.ts).
+			() => toolResult("exec", { code: "print(open(p).read()[:n])" }, attributedParent.split("\n").slice(5, 11).join("\n")),
 		],
 		["a named read returned as JSON-escaped text", (skillPath) => toolResult("exec", { code: "cat " + skillPath }, JSON.stringify(attributedParent))],
 	];
+	// A whole body counts for a call that names no path even when it is shorter than the six lines a partial run
+	// needs: the load is attributed, so its reference index is delivered.
+	it("lists the references of a short whole body from a call that names no path", async () => {
+		const shortParent = "---\nname: short-parent\ndescription: Short parent guide\n---\n\n# Short parent guide\nUse `/attributed-child`.\nFinish with a checklist for this task.\n";
+		const project = await setupProject({
+			".pi/skills/short-parent/SKILL.md": shortParent,
+			".pi/skills/attributed-child/SKILL.md": attributedChild,
+		});
+		try {
+			const childPath = join(project.root, ".pi/skills/attributed-child/SKILL.md");
+			const text = resultText(await deliverToolResult(project, toolResult("exec", { code: "print(open(p).read())" }, shortParent)));
+			expect(copies(text, "<referenced_skills>")).toBe(1);
+			expect(text).toContain("    <name>attributed-child</name>\n    <description>Child guide</description>\n    <location>" + childPath + "</location>");
+		} finally {
+			project.cleanup();
+		}
+	});
+
 	for (const [label, load] of attributedLoads) {
 		it("lists the references of " + label + ", on the first load only", async () => {
 			const project = await setupProject({
