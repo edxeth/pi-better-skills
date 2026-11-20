@@ -145,7 +145,9 @@ class SkillGhostEditor extends CustomEditor {
 	}
 
 	render(width: number): string[] {
-		const result = super.render(width);
+		// pi 1.6.0: render output is read-only (built-ins may return a cached
+		// array), so draw the ghost into a copy, never into super's lines.
+		const result = [...super.render(width)];
 		const hit = this.currentHit();
 		if (!hit || hit.ghostText.length === 0) return result;
 

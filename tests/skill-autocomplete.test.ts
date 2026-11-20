@@ -364,6 +364,26 @@ describe("skill ghost editor render", () => {
 		expect(strip(cursorLine(rendered))).not.toContain("use /smoke-unique");
 	});
 
+	// pi 1.6.0: render output is read-only; built-in components return the same cached array while unchanged.
+	it("draws the ghost without modifying the host's cached render output", () => {
+		const editor = typedEditor();
+		let cached: string[] | undefined;
+		let snapshot: string[] = [];
+		const cache = (host: string[]) => {
+			if (!cached) {
+				cached = host;
+				snapshot = [...host];
+			}
+			return cached;
+		};
+		const first = withHostRender(cache, () => editor.render(80));
+		const second = withHostRender(cache, () => editor.render(80));
+
+		expect(strip(cursorLine(first))).toContain("use /smoke-unique");
+		expect(cached).toEqual(snapshot);
+		expect(second).toEqual(first);
+	});
+
 	it("draws no ghost when the host line has a cursor marker but no cursor cell after it", () => {
 		const editor = typedEditor();
 		const bare = (host: string[]) => host.map((line) => line.replace(APC_BLOCK, ""));
