@@ -892,7 +892,9 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 
 	// pi builds systemPromptOptions.skills from the same loaded set getCommands()
 	// projects, so syncing the catalog replaces merging that list.
-	pi.on("before_agent_start", async (_event, ctx) => {
+	pi.on("before_agent_start", async (event, ctx) => {
+		// Glob auto-injection reads this run's effective Manual flags at use time.
+		catalog.observeRun(event.systemPromptOptions);
 		refreshFirstReadIfStale(ctx);
 		if (sessionInitialized) residency.reconcile(ctx);
 		warnUnknownExcludedSkills(ctx);

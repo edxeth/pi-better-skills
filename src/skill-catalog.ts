@@ -2,7 +2,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import picomatch from "picomatch";
-import { parseFrontmatter, type SlashCommandInfo } from "@earendil-works/pi-coding-agent";
+import { parseFrontmatter, type Skill, type SlashCommandInfo } from "@earendil-works/pi-coding-agent";
 import { neutralizeDynamicPlaceholders } from "./skill-refs";
 
 /**
@@ -167,8 +167,12 @@ export function hasGlobs(skill: SkillRecord): boolean {
 	return Array.isArray(skill.globs) && skill.globs.length > 0;
 }
 
-export function hasAutoInjectableGlobs(skill: SkillRecord): boolean {
-	return hasGlobs(skill) && !skill.disableModelInvocation;
+/**
+ * True when globs may auto-inject the skill. `isManual` checks the effective
+ * disable-model-invocation flag; it defaults to the frontmatter value.
+ */
+export function hasAutoInjectableGlobs(skill: SkillRecord, isManual = (candidate: SkillRecord) => candidate.disableModelInvocation === true): boolean {
+	return hasGlobs(skill) && !isManual(skill);
 }
 
 /** Check if a file path matches any of the glob patterns. */
@@ -221,6 +225,9 @@ export type SkillCatalog = ReturnType<typeof createSkillCatalog>;
 /** The slice of pi.getCommands() the catalog projects (public SlashCommandInfo shape). */
 export type SkillCommand = Pick<SlashCommandInfo, "name" | "source" | "sourceInfo">;
 
+/** The slice of a run's `before_agent_start` `systemPromptOptions` the catalog reads. */
+type RunSkillOptions = { readonly skills: ReadonlyArray<Pick<Skill, "name" | "filePath" | "disableModelInvocation">> };
+
 const SKILL_COMMAND_PREFIX = "skill:";
 
 /**
@@ -236,6 +243,8 @@ export function createSkillCatalog(options: { onCatalogChange?: () => void } = {
 	let skillList: SkillRecord[] = [];
 	/** Reads pi's current commands; present only while connected. */
 	let readCommands: (() => ReadonlyArray<SkillCommand>) | undefined;
+	/** The latest run's prompt options, held by reference (see `observeRun`). */
+	let runOptions: RunSkillOptions | undefined;
 
 	function findSkillForPath(path: string): SkillRecord | undefined {
 		const targetPath = resolve(path);
@@ -330,6 +339,29 @@ export function createSkillCatalog(options: { onCatalogChange?: () => void } = {
 
 	function disconnect(): void {
 		readCommands = undefined;
+		runOptions = undefined;
+	}
+
+	/**
+	 * Keep the run's `systemPromptOptions` from `before_agent_start`. Pi passes
+	 * every handler of that event the same object and renders the model's skill
+	 * catalog from its `skills` after the last one, so another extension can set
+	 * `disableModelInvocation` there (pi-token-burden's Manual choices). Holding
+	 * the object and reading it at use time sees those edits whatever the
+	 * extension load order. Keep the options across agent_end: Pi can continue
+	 * the same prepared run without firing before_agent_start again.
+	 */
+	function observeRun(options: RunSkillOptions): void {
+		runOptions = options;
+	}
+
+	/**
+	 * The effective disable-model-invocation flag: the latest run's value for
+	 * this skill, or its frontmatter when no run lists it.
+	 */
+	function modelInvocationDisabled(skill: SkillRecord): boolean {
+		const runSkill = runOptions?.skills.find((entry) => entry.name === skill.name && entry.filePath === skill.filePath);
+		return runSkill ? runSkill.disableModelInvocation === true : skill.disableModelInvocation === true;
 	}
 
 	/** Sync from the connected source; does nothing while disconnected. */
@@ -348,6 +380,8 @@ export function createSkillCatalog(options: { onCatalogChange?: () => void } = {
 		connect,
 		disconnect,
 		syncFromPi,
+		observeRun,
+		modelInvocationDisabled,
 		findSkillForPath,
 		findSkillsReferencedByCommand,
 		resolveRelativeResource,

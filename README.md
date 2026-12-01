@@ -23,6 +23,8 @@ This extension gives the model the missing path context.
 
 ## Install
 
+Requires Pi 1.7.0 or later.
+
 ```bash
 pi install git:github.com/edxeth/pi-better-skills
 ```
@@ -341,7 +343,7 @@ Dot files are matched. Bare patterns without a `/` match against the filename, s
 
 The extension reads the skill's `SKILL.md`, adds a `<skill_context>` block naming the skill's directory and the workspace, and prepends the result. Dynamic shell placeholders (`!`backtick) are **not** executed for auto-injected skills — they are neutralized with a visible note. They only run when you read the skill directly.
 
-Skills with `disable-model-invocation: true` are not auto-injected by `globs`. They remain available through explicit `/skill:name` commands, matching Pi's opt-out semantics for model-driven invocation.
+Glob auto-injection follows Pi's Manual or Auto choice for the current run. If another extension such as pi-token-burden sets a skill to Manual, matching files do not load it. Setting it to Auto allows matches, even if its `SKILL.md` declares `disable-model-invocation: true`. Extension load order does not matter. You can still load a Manual skill explicitly with `/skill:name` or by reading its `SKILL.md`.
 
 ### When globs don't match
 

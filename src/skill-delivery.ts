@@ -351,7 +351,7 @@ export function createSkillDelivery(deps: {
 			(candidate) => existsSync(candidate),
 		);
 		for (const candidate of catalog.skills.values()) {
-			if (!hasAutoInjectableGlobs(candidate)) continue;
+			if (!hasAutoInjectableGlobs(candidate, catalog.modelInvocationDisabled)) continue;
 			if (skill && skillBodyComplete && skill.name === candidate.name) continue;
 			// Session-scoped deduplication: the body stays in the transcript, so
 			// a skill already in context is never injected a second time.
