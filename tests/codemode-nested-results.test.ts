@@ -34,7 +34,8 @@ interface Fixture {
 }
 
 /** `skills`: more SKILL.md files under the agent's skills directory, by skill name. */
-type FixtureOptions = { exclude?: string[]; extensions?: Array<(pi: ExtensionAPI) => void> };
+/** `reasoning`: a faux model that accepts thinking levels, so a skill's thinking switch is observable. */
+type FixtureOptions = { exclude?: string[]; extensions?: Array<(pi: ExtensionAPI) => void>; reasoning?: boolean };
 
 async function fixture(skills: Record<string, string> = {}, options: FixtureOptions = {}): Promise<Fixture> {
 	const root = mkdtempSync(join(tmpdir(), "codemode-nested-"));
@@ -67,7 +68,7 @@ async function fixture(skills: Record<string, string> = {}, options: FixtureOpti
 		}
 	};
 	try {
-		const faux = fauxProvider();
+		const faux = options.reasoning ? fauxProvider({ models: [{ id: "faux-reasoning", reasoning: true }] }) : fauxProvider();
 		const runtime = await ModelRuntime.create({ authPath: join(agentDir, "auth.json"), modelsPath: null, refreshOnCreate: false, allowModelNetwork: false });
 		runtime.registerNativeProvider(faux.provider);
 		const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false }, cacheWarming: "off" });
@@ -589,6 +590,111 @@ describe("per-skill provenance of references, decoration and residency", () => {
 			expect(ends).toHaveLength(1);
 			expect(JSON.stringify(ends[0]!.result?.content)).toContain("First unique parent instruction line.");
 			expect(ends[0]!.result?.structuredContent?.exit_code).toBe(0);
+		});
+	});
+});
+
+// Reviewer round 3 (pibs-escaped-refs): escaped text limits which block delivery may edit, never whether a completed
+// load is the skill in use; short escaped loads stay in context; a one-line body inside JSON stays exact.
+describe("escaped partial and short loads", () => {
+	const DYN = [
+		"---",
+		"name: dyn-skill",
+		"description: Skill with a placeholder and a thinking override",
+		"thinking: high",
+		"---",
+		"",
+		"# Dyn skill",
+		"First distinct instruction line of the dyn skill.",
+		"Second distinct instruction line of the dyn skill.",
+		"Third distinct instruction line of the dyn skill.",
+		// The skill's own placeholder; the shell only prints a number.
+		"Current value: !`echo DYN-SENTINEL-$((6*7))`",
+		"Fourth distinct instruction line of the dyn skill.",
+		"Final distinct instruction line of the dyn skill.",
+		"",
+	].join("\n");
+	const skill = (name: string, lines: string[]) => ["---", "name: " + name, "description: Guide " + name, "---", "", ...lines, ""].join("\n");
+	const pathOf = (built: Fixture, name: string) => join(dirname(built.skillPath), "..", name, "SKILL.md");
+
+	async function withFixture(skills: Record<string, string>, env: Record<string, string>, body: (built: Fixture) => Promise<void>): Promise<void> {
+		const entries = Object.entries(env);
+		const runIn = (index: number): Promise<void> => {
+			if (index === entries.length) {
+				return (async () => {
+					const built = await fixture(skills, { reasoning: true });
+					try {
+						await body(built);
+					} finally {
+						built.cleanup();
+					}
+				})();
+			}
+			const [name, value] = entries[index]!;
+			return withEnv(name, value, () => runIn(index + 1));
+		};
+		await runIn(0);
+	}
+
+	// F1: the completion block is plain text the skill's file supplied, so the completed load is the direct skill.
+	it("gives an escaped ranged read's completion the skill's placeholder output, thinking switch and active skill", async () => {
+		await withFixture({ "dyn-skill": DYN }, { PI_TRUST_PROJECT_SKILL_SHELL: "1", [INJECT_REFERENCES_ENV]: "0" }, async (built) => {
+			let thinking = "";
+			const path = pathOf(built, "dyn-skill");
+			const code = "const a = await tools.read({path: " + JSON.stringify(path) + ", limit: 9});\nconst b = await tools.bash({command: \"echo status\"});\nreturn [a, b.output];";
+			built.faux.setResponses([
+				() => fauxAssistantMessage([fauxToolCall("codemode", { code })]),
+				() => {
+					thinking = String(built.session.thinkingLevel);
+					return fauxAssistantMessage("done");
+				},
+			]);
+			await built.session.prompt("go");
+			const blocks = codemodeResultBlocks(built.session);
+			const json = blocks.find((block) => block.startsWith("["));
+			// The script's JSON stays exact; only the appended plain body runs the skill's placeholder.
+			const [shown, status] = JSON.parse(json!) as [string, string];
+			expect(shown.startsWith(DYN.split("\n").slice(0, 9).join("\n") + "\n")).toBe(true);
+			expect(shown).not.toContain("skill_context");
+			expect(status).toBe("status\n");
+			expect(blocks.join("\n")).toContain("Current value: DYN-SENTINEL-42");
+			expect(thinking).toBe("high");
+			const next = await runScriptBlocks(built, "again", 'const r = await tools.bash({command: "echo DIR=$PI_SKILL_DIR"});\nreturn r.output;');
+			expect(next.join("\n")).toContain("DIR=" + dirname(path));
+		});
+	});
+
+	it("makes a skill a command printed partly as JSON the active skill", async () => {
+		await withFixture({ "dyn-skill": DYN }, { [INJECT_REFERENCES_ENV]: "0" }, async (built) => {
+			const path = pathOf(built, "dyn-skill");
+			// The command itself prints the lines as one JSON string, so no nested result shows them plain.
+			const command = "head -n 9 " + path + " | bun -e 'process.stdout.write(JSON.stringify(await Bun.stdin.text()))'";
+			await runScriptBlocks(built, "go", "const r = await tools.bash({command: " + JSON.stringify(command) + "});\nreturn [r.output];");
+			const next = await runScriptBlocks(built, "again", 'const r = await tools.bash({command: "echo DIR=$PI_SKILL_DIR"});\nreturn r.output;');
+			expect(next.join("\n")).toContain("DIR=" + dirname(path));
+		});
+	});
+
+	// F2: a short whole body the call names stays in context after its result persists.
+	it("does not inject a short escaped skill again in the same session", async () => {
+		const short = skill("short-parent", ["# Short", "Use it."]);
+		const namer = skill("namer", ["# Namer unique heading", "Namer first unique instruction line.", "See `/short-parent` for the rule.", "Namer last unique instruction line."]);
+		await withFixture({ "short-parent": short, namer }, { [INJECT_REFERENCES_ENV]: "1" }, async (built) => {
+			await runScriptBlocks(built, "go", "const a = await tools.read({path: " + JSON.stringify(pathOf(built, "short-parent")) + '});\nreturn [a.split("\\n").slice(5).join("\\n")];');
+			const second = await runScriptBlocks(built, "again", "const a = await tools.read({path: " + JSON.stringify(pathOf(built, "namer")) + "});\nreturn [a];");
+			expect(second.join("\n")).not.toContain('<skill name="short-parent"');
+		});
+	});
+
+	// F3: a one-line body inside a JSON string is escaped text, not plain text to decorate.
+	it("keeps a one-line body returned whole inside JSON exact and injects its reference", async () => {
+		const one = skill("one-line", ["Always apply the `/relay-child` checklist before you answer."]);
+		const child = skill("relay-child", ["CHILD PRIVATE BODY"]);
+		await withFixture({ "one-line": one, "relay-child": child }, { [INJECT_REFERENCES_ENV]: "1" }, async (built) => {
+			const code = "const a = await tools.read({path: " + JSON.stringify(pathOf(built, "one-line")) + '});\nconst b = await tools.bash({command: "echo status"});\nreturn [a, b.output];';
+			const blocks = await runScriptBlocks(built, "go", code);
+			expect(blocks.find((block) => block.startsWith("["))).toBe(JSON.stringify([one, "status\n"]));
+			expect(blocks.join("\n")).toContain("CHILD PRIVATE BODY");
 		});
 	});
 });

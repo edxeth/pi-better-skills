@@ -274,9 +274,19 @@ export function createSkillDelivery(deps: {
 	 * so no reference, the direct skill's included, injects a body the result
 	 * already shows. The reservations join the ones the result holds and end
 	 * when it persists; residency then finds the bodies in the persisted
-	 * result itself (skill-residency.ts `wholeBodiesShown`).
+	 * result itself (skill-residency.ts `wholeBodiesShown`, and
+	 * `recordShownWhole` for a short body that only the call's names identify).
 	 */
 	function reserveShownWhole(event: DeliveryEvent, wholeLoads: readonly SkillRecord[]): void {
+		if (event.toolCallId) {
+			residency.recordShownWhole(
+				event.toolCallId,
+				wholeLoads.flatMap((skill) => {
+					const doc = skillDocument(skill.filePath);
+					return doc ? [{ name: skill.name, doc }] : [];
+				}),
+			);
+		}
 		const claimed = new Set(wholeLoads.map((skill) => skill.name).filter((name) => residency.reserve(name)));
 		if (claimed.size === 0) return;
 		if (event.toolCallId) residency.persistReservations(event.toolCallId, claimed);

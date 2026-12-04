@@ -116,6 +116,11 @@ export function createSkillResidency(catalog: SkillCatalog) {
 	// branch moves within the session and clear only with the session.
 	let deliveredResults = new Map<string, { name: string; filePath: string; bodySnapshot: string; text: string }>();
 	let reservationsByToolCall = new Map<string, Set<string>>();
+	// Whole loads that delivery identified by what the call named, by tool call: a short body
+	// below the strong-run threshold that `wholeBodiesShown` alone would not credit. Credit
+	// still needs the persisted result with that id to show the unchanged body whole. Lost
+	// with the extension instance (a reload), like `deliveredResults`.
+	let shownWholeByToolCall = new Map<string, Array<{ name: string; filePath: string; bodySnapshot: string }>>();
 	let reconciledSessionId: string | undefined;
 	let reconciledLeafId: string | null | undefined;
 	let reconciledSkills: Map<string, SkillRecord> | undefined;
@@ -175,6 +180,12 @@ export function createSkillResidency(catalog: SkillCatalog) {
 		return queuedSkillNames.has(name);
 	}
 
+	/** Record skills a tool result shows whole, so its persisted result credits them (see `shownWholeByToolCall`). */
+	function recordShownWhole(toolCallId: string, shown: ReadonlyArray<{ name: string; doc: SkillDocument }>): void {
+		if (shown.length === 0) return;
+		shownWholeByToolCall.set(toolCallId, shown.map(({ name, doc }) => ({ name, filePath: doc.filePath, bodySnapshot: doc.body })));
+	}
+
 	/** Record what delivery actually produced for one complete skill result. */
 	function recordDeliveredResult(toolCallId: string, name: string, doc: SkillDocument, text: string): void {
 		deliveredResults.set(toolCallId, { name, filePath: doc.filePath, bodySnapshot: doc.body, text });
@@ -210,6 +221,7 @@ export function createSkillResidency(catalog: SkillCatalog) {
 	function clear(): void {
 		queuedSkillNames = new Set();
 		deliveredResults = new Map();
+		shownWholeByToolCall = new Map();
 		wholeBodyCache = undefined;
 		releaseAll();
 		injectedSkillNames = new Set();
@@ -264,6 +276,12 @@ export function createSkillResidency(catalog: SkillCatalog) {
 			}
 			// A whole body a tool result shows without a delivery anchor, for example inside a JSON string.
 			if (message.raw !== undefined) for (const name of wholeBodiesShown(message.raw)) next.add(name);
+			for (const shown of message.toolCallId && message.raw !== undefined ? (shownWholeByToolCall.get(message.toolCallId) ?? []) : []) {
+				if (next.has(shown.name)) continue;
+				const skill = catalog.skills.get(shown.name);
+				const doc = skill?.filePath === shown.filePath ? skillDocument(skill.filePath) : undefined;
+				if (doc && doc.body === shown.bodySnapshot && skillLoadEvidence(doc, outputViews(message.raw!))?.complete) next.add(shown.name);
+			}
 		}
 
 		injectedSkillNames = next;
@@ -282,6 +300,7 @@ export function createSkillResidency(catalog: SkillCatalog) {
 		reserveQueued,
 		isQueued,
 		recordDeliveredResult,
+		recordShownWhole,
 		releaseSkills,
 		releaseAll,
 		releaseToolCall,

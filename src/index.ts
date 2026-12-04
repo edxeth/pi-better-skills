@@ -1003,7 +1003,7 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		// A call that names several SKILL.md files (a script that reads several) gets nothing added.
 		const severalNamed = firstRead.namesSeveralSkills(event.toolName, event.input as Record<string, unknown>, related, ctx.cwd);
 		// A first SKILL.md load becomes complete before delivery decorates it.
-		const { completion: completed, laterLoad, firstLoads = [], wholeLoads = [], escaped = [] } = firstRead.completeResult(
+		const { completion: completed, laterLoad, firstLoads = [], wholeLoads = [], escaped = [], completed: completedSkill } = firstRead.completeResult(
 			event as unknown as DeliveryEvent,
 			ctx,
 			related,
@@ -1016,7 +1016,10 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		const firstLoadKeys = new Set(firstLoads.map((skill) => realpathOrResolve(skill.filePath)));
 		// A skill shown only inside an escaped string is never the plan's direct skill: decorating
 		// or running dynamic shell in its block would corrupt the string.
-		const escapedKeys = new Set(escaped.map((skill) => realpathOrResolve(skill.filePath)));
+		// A completed load is the exception: its appended plain body is skill-owned text, so it gets the
+		// placeholder output, the model/thinking switch and the active skill, while the escaped block stays exact.
+		const completedKey = completedSkill ? realpathOrResolve(completedSkill.filePath) : undefined;
+		const escapedKeys = new Set(escaped.map((skill) => realpathOrResolve(skill.filePath)).filter((key) => key !== completedKey));
 		const notDirect = (skill: SkillRecord) => {
 			const key = realpathOrResolve(skill.filePath);
 			return escapedKeys.has(key) || (!firstLoadKeys.has(key) && firstRead.isLoaded(skill));

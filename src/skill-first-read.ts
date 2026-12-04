@@ -65,6 +65,8 @@ export type LoadOutcome = {
 	firstLoads?: SkillRecord[];
 	wholeLoads?: SkillRecord[];
 	escaped?: SkillRecord[];
+	/** The skill whose complete body `completion` appends as plain text: escaped or not, it is the skill in use. */
+	completed?: SkillRecord;
 };
 
 /** A call another tool made (a codemode script), as it ran or as pi recorded it on the result. */
@@ -284,7 +286,9 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 			const plainWhole = resultConfirmsFullSkillBody(text, doc.body);
 			const complete = evidence.complete || plainWhole;
 			if (complete) shownWhole.push({ skill, withFrontmatter: evidence.withFrontmatter });
-			if (!evidence.plain && !plainWhole) escaped.push(skill);
+			// Plainness rests on the printed lines, not on a whitespace-normalized match, which a
+			// one-line body inside a JSON string also passes.
+			if (!evidence.plain) escaped.push(skill);
 			// A few lines of common Markdown match many files, so output alone needs the longer run or the whole body.
 			if (!namesSkillFile && !complete && !evidence.long) continue;
 			if (best && evidence.lines === best.lines) tied = true;
@@ -472,6 +476,7 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 			...outcome,
 			completion: { content: [...event.content, { type: "text", text: completeBodyBlock(skill, doc, ctx.cwd) }] },
 			wholeLoads: wholeLoads.some((loadedNow) => keyOf(loadedNow) === keyOf(skill)) ? wholeLoads : [...wholeLoads, skill],
+			completed: skill,
 		};
 	}
 
