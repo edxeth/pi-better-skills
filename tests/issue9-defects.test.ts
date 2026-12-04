@@ -361,12 +361,11 @@ describe("defect 2: the body-bearing block receives the direct-read context", ()
 			const blocks = deliveredBlocks(await project.emit("tool_result", event));
 			const text = blocks[0]?.text ?? "";
 
-			// A prefix read counts as a skill read: it is enriched. The body is
-			// incomplete, so the context is prepended to the first block (the
-			// pre-issue-9 partial-read behavior) and no residency claim is made.
-			expect(text).toContain("<skill_context>");
-			expect(text.startsWith("<skill_context>")).toBe(true);
-			expect(text).toContain("STATUS: partial read");
+			// A prefix read counts as a skill read: it is enriched. The context goes
+			// into the text the skill's file supplied, after its frontmatter; the
+			// tool's status line before it stays exactly as returned.
+			expect(text.startsWith("STATUS: partial read\n---\nname: override-skill")).toBe(true);
+			expect(text).toContain("thinking: low\n---\n<skill_context>");
 		} finally {
 			if (previousOptOut === undefined) delete process.env.PI_BETTER_SKILLS_PARTIAL_SKILL_READS;
 			else process.env.PI_BETTER_SKILLS_PARTIAL_SKILL_READS = previousOptOut;

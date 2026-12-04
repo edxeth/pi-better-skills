@@ -29,8 +29,16 @@ const LINE_NUMBER_PREFIX = /^\d+(?:[\t:|→]|\s{2,})\s*/;
 const BARE_NUMBER = /^\d+$/;
 
 type LineIndex = { lines: string[]; positions: Map<string, number[]>; bodyStart: number };
-/** `long`: the run is also long enough for a call that names no skill file. */
-export type LoadEvidence = { lines: number; complete: boolean; long: boolean };
+/**
+ * `long`: the run is also long enough for a call that names no skill file.
+ * `strong`: the run is long enough to call a load at all; a complete body
+ * shorter than that is evidence only for a call that names this skill's file.
+ * `plain`: the output as printed, not only a decoded escaped string, shows a
+ * strong run or the whole body.
+ * `withFrontmatter`: one run covers the whole file, frontmatter included, so
+ * the output names the skill by its own `name:` line.
+ */
+export type LoadEvidence = { lines: number; complete: boolean; long: boolean; strong: boolean; plain: boolean; withFrontmatter: boolean };
 
 const indexCache = new WeakMap<SkillDocument, LineIndex>();
 
@@ -149,29 +157,77 @@ export function outputViews(text: string): OutputLines[] {
 	return views;
 }
 
+const isStrong = (run: Run | undefined): run is Run => run !== undefined && run.length >= MIN_RUN_LINES && run.chars >= MIN_RUN_CHARS;
+
 /**
  * The longest run of consecutive file lines in any output view, and whether
  * one run covers the whole body through the file's last line. Undefined when
- * the longest run is too weak to count as a load.
+ * the longest run is too weak to count as a load and covers no whole body.
  */
 export function skillLoadEvidence(doc: SkillDocument, views: OutputLines[]): LoadEvidence | undefined {
 	let best: Run | undefined;
 	let complete = false;
-	for (const view of views) {
+	let plain = false;
+	let withFrontmatter = false;
+	for (const [index, view] of views.entries()) {
 		const found = longestRun(lineIndex(doc), view);
 		if (found.best && (!best || found.best.length > best.length)) best = found.best;
 		complete ||= found.complete;
+		withFrontmatter ||= found.withFrontmatter;
+		if (index === 0) plain = found.complete || isStrong(found.best);
 	}
-	if (!best || best.length < MIN_RUN_LINES || best.chars < MIN_RUN_CHARS) return undefined;
+	const strong = isStrong(best);
+	if (!best || (!strong && !complete)) return undefined;
 	const long = best.length >= UNNAMED_MIN_RUN_LINES && best.chars >= UNNAMED_MIN_RUN_CHARS;
-	return { lines: best.length, complete, long };
+	return { lines: best.length, complete, long, strong, plain, withFrontmatter };
 }
 
-function longestRun(index: LineIndex, output: OutputLines): { best: Run | undefined; complete: boolean } {
+/**
+ * The character range of one text that this skill's file supplied, or
+ * undefined when none can be told apart from the text around it: the whole
+ * file or its body as one exact substring, or else the longest strong run of
+ * whole lines that equal consecutive file lines (blank lines inside the run
+ * included). Text outside the range is someone else's output.
+ */
+export function ownedSpan(doc: SkillDocument, text: string): { start: number; end: number } | undefined {
+	for (const exact of [doc.raw.trim(), doc.body.trim()]) {
+		const at = exact ? text.indexOf(exact) : -1;
+		if (at >= 0) return { start: at, end: at + exact.length };
+	}
+	const index = lineIndex(doc);
+	type SpanRun = Run & { from: number };
+	let previous = new Map<number, SpanRun>();
+	let best: (SpanRun & { to: number }) | undefined;
+	let offset = 0;
+	for (const line of text.split("\n")) {
+		const lineStart = offset;
+		offset += line.length + 1;
+		const keys = outputLineKeys(line);
+		if (keys.length === 0) continue;
+		const current = new Map<number, SpanRun>();
+		for (const key of keys) {
+			for (const position of index.positions.get(key) ?? []) {
+				if (current.has(position)) continue;
+				const before = previous.get(position - 1);
+				const chars = index.lines[position]!.length;
+				const run = before
+					? { length: before.length + 1, chars: before.chars + chars, start: before.start, from: before.from }
+					: { length: 1, chars, start: position, from: lineStart };
+				current.set(position, run);
+				if (!best || run.length > best.length) best = { ...run, to: lineStart + line.length };
+			}
+		}
+		previous = current;
+	}
+	return isStrong(best) ? { start: best.from, end: best.to } : undefined;
+}
+
+function longestRun(index: LineIndex, output: OutputLines): { best: Run | undefined; complete: boolean; withFrontmatter: boolean } {
 	const last = index.lines.length - 1;
 	let previous = new Map<number, Run>();
 	let best: Run | undefined;
 	let complete = false;
+	let withFrontmatter = false;
 
 	for (const keys of output) {
 		const current = new Map<number, Run>();
@@ -186,6 +242,7 @@ function longestRun(index: LineIndex, output: OutputLines): { best: Run | undefi
 				current.set(position, run);
 				if (!best || run.length > best.length) best = run;
 				if (position === last && run.start <= index.bodyStart) complete = true;
+				if (position === last && run.start === 0 && index.bodyStart > 0) withFrontmatter = true;
 			}
 		}
 		// A bare number may be a numbered blank line (cat -n), which must not
@@ -195,5 +252,5 @@ function longestRun(index: LineIndex, output: OutputLines): { best: Run | undefi
 		}
 		previous = current;
 	}
-	return { best, complete };
+	return { best, complete, withFrontmatter };
 }

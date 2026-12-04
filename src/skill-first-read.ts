@@ -53,13 +53,19 @@ type Completion = { content: Block[]; details?: Record<string, unknown> };
  * A first load may need completing; a later load names its skill so delivery
  * leaves the result exactly as the tool returned it. `firstLoads` lists the
  * skills this result loaded for the first time (a script can print several).
- * `attributedLoad` names the first load that content attribution found, once
- * the result holds the whole body (complete, or completed here): delivery's
- * own attribution needs a SKILL.md path in the input of the call, or of a
- * call its codemode script made, and the body as plain text. A call that
- * names several SKILL.md files has none, because it gets nothing added.
+ * `wholeLoads` lists the first loads whose whole body the result holds (as
+ * returned, or once completed here) and that no other body shown whole could
+ * explain; each gets its references (index.ts), also in a call that names
+ * several SKILL.md files. `escaped` lists the skills the output shows only
+ * inside escaped strings (JSON): delivery must leave those blocks as they are.
  */
-export type LoadOutcome = { completion?: Completion; laterLoad?: SkillRecord; firstLoads?: SkillRecord[]; attributedLoad?: SkillRecord };
+export type LoadOutcome = {
+	completion?: Completion;
+	laterLoad?: SkillRecord;
+	firstLoads?: SkillRecord[];
+	wholeLoads?: SkillRecord[];
+	escaped?: SkillRecord[];
+};
 
 /** A call another tool made (a codemode script), as it ran or as pi recorded it on the result. */
 export type NestedCall = { toolName: string; input: Record<string, unknown> };
@@ -236,37 +242,49 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 		text: string,
 		cwd: string,
 		related: readonly Record<string, unknown>[] = [],
-	): { skill?: SkillRecord; complete: boolean; completeSkills: SkillRecord[] } | undefined {
+	): { skill?: SkillRecord; complete: boolean; completeSkills: SkillRecord[]; escaped: SkillRecord[] } | undefined {
 		if (toolName === "read") {
 			const skill = readTarget(input, cwd);
-			return skill ? { skill, complete: false, completeSkills: [] } : undefined;
+			return skill ? { skill, complete: false, completeSkills: [], escaped: [] } : undefined;
 		}
 		if (toolName === "edit" || toolName === "write") return undefined;
 
 		const candidates = new Map<string, SkillRecord>();
 		for (const skill of catalog.skills.values()) candidates.set(skill.filePath, skill);
 		// Calls a codemode script made can name a SKILL.md the script's own input does not.
+		const namedFiles = new Set<string>();
 		for (const value of [input ?? {}, ...related].flatMap((values) => Object.values(values))) {
 			if (typeof value !== "string") continue;
 			for (const named of catalog.findSkillsReferencedByCommand(value, cwd)) {
+				namedFiles.add(named.filePath);
 				if (!candidates.has(named.filePath)) candidates.set(named.filePath, named);
 			}
 		}
 
 		// Some input string, at any depth, of the call or of a call its script made holds "SKILL.md": a plain path,
 		// a path in a shell variable or behind a variable prefix, a symlink. Without one, only the output shows a skill.
-		const namesSkillFile = stringsIn([input ?? {}, ...related]).some((value) => value.includes("SKILL.md"));
+		const inputStrings = stringsIn([input ?? {}, ...related]);
+		const namesSkillFile = inputStrings.some((value) => value.includes("SKILL.md"));
+		// A call names a skill when an input names its SKILL.md, or its directory in any path form (a glob, a computed file name).
+		const namesSkill = (skill: SkillRecord) =>
+			namedFiles.has(skill.filePath) || inputStrings.some((value) => value.includes(skill.baseDir + "/") || value.endsWith(skill.baseDir));
 		const views = outputViews(text);
 		let best: { skill: SkillRecord; complete: boolean; lines: number } | undefined;
 		let tied = false;
 		// A script can print several SKILL.md files: each one shown whole is a load of its own.
-		const completeSkills: SkillRecord[] = [];
+		const shownWhole: Array<{ skill: SkillRecord; withFrontmatter: boolean }> = [];
+		// Skills the output shows only inside escaped strings: delivery must not edit those blocks.
+		const escaped: SkillRecord[] = [];
 		for (const skill of candidates.values()) {
 			const doc = skillDocument(skill.filePath);
 			const evidence = doc ? skillLoadEvidence(doc, views) : undefined;
 			if (!doc || !evidence) continue;
-			const complete = evidence.complete || resultConfirmsFullSkillBody(text, doc.body);
-			if (complete) completeSkills.push(skill);
+			// A whole body shorter than a strong run is a load only when the call names this skill or the output shows its frontmatter.
+			if (!evidence.strong && !namesSkill(skill) && !evidence.withFrontmatter) continue;
+			const plainWhole = resultConfirmsFullSkillBody(text, doc.body);
+			const complete = evidence.complete || plainWhole;
+			if (complete) shownWhole.push({ skill, withFrontmatter: evidence.withFrontmatter });
+			if (!evidence.plain && !plainWhole) escaped.push(skill);
 			// A few lines of common Markdown match many files, so output alone needs the longer run or the whole body.
 			if (!namesSkillFile && !complete && !evidence.long) continue;
 			if (best && evidence.lines === best.lines) tied = true;
@@ -275,9 +293,10 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 				tied = false;
 			}
 		}
-		if (best && !tied) return { skill: best.skill, complete: best.complete, completeSkills };
+		const completeSkills = unambiguous(shownWhole);
+		if (best && !tied) return { skill: best.skill, complete: best.complete, completeSkills, escaped };
 		// A tie names no single skill, but every skill shown whole is still a load.
-		return completeSkills.length > 0 ? { complete: false, completeSkills } : undefined;
+		return completeSkills.length > 0 ? { complete: false, completeSkills, escaped } : undefined;
 	}
 
 	/**
@@ -426,7 +445,8 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 		const text = contentText(event.content);
 		const load = loadedSkill(event.toolName, event.input, text, ctx.cwd, related.map((call) => call.input));
 		if (!load) return {};
-		const { skill, complete } = load;
+		const { skill, complete, escaped } = load;
+		const shownWhole = new Set(load.completeSkills.map(keyOf));
 		syncDeliveries(ctx);
 		// A parallel first read still in flight makes this one a later load.
 		const first = skill !== undefined && !seen(keyOf(skill));
@@ -440,18 +460,34 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 			loaded.add(keyOf(shown));
 			firstLoads.push(shown);
 		}
-		if (!skill) return { firstLoads };
-		if (!first) return { laterLoad: skill, firstLoads };
-		if (severalNamed) return { firstLoads };
-		if (complete) return { firstLoads, attributedLoad: skill };
-		if (event.toolName === "read" || !fullFirstSkillReadEnabled()) return { firstLoads };
+		const wholeLoads = firstLoads.filter((loadedNow) => shownWhole.has(keyOf(loadedNow)));
+		const outcome = { firstLoads, wholeLoads, escaped };
+		if (!skill) return outcome;
+		if (!first) return { ...outcome, laterLoad: skill };
+		if (severalNamed || complete) return outcome;
+		if (event.toolName === "read" || !fullFirstSkillReadEnabled()) return outcome;
 		const doc = skillDocument(skill.filePath);
-		if (!doc) return { firstLoads };
+		if (!doc) return outcome;
 		return {
+			...outcome,
 			completion: { content: [...event.content, { type: "text", text: completeBodyBlock(skill, doc, ctx.cwd) }] },
-			firstLoads,
-			attributedLoad: skill,
+			wholeLoads: wholeLoads.some((loadedNow) => keyOf(loadedNow) === keyOf(skill)) ? wholeLoads : [...wholeLoads, skill],
 		};
+	}
+
+	/**
+	 * The skills shown whole that the output identifies: a skill whose whole
+	 * file, frontmatter included, the output shows names itself; any other
+	 * body equal to, or contained in, the body of another skill shown whole
+	 * may be only part of that other skill, so it counts as no load at all.
+	 */
+	function unambiguous(shown: ReadonlyArray<{ skill: SkillRecord; withFrontmatter: boolean }>): SkillRecord[] {
+		const bodies = shown.map((entry) => ({ ...entry, body: skillDocument(entry.skill.filePath)?.normalizedBody ?? "" }));
+		return bodies
+			.filter(({ skill, body, withFrontmatter }) =>
+				withFrontmatter || (body !== "" && !bodies.some((other) => keyOf(other.skill) !== keyOf(skill) && other.body.includes(body))),
+			)
+			.map(({ skill }) => skill);
 	}
 
 	/** Whether the session has loaded this skill: by a tool, by a delivered body, or by a first read still in flight. */

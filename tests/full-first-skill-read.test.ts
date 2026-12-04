@@ -359,11 +359,8 @@ describe("first SKILL.md read in a session", () => {
 			isError: false,
 		})) as { content?: Block[] } | undefined;
 
-		// Delivery still decorates the result; first-load completion adds no body and no range-free copy.
-		const text = textOf(replaced?.content ?? []);
-		expect(text).toContain("native result");
-		expect(text).not.toContain(END_MARKER);
-		expect(text).not.toContain("First load:");
+		// No file, no skill-owned text to decorate: the result stays as the tool returned it, with no body and no range-free copy.
+		expect(replaced?.content).toBeUndefined();
 	});
 
 	it("does not count a first read that never produced a result", async () => {
@@ -1616,8 +1613,10 @@ describe("reference lists with delivered bodies and codemode scripts", () => {
 		expect(result.text).toContain("<location>" + childPath + "</location>");
 	});
 
-	// User decision (2026-10-31): a result that shows several skills gets nothing added; a reference list is an addition.
-	it("adds no reference list to a script that reads several skills", async () => {
+	// A script that reads several skills keeps its own text exact (no completion, no context block), but each skill it
+	// shows whole gets its reference list: the issue requires references for every skill whose whole body the model saw.
+	// This replaces the 2026-10-31 decision that such a result gets no reference list.
+	it("lists the references of each skill a script that reads several shows whole, after its exact text", async () => {
 		const project = await setup({ ...files(), [OTHER_PARENT_REL]: parentSkill("other-parent", 40) });
 		const code = "for (const path of " + JSON.stringify([PARENT_REL, OTHER_PARENT_REL]) + ") text(await tools.read({path}));";
 		const printed = { text: "" };
@@ -1627,8 +1626,25 @@ describe("reference lists with delivered bodies and codemode scripts", () => {
 			return printed.text;
 		});
 
-		expect(result.text).toBe(printed.text);
-		expect(result.text).not.toContain("<referenced_skills>");
+		expect(result.text.startsWith(printed.text + "\n")).toBe(true);
+		expect(countOf(result.text, "<referenced_skills>")).toBe(2);
+		expect(result.text).not.toContain("<skill_context>");
+	});
+
+	it("lists no references of a skill that a script reading several shows only in part", async () => {
+		const project = await setup({ ...files(), [OTHER_PARENT_REL]: parentSkill("other-parent", 40) });
+		const code = "for (const path of " + JSON.stringify([PARENT_REL, OTHER_PARENT_REL]) + ") text((await tools.read({path})).slice(0, 400));";
+		const printed = { text: "" };
+
+		const result = await project.codemode(code, async (call) => {
+			const parent = textOf((await call("read", { path: PARENT_REL })).content);
+			const other = textOf((await call("read", { path: OTHER_PARENT_REL })).content);
+			printed.text = parent + "\n" + other.split("\n").slice(0, 12).join("\n");
+			return printed.text;
+		});
+
+		expect(result.text.startsWith(printed.text + "\n")).toBe(true);
+		expect(countOf(result.text, "<referenced_skills>")).toBe(1);
 	});
 });
 
@@ -1780,7 +1796,7 @@ describe("first-read state over a real session", () => {
 
 		// The file really vanished mid-flight, so the completion has nothing to append; the load still counts as the first.
 		expect(removed).toBe(true);
-		expect(outcome).toEqual({ firstLoads: [expect.objectContaining({ name: "vanishing-guide", filePath: vanishingPath })] });
+		expect(outcome).toEqual({ firstLoads: [expect.objectContaining({ name: "vanishing-guide", filePath: vanishingPath })], wholeLoads: [], escaped: [] });
 		// The partial output still counted as the skill's first load: a later ranged read stays native.
 		const later = { toolName: "read", toolCallId: "later", input: { path: vanishingPath, offset: 2, limit: 3 } };
 		firstRead.prepareRead(later, ctx);

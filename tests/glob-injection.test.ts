@@ -983,6 +983,35 @@ describe("skill references in multi-block tool results", () => {
 		});
 	}
 
+	// With the restore switch the same loads inject the referenced body, whatever tool showed the parent.
+	for (const [label, load] of attributedLoads) {
+		it("with the restore switch, injects the references of " + label + ", on the first load only", async () => {
+			await withInjectedReferences(async () => {
+				const project = await setupProject({
+					".pi/skills/attributed-parent/SKILL.md": attributedParent,
+					".pi/skills/attributed-child/SKILL.md": attributedChild,
+				});
+				try {
+					const skillPath = join(project.root, ".pi/skills/attributed-parent/SKILL.md");
+					const first = load(skillPath);
+					const original = first.content[0]!.text;
+					const result = await deliverToolResult(project, first);
+					const text = resultText(result);
+					expect(copies(text, "CHILD PRIVATE BODY")).toBe(1);
+					expect(text).toContain('<skill name="attributed-child"');
+					expect(text).not.toContain("<referenced_skills>");
+					// The tool's own block is left exactly as it was returned.
+					expect((result as { content: TextBlock[] }).content[0]!.text).toBe(original);
+
+					const repeated = await deliverToolResult(project, { ...load(skillPath), input: first.input });
+					expect(resultText(repeated)).not.toContain("CHILD PRIVATE BODY");
+				} finally {
+					project.cleanup();
+				}
+			});
+		});
+	}
+
 	it("with the restore switch, loads siblings from the skill body after notebook status blocks and deduplicates later reads", async () => {
 		await withInjectedReferences(async () => {
 			const project = await setupProject({

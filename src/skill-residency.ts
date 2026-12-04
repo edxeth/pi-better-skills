@@ -1,5 +1,6 @@
 import { buildSessionContext, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { contentText, normalizeSkillText, skillDocument, type SkillCatalog, type SkillDocument, type SkillRecord } from "./skill-catalog";
+import { outputViews, skillLoadEvidence } from "./skill-load-evidence";
 
 /**
  * Residency: persisted evidence that a skill body is in the transcript, plus
@@ -21,7 +22,8 @@ export type DeliveryAnchor =
 	| { kind: "directory"; directory: string; start: number; end: number }
 	| { kind: "wrapper"; name: string; location: string; start: number; end: number };
 
-type ResidencyMessage = { text: string; anchors: DeliveryAnchor[]; toolCallId?: string };
+/** `raw`: the model-visible text of a tool result as it persisted, before normalization. */
+type ResidencyMessage = { text: string; anchors: DeliveryAnchor[]; toolCallId?: string; raw?: string };
 
 function sessionMessageText(message: SessionContextMessage): string {
 	if (message.role === "toolResult" && message.isError) return "";
@@ -31,9 +33,11 @@ function sessionMessageText(message: SessionContextMessage): string {
 }
 
 function residencyMessage(message: SessionContextMessage): ResidencyMessage | undefined {
-	const text = normalizeSkillText(sessionMessageText(message));
+	const raw = sessionMessageText(message);
+	const text = normalizeSkillText(raw);
 	if (!text) return undefined;
-	return { text, anchors: deliveryAnchors(text), toolCallId: message.role === "toolResult" ? message.toolCallId : undefined };
+	const toolResult = message.role === "toolResult";
+	return { text, anchors: deliveryAnchors(text), toolCallId: toolResult ? message.toolCallId : undefined, raw: toolResult ? raw : undefined };
 }
 
 /** The delivery anchors of one normalized message text, in order. */
@@ -117,6 +121,35 @@ export function createSkillResidency(catalog: SkillCatalog) {
 	let reconciledSkills: Map<string, SkillRecord> | undefined;
 	let activeSkill: SkillRecord | undefined;
 
+	/**
+	 * Skills whose whole body one persisted tool result shows, as printed or
+	 * inside escaped strings (skill-load-evidence.ts), with a run strong enough
+	 * to tell it from common text or with the skill's own frontmatter. Rebuilt
+	 * from the session itself, so it survives an extension reload and follows
+	 * later edits of the result: a body that a later handler removed no longer
+	 * counts. Cached per result text and catalog.
+	 */
+	let wholeBodyCache: { docs: Array<[SkillRecord, SkillDocument | undefined]>; byText: Map<string, string[]> } | undefined;
+	/** Start a reconciliation: the cache holds only while every catalog skill and parsed file is unchanged. */
+	function syncWholeBodyCache(): void {
+		const docs = [...catalog.skills.values()].map((skill): [SkillRecord, SkillDocument | undefined] => [skill, skillDocument(skill.filePath)]);
+		const same = wholeBodyCache?.docs.length === docs.length && docs.every(([skill, doc], index) => wholeBodyCache!.docs[index]![0] === skill && wholeBodyCache!.docs[index]![1] === doc);
+		if (!same) wholeBodyCache = { docs, byText: new Map() };
+	}
+	function wholeBodiesShown(raw: string): string[] {
+		if (!wholeBodyCache) syncWholeBodyCache();
+		const cache = wholeBodyCache!;
+		const cached = cache.byText.get(raw);
+		if (cached) return cached;
+		const views = outputViews(raw);
+		const names = cache.docs.flatMap(([skill, doc]) => {
+			const evidence = doc ? skillLoadEvidence(doc, views) : undefined;
+			return evidence?.complete && (evidence.strong || evidence.withFrontmatter) ? [skill.name] : [];
+		});
+		cache.byText.set(raw, names);
+		return names;
+	}
+
 	function hasKnown(name: string): boolean {
 		return injectedSkillNames.has(name) || reservedSkillNames.has(name);
 	}
@@ -163,9 +196,10 @@ export function createSkillResidency(catalog: SkillCatalog) {
 		if (names) releaseSkills(names);
 	}
 
-	/** Store the reservations a delivered tool result owns until it persists. */
+	/** Store the reservations a delivered tool result owns until it persists; a second store for the same result adds to the first. */
 	function persistReservations(toolCallId: string, names: Set<string>): void {
-		reservationsByToolCall.set(toolCallId, names);
+		const held = reservationsByToolCall.get(toolCallId);
+		reservationsByToolCall.set(toolCallId, held ? new Set([...held, ...names]) : names);
 	}
 
 	/** Catalog changes invalidate the reconciliation fast path. */
@@ -176,6 +210,7 @@ export function createSkillResidency(catalog: SkillCatalog) {
 	function clear(): void {
 		queuedSkillNames = new Set();
 		deliveredResults = new Map();
+		wholeBodyCache = undefined;
 		releaseAll();
 		injectedSkillNames = new Set();
 		activeSkill = undefined;
@@ -213,6 +248,7 @@ export function createSkillResidency(catalog: SkillCatalog) {
 		// per reconciliation; the matcher checks only the bodies anchors name.
 		const deliveredSkills = createDeliveredBodyMatcher(catalog.skills.values());
 
+		syncWholeBodyCache();
 		const next = new Set<string>();
 		for (const message of messages) {
 			for (const skill of deliveredSkills(message.text, message.anchors, (name) => next.has(name))) next.add(skill.name);
@@ -226,6 +262,8 @@ export function createSkillResidency(catalog: SkillCatalog) {
 				const doc = skill?.filePath === delivered.filePath ? skillDocument(skill.filePath) : undefined;
 				if (doc && doc.body === delivered.bodySnapshot && message.text.includes(delivered.text)) next.add(delivered.name);
 			}
+			// A whole body a tool result shows without a delivery anchor, for example inside a JSON string.
+			if (message.raw !== undefined) for (const name of wholeBodiesShown(message.raw)) next.add(name);
 		}
 
 		injectedSkillNames = next;

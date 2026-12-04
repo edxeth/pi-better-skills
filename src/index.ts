@@ -1003,7 +1003,7 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		// A call that names several SKILL.md files (a script that reads several) gets nothing added.
 		const severalNamed = firstRead.namesSeveralSkills(event.toolName, event.input as Record<string, unknown>, related, ctx.cwd);
 		// A first SKILL.md load becomes complete before delivery decorates it.
-		const { completion: completed, laterLoad, firstLoads = [], attributedLoad } = firstRead.completeResult(
+		const { completion: completed, laterLoad, firstLoads = [], wholeLoads = [], escaped = [] } = firstRead.completeResult(
 			event as unknown as DeliveryEvent,
 			ctx,
 			related,
@@ -1014,13 +1014,24 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		const toolEvent = { ...event, content: completed?.content ?? event.content } as unknown as DeliveryEvent;
 		// Only a skill this result loads for the first time gets delivery's additions.
 		const firstLoadKeys = new Set(firstLoads.map((skill) => realpathOrResolve(skill.filePath)));
-		const loadedEarlier = (skill: SkillRecord) => !firstLoadKeys.has(realpathOrResolve(skill.filePath)) && firstRead.isLoaded(skill);
-		const plan = delivery.buildDeliveryPlan(toolEvent, ctx, loadedEarlier, related, severalNamed);
+		// A skill shown only inside an escaped string is never the plan's direct skill: decorating
+		// or running dynamic shell in its block would corrupt the string.
+		const escapedKeys = new Set(escaped.map((skill) => realpathOrResolve(skill.filePath)));
+		const notDirect = (skill: SkillRecord) => {
+			const key = realpathOrResolve(skill.filePath);
+			return escapedKeys.has(key) || (!firstLoadKeys.has(key) && firstRead.isLoaded(skill));
+		};
+		// Skills this result shows whole are in context before any of its references expand.
+		delivery.reserveShownWhole(toolEvent, wholeLoads);
+		const wholeKeys = new Set(wholeLoads.map((skill) => realpathOrResolve(skill.filePath)));
+		const plan = delivery.buildDeliveryPlan(toolEvent, ctx, notDirect, related, severalNamed, (skill) =>
+			wholeKeys.has(realpathOrResolve(skill.filePath)),
+		);
 		const delivered = plan ? await delivery.applyDeliveryPlan(toolEvent, plan, ctx) : undefined;
-		// A load that only output content identifies still lists its references.
-		const attributedIndex = delivery.attributedReferenceIndex(attributedLoad, plan);
-		if (!completed && !attributedIndex) return delivered;
-		const content = [...(delivered?.content ?? toolEvent.content), ...(attributedIndex ? [{ type: "text" as const, text: attributedIndex }] : [])];
+		// Every other skill shown whole, for example inside a JSON string, still gets its references.
+		const base = delivered?.content ?? toolEvent.content;
+		const content: any[] = delivery.deliverWholeLoads(toolEvent, base, wholeLoads, plan, ctx);
+		if (!completed && content === base) return delivered;
 		return completed ? { content, details: completed.details } : { content };
 	});
 

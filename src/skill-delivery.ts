@@ -27,6 +27,7 @@ import {
 	neutralizeDynamicPlaceholders,
 	type RefDeps,
 } from "./skill-refs";
+import { ownedSpan } from "./skill-load-evidence";
 import { extractPathCandidates } from "./tool-paths";
 
 /**
@@ -109,32 +110,75 @@ async function runDynamicCommand(command: string, skill: SkillRecord, workspace:
 	}
 }
 
-async function executeDynamicShell(content: string, skill: SkillRecord, workspace: string): Promise<string> {
+/** Runs one dynamic shell command for a skill; tests pass an inert stand-in. */
+export type DynamicCommandRunner = (command: string, skill: SkillRecord, workspace: string) => Promise<string>;
+
+/**
+ * Run the dynamic shell placeholders of one skill-owned text. `content` must
+ * be text that the skill's file supplied (ownedSpan): adjacent output, even
+ * another skill's, never runs under this skill's trust. As a second check, a
+ * placeholder runs, or gets the skipped notice, only when its exact source
+ * text is in the skill's file.
+ */
+export async function executeDynamicShell(
+	content: string,
+	skill: SkillRecord,
+	doc: SkillDocument,
+	workspace: string,
+	run: DynamicCommandRunner = runDynamicCommand,
+): Promise<string> {
 	const INLINE_MARK = "!" + String.fromCharCode(96);
 	const BLOCK_MARK = String.fromCharCode(96, 96, 96) + "!";
 	if (!content.includes(INLINE_MARK) && !content.includes(BLOCK_MARK)) return content;
-	if (!isTrustedForDynamicShell(skill)) {
-		return content.replace(DYNAMIC_BLOCK_PATTERN, "[dynamic shell skipped: untrusted skill root]").replace(DYNAMIC_INLINE_PATTERN, "$1[dynamic shell skipped: untrusted skill root]");
-	}
-
-	let transformed = content.replace(/\$\{PI_SKILL_DIR\}/g, skill.baseDir).replace(/\$\{PI_WORKSPACE\}/g, workspace);
+	const trusted = isTrustedForDynamicShell(skill);
+	const expand = (text: string) => (trusted ? text.replace(/\$\{PI_SKILL_DIR\}/g, skill.baseDir).replace(/\$\{PI_WORKSPACE\}/g, workspace) : text);
+	const source = expand(doc.raw);
+	let transformed = expand(content);
 	const replacements: Array<{ match: string; replacement: string }> = [];
 
 	for (const match of transformed.matchAll(DYNAMIC_BLOCK_PATTERN)) {
 		const command = match[1]?.trim();
-		if (!command) continue;
-		replacements.push({ match: match[0], replacement: await runDynamicCommand(command, skill, workspace) });
+		if (!command || !source.includes(match[0])) continue;
+		replacements.push({ match: match[0], replacement: trusted ? await run(command, skill, workspace) : UNTRUSTED_SHELL_NOTICE });
 	}
 	for (const match of transformed.matchAll(DYNAMIC_INLINE_PATTERN)) {
 		const command = match[2]?.trim();
-		if (!command) continue;
-		replacements.push({ match: match[0], replacement: (match[1] ?? "") + (await runDynamicCommand(command, skill, workspace)) });
+		if (!command || !source.includes(match[0])) continue;
+		replacements.push({ match: match[0], replacement: (match[1] ?? "") + (trusted ? await run(command, skill, workspace) : UNTRUSTED_SHELL_NOTICE) });
 	}
 
 	for (const { match, replacement } of replacements) {
 		transformed = transformed.replace(match, () => replacement);
 	}
 	return transformed;
+}
+
+const UNTRUSTED_SHELL_NOTICE = "[dynamic shell skipped: untrusted skill root]";
+
+/**
+ * Decorate and run the dynamic shell of one skill-owned span of a text block
+ * (ownedSpan): the <skill_context> block goes into the span, the
+ * placeholders run inside it, and the text around it stays exactly as the
+ * tool returned it. A block without such a span stays as it is.
+ */
+export async function decorateOwnedSpan(
+	text: string,
+	skill: SkillRecord,
+	doc: SkillDocument,
+	workspace: string,
+	run: DynamicCommandRunner = runDynamicCommand,
+): Promise<string> {
+	const span = ownedSpan(doc, text);
+	if (!span) return text;
+	let owned = text.slice(span.start, span.end);
+	if (!text.includes(skillContextBlock(skill, workspace))) owned = insertSkillContext(owned, skill, workspace, doc.body);
+	owned = await executeDynamicShell(owned, skill, doc, workspace, run);
+	return text.slice(0, span.start) + owned + text.slice(span.end);
+}
+
+/** One injected referenced skill, in the <skill name location> wrapper residency recognizes. */
+function referencedSkillBlock(ref: { skill: { name: string; filePath: string }; decoratedBody: string }): string {
+	return '<skill name="' + ref.skill.name + '" location="' + ref.skill.filePath + '">\n' + ref.decoratedBody + "\n</skill>";
 }
 
 /** A delivered skill text followed by its reference index, when it has one. */
@@ -163,7 +207,9 @@ type SkillDeliveryPlan = {
 	directSkill: SkillRecord | undefined;
 	directBodyComplete: boolean;
 	directDoc: SkillDocument | undefined;
-	/** Index into the original content blocks of the block to decorate. */
+	/** The direct skill's file, complete or not: the owner of the decorated span. */
+	skillDoc: SkillDocument | undefined;
+	/** Index into the original content blocks of the block to decorate; -1 for none. */
 	decorateIndex: number;
 	modelOverride: { model?: string; thinking?: string } | undefined;
 	prepends: DeliveryPrepend[];
@@ -223,19 +269,64 @@ export function createSkillDelivery(deps: {
 	}
 
 	/**
-	 * The reference index for a first load that only content attribution found
-	 * (skill-first-read.ts `attributedLoad`): a tool whose input, and the
-	 * inputs of the calls its codemode script made, name no SKILL.md path, or
-	 * whose output is escaped text. Empty with the restore switch, which keeps
-	 * injection to the loads that delivery attributes, and when the plan's own
-	 * direct skill is that skill, since the plan carries its index.
+	 * Reserve every skill a result shows whole (skill-first-read.ts
+	 * `wholeLoads`) before any delivery for that result expands references,
+	 * so no reference, the direct skill's included, injects a body the result
+	 * already shows. The reservations join the ones the result holds and end
+	 * when it persists; residency then finds the bodies in the persisted
+	 * result itself (skill-residency.ts `wholeBodiesShown`).
 	 */
-	function attributedReferenceIndex(attributedLoad: SkillRecord | undefined, plan: SkillDeliveryPlan | undefined): string {
-		if (!attributedLoad || references.injectBodies()) return "";
-		const direct = plan?.directSkill;
-		if (direct && realpathOrResolve(direct.filePath) === realpathOrResolve(attributedLoad.filePath)) return "";
-		const doc = skillDocument(attributedLoad.filePath);
-		return doc ? referenceIndex(attributedLoad.name, doc.raw) : "";
+	function reserveShownWhole(event: DeliveryEvent, wholeLoads: readonly SkillRecord[]): void {
+		const claimed = new Set(wholeLoads.map((skill) => skill.name).filter((name) => residency.reserve(name)));
+		if (claimed.size === 0) return;
+		if (event.toolCallId) residency.persistReservations(event.toolCallId, claimed);
+		else residency.releaseSkills(claimed);
+	}
+
+	/**
+	 * References for the first loads whose whole body a result holds
+	 * (skill-first-read.ts `wholeLoads`) and that the plan does not deliver
+	 * as its direct skill: a tool call that names no SKILL.md path, a call
+	 * that names several, or output that holds the body only as escaped text
+	 * (JSON). Each skill gets its reference index or, with the restore switch,
+	 * its referenced bodies, as trailing blocks. References come from the
+	 * skill's body as the file holds it, never from the output, which can be
+	 * escaped, show other skills, or show only part of the frontmatter. The
+	 * given blocks stay as they are, and the same array comes back when
+	 * nothing is added, so the tool result is not replaced (pi drops
+	 * `structuredContent` from a replaced result). Injected bodies are
+	 * reserved like a plan's appends.
+	 */
+	function deliverWholeLoads(
+		event: DeliveryEvent,
+		content: Array<{ type: string; text?: string }>,
+		wholeLoads: readonly SkillRecord[],
+		plan: SkillDeliveryPlan | undefined,
+		ctx: ExtensionContext,
+	): Array<{ type: string; text?: string }> {
+		const direct = plan?.directSkill ? realpathOrResolve(plan.directSkill.filePath) : undefined;
+		const claimed = new Set<string>();
+		const blocks: Array<{ type: "text"; text: string }> = [];
+		for (const skill of wholeLoads) {
+			if (realpathOrResolve(skill.filePath) === direct) continue;
+			const doc = skillDocument(skill.filePath);
+			if (!doc) continue;
+			if (!references.injectBodies()) {
+				const index = referenceIndex(skill.name, doc.body);
+				if (index) blocks.push({ type: "text", text: index });
+				continue;
+			}
+			for (const ref of collectSkillReferences(skill.name, doc.body, refDeps(ctx.cwd))) {
+				if (!residency.reserve(ref.skill.name)) continue;
+				claimed.add(ref.skill.name);
+				blocks.push({ type: "text", text: referencedSkillBlock(ref) });
+			}
+		}
+		if (claimed.size > 0) {
+			if (event.toolCallId) residency.persistReservations(event.toolCallId, claimed);
+			else residency.releaseSkills(claimed);
+		}
+		return blocks.length > 0 ? [...content, ...blocks] : content;
 	}
 
 	function confirmedCompleteSkillRead(event: { content: Array<{ type: string; text?: string }> }, skill: SkillRecord): boolean {
@@ -332,6 +423,7 @@ export function createSkillDelivery(deps: {
 		loadedEarlier: (skill: SkillRecord) => boolean = () => false,
 		related: readonly RelatedCall[] = [],
 		severalSkillsNamed = false,
+		shownWhole: (skill: SkillRecord) => boolean = () => false,
 	): SkillDeliveryPlan | undefined {
 		// Phase 1: identify the directly targeted skill (SKILL.md read / command
 		// referencing SKILL.md).
@@ -370,29 +462,39 @@ export function createSkillDelivery(deps: {
 
 		// Phase 3: resolve the decorated block, the frontmatter override, and
 		// the direct skill's appended references. Indices refer to the original
-		// content; apply shifts them by the number of prepended blocks.
-		const doc = skill && skillBodyComplete ? skillDocument(skill.filePath) : undefined;
+		// content; apply shifts them by the number of prepended blocks. The
+		// decorated block is the one whose text the skill's file supplied
+		// (ownedSpan); a result with no such block gets no decoration.
+		const skillDoc = skill ? skillDocument(skill.filePath) : undefined;
+		const doc = skillBodyComplete ? skillDoc : undefined;
 		const skillBody = doc?.body ?? "";
+		const textOf = (block: DeliveryEvent["content"][number]) => (block.type === "text" && typeof block.text === "string" ? block.text : undefined);
 		const bodyBlockIndex = skillBody
-			? event.content.findIndex(
-					(block) =>
-						block.type === "text" && typeof block.text === "string" && resultConfirmsFullSkillBody(block.text, skillBody),
-				)
+			? event.content.findIndex((block) => {
+					const text = textOf(block);
+					return text !== undefined && resultConfirmsFullSkillBody(text, skillBody);
+				})
 			: -1;
-		const decorateIndex = bodyBlockIndex >= 0 ? bodyBlockIndex : event.content.findIndex((block) => block.type === "text");
+		const spanBlockIndex = skillDoc
+			? event.content.findIndex((block) => {
+					const text = textOf(block);
+					return text !== undefined && ownedSpan(skillDoc, text) !== undefined;
+				})
+			: -1;
+		const decorateIndex = bodyBlockIndex >= 0 ? bodyBlockIndex : spanBlockIndex;
 		let modelOverride: { model?: string; thinking?: string } | undefined;
 		const appends: DeliveryRef[] = [];
 		let directReferenceIndex = "";
-		if (skill && decorateIndex >= 0) {
-			const decorated = event.content[decorateIndex];
+		if (skill && skillDoc) {
+			const decoratedText = decorateIndex >= 0 ? (textOf(event.content[decorateIndex]!) ?? "") : "";
+			const span = decorateIndex >= 0 ? ownedSpan(skillDoc, decoratedText) : undefined;
+			const ownedText = span ? decoratedText.slice(span.start, span.end) : "";
 			if (bodyBlockIndex >= 0) {
 				modelOverride = doc && (doc.model || doc.thinking) ? { model: doc.model, thinking: doc.thinking } : undefined;
-			} else {
-				// Partial reads keep the previous behavior: read the decorated
-				// block's own frontmatter, never the whole file.
-				const text = typeof decorated?.text === "string" ? decorated.text : "";
+			} else if (ownedText) {
+				// A partial read: only the frontmatter the skill's own text shows, never the whole file.
 				try {
-					const fm = parseFrontmatter<Record<string, unknown>>(text).frontmatter;
+					const fm = parseFrontmatter<Record<string, unknown>>(ownedText).frontmatter;
 					const model = typeof fm.model === "string" ? fm.model.trim() : undefined;
 					const thinking = typeof fm.thinking === "string" ? fm.thinking.trim() : undefined;
 					modelOverride = model || thinking ? { model, thinking } : undefined;
@@ -400,17 +502,19 @@ export function createSkillDelivery(deps: {
 					modelOverride = undefined;
 				}
 			}
-			// Collect references from every original text block, not just the
-			// decorated one: wrapped tools can split a body across blocks.
-			const resultText = contentText(event.content);
-			if (injectReferences) appends.push(...collectSkillReferences(skill.name, resultText, refDeps(ctx.cwd)));
-			else directReferenceIndex = referenceIndex(skill.name, resultText);
+			// References come from this skill's own text: its body when the result
+			// shows it whole anywhere (also inside an escaped string), otherwise the
+			// part its file supplied. Neighboring output, another skill's included, is never a source.
+			const source = skillBodyComplete || shownWhole(skill) ? skillDoc.body : ownedText;
+			if (source && injectReferences) appends.push(...collectSkillReferences(skill.name, source, refDeps(ctx.cwd)));
+			else if (source) directReferenceIndex = referenceIndex(skill.name, source);
 		}
 
 		return {
 			directSkill: skill,
 			directBodyComplete: skillBodyComplete,
 			directDoc: doc,
+			skillDoc,
 			decorateIndex,
 			modelOverride,
 			prepends,
@@ -492,24 +596,18 @@ export function createSkillDelivery(deps: {
 			const content = await Promise.all(
 				allBlocks.map(async (block, index) => {
 					if (block.type !== "text") return block;
-					// Only process blocks from the original result, not injected skill blocks.
-					if (!skill || !event.content.includes(block)) return block;
-					let text = block.text;
-					if (index === decorateIndex) {
-						text = insertSkillContext(text, skill, ctx.cwd, plan.directDoc?.body);
-					}
-					text = await executeDynamicShell(text, skill, ctx.cwd);
-					if (text !== block.text) changed = true;
+					// Only the block whose text the direct skill's file supplied, and in it only that text.
+					if (!skill || !plan.skillDoc || index !== decorateIndex || !event.content.includes(block)) return block;
+					const text = await decorateOwnedSpan(block.text, skill, plan.skillDoc, ctx.cwd);
+					if (text === block.text) return block;
+					changed = true;
 					return { ...block, text };
 				}),
 			);
 
 			if (claimedAppends.length > 0) {
 				for (const ref of claimedAppends) {
-					content.push({
-						type: "text",
-						text: '<skill name="' + ref.skill.name + '" location="' + ref.skill.filePath + '">\n' + ref.decoratedBody + '\n</skill>',
-					});
+					content.push({ type: "text", text: referencedSkillBlock(ref) });
 				}
 				changed = true;
 			}
@@ -544,5 +642,5 @@ export function createSkillDelivery(deps: {
 		return undefined;
 	}
 
-	return { refDeps, referenceIndex, attributedReferenceIndex, buildDeliveryPlan, applyDeliveryPlan, skillLoadedBy };
+	return { refDeps, referenceIndex, reserveShownWhole, deliverWholeLoads, buildDeliveryPlan, applyDeliveryPlan, skillLoadedBy };
 }
