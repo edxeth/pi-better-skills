@@ -179,6 +179,33 @@ describe("syncPiDocsSkillFile", () => {
 			rmSync(agentDir, { recursive: true, force: true });
 		}
 	});
+
+	// Security F8: the temp file is created exclusively under a random name, so a symlink planted at a predictable temp path is never followed.
+	it("does not write through a symlink planted at the predictable temp path", async () => {
+		const { syncPiDocsSkillFile, piDocsSkillDirPath } = await import("../src/pi-docs");
+		const { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } = await import("node:fs");
+		const { tmpdir } = await import("node:os");
+		const { join } = await import("node:path");
+		const agentDir = mkdtempSync(join(tmpdir(), "pi-docs-sync-link-"));
+		try {
+			const dir = piDocsSkillDirPath(agentDir);
+			mkdirSync(dir, { recursive: true });
+			const victim = join(agentDir, "victim-f8.txt");
+			writeFileSync(victim, "victim content f8");
+			symlinkSync(victim, join(dir, `SKILL.md.${process.pid}.tmp`));
+
+			expect(syncPiDocsSkillFile(agentDir, REAL_BLOCK).written).toBe(true);
+
+			const path = join(dir, "SKILL.md");
+			expect(readFileSync(victim, "utf8")).toBe("victim content f8");
+			expect(lstatSync(path).isSymbolicLink()).toBe(false);
+			expect(readFileSync(path, "utf8")).toContain(REAL_BLOCK);
+			// Only the planted link and the skill file remain: no temp file is left behind.
+			expect(readdirSync(dir).sort()).toEqual(["SKILL.md", `SKILL.md.${process.pid}.tmp`]);
+		} finally {
+			rmSync(agentDir, { recursive: true, force: true });
+		}
+	});
 });
 
 describe("pi >= 0.87 section-wrapped prompts", () => {
