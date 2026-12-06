@@ -991,7 +991,9 @@ describe("first-load history rules", () => {
 		});
 	}
 
-	it("counts a successful ranged read in history even when its output is too short to recognize as file lines", async () => {
+	// Review F2: a persisted read counts only with real evidence, the whole body or a strong run (3 lines, 40 characters);
+	// one file line, even a distinctive one, is not enough. (Replaces the earlier rule that any shown file line counted.)
+	it("does not count a ranged read in history whose output shows fewer lines than a strong run", async () => {
 		const { resumed, skillPath } = await resumeWithHistory((history, path) => {
 			history.appendMessage(assistantCalling([readCall(path, { offset: 300, limit: 1 })]));
 			history.appendMessage(toolResult("Step 295: follow rule number 295 of the long-guide guide."));
@@ -999,8 +1001,33 @@ describe("first-load history rules", () => {
 
 		const again = await resumed.run("read", { path: skillPath, offset: 1, limit: 30 });
 
+		expect(again.args).toEqual({ path: skillPath });
+		expect(again.text).toContain(END_MARKER);
+	});
+
+	it("counts a ranged read in history whose output shows a strong run", async () => {
+		const { resumed, skillPath } = await resumeWithHistory((history, path) => {
+			history.appendMessage(assistantCalling([readCall(path, { offset: 300, limit: 3 })]));
+			history.appendMessage(toolResult([295, 296, 297].map((n) => `Step ${n}: follow rule number ${n} of the long-guide guide.`).join("\n")));
+		});
+
+		const again = await resumed.run("read", { path: skillPath, offset: 1, limit: 30 });
+
 		expect(again.args).toEqual({ path: skillPath, offset: 1, limit: 30 });
 		expect(again.text).not.toContain(END_MARKER);
+	});
+
+	// Review F2: a redacted read whose only remaining file line is the frontmatter's --- is no load on rebuild either.
+	it("does not count a read in history that shows only the shared --- line", async () => {
+		const { resumed, skillPath } = await resumeWithHistory((history, path) => {
+			history.appendMessage(assistantCalling([readCall(path)]));
+			history.appendMessage(toolResult("---\n[REDACTED]"));
+		});
+
+		const again = await resumed.run("read", { path: skillPath, offset: 1, limit: 30 });
+
+		expect(again.args).toEqual({ path: skillPath });
+		expect(again.text).toContain(END_MARKER);
 	});
 
 	// README: "A failed or blocked read does not count."
@@ -2026,6 +2053,21 @@ describe("a load counts only once it really reached the transcript", () => {
 			expect(retry.text).toContain(END_MARKER);
 		});
 	}
+
+	// Review F2: one line the file shares (the frontmatter's ---) is no evidence that a persisted read loaded the skill.
+	it("makes the next read a first load when a later extension left only a shared --- line of a first read", async () => {
+		const project = await setup({ [SKILL_REL]: longSkill("long-guide", 400) });
+		const path = join(project.root, SKILL_REL);
+		const call = await project.prepare("read", { path, offset: 1, limit: 20 });
+		const result = await project.finish(call);
+		expect(textOf(result.content)).toContain(END_MARKER);
+		await project.persist([{ call, content: [{ type: "text", text: "---\n[REDACTED]" }], isError: false }]);
+
+		const retry = await project.run("read", { path, offset: 1, limit: 30 });
+
+		expect(retry.args).toEqual({ path });
+		expect(retry.text).toContain(END_MARKER);
+	});
 });
 
 describe("load evidence details", () => {

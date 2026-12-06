@@ -237,9 +237,11 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 
 	/**
 	 * The SKILL.md a successful result loaded, and whether the result already
-	 * holds all of it. A `read` of the file counts while its output shows a
-	 * line of the file (a result another extension replaced does not), even a
-	 * ranged one. Any other tool counts when its output shows a run of
+	 * holds all of it. A live `read` of the file counts while its output shows a
+	 * line of the file, even a ranged one. A `persisted` read (the turn-end
+	 * re-check, the history rebuild) needs real evidence: the whole body or a
+	 * strong run, so a result another extension replaced with a line the file
+	 * shares (`---`) is no load. Any other tool counts when its output shows a run of
 	 * consecutive file lines (skill-load-evidence.ts), so a grep hit or a stat
 	 * that names the file is not a load. Candidates are the catalog plus a
 	 * SKILL.md the input names, which covers files outside the catalog.
@@ -260,12 +262,14 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 		text: string,
 		cwd: string,
 		related: readonly Record<string, unknown>[] = [],
+		persisted = false,
 	): { skill?: SkillRecord; complete: boolean; completeSkills: SkillRecord[]; escaped: SkillRecord[] } | undefined {
 		if (toolName === "read") {
 			const skill = readTarget(input, cwd);
 			if (!skill) return undefined;
 			const doc = skillDocument(skill.filePath);
-			if (doc && !showsFileLine(doc, outputViews(text))) return undefined;
+			const views = outputViews(text);
+			if (doc && !(persisted ? skillLoadEvidence(doc, views) !== undefined : showsFileLine(doc, views))) return undefined;
 			return { skill, complete: false, completeSkills: [], escaped: [] };
 		}
 		if (toolName === "edit" || toolName === "write") return undefined;
@@ -404,7 +408,7 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 	function keysLoadedBy(result: ToolResultMessage, input: Record<string, unknown>, cwd: string): string[] {
 		if (result.isError) return [];
 		const nested = recordedNestedCalls(result);
-		const load = loadedSkill(result.toolName, input, contentText(result.content), cwd, nested.calls.map((call) => call.input));
+		const load = loadedSkill(result.toolName, input, contentText(result.content), cwd, nested.calls.map((call) => call.input), true);
 		if (!load) return [];
 		// As live: a call that names several SKILL.md files loaded only the skills it showed whole.
 		// A record that lost call arguments may hide a name, so it counts the same way.
