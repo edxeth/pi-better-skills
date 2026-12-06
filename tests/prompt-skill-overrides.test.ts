@@ -292,10 +292,11 @@ describe("a queued /skill:name prompt changes the active skill only when pi deli
 			h.release();
 			await run;
 
-			const reads = toolResults(h.session).filter((result) => result.includes("notes.txt"));
+			// A read with $PI_SKILL_DIR runs with the variable substituted, so the file that was read names the active skill.
+			const reads = toolResults(h.session).filter((result) => result.includes("notes of "));
 			expect(reads).toHaveLength(2);
-			expect(reads[0]).toContain(join(h.cwd, ".pi/skills/plain-skill/notes.txt"));
-			expect(reads[1]).toContain(join(h.cwd, ".pi/skills/other-skill/notes.txt"));
+			expect(reads[0]).toContain("notes of plain-skill");
+			expect(reads[1]).toContain("notes of other-skill");
 		} finally {
 			h.cleanup();
 		}
