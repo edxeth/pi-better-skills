@@ -3,12 +3,15 @@ import { readFileSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
 import {
 	contentText,
+	cwdPathExists,
+	homePath,
 	normalizeSkillText,
 	resultConfirmsFullSkillBody,
 	skillDocument,
 	type SkillCatalog,
 	type SkillDocument,
 	type SkillRecord,
+	substitutePiPathVars,
 	withoutComments,
 } from "./skill-catalog";
 import { skillContextBlock } from "./skill-delivery";
@@ -37,6 +40,7 @@ export const PARTIAL_SKILL_READS_ENV = "PI_BETTER_SKILLS_PARTIAL_SKILL_READS";
 const OPT_OUT_OFF_VALUES = new Set(["", "0", "false", "no", "off"]);
 /** Same shape insertSkillContext recognizes. */
 const FRONTMATTER = /^---\r?\n[\s\S]*?\r?\n---\r?\n?/;
+const SKILL_DIR_VAR = /\$\{PI_SKILL_DIR\}|\$PI_SKILL_DIR\b/;
 
 /** Default-on; PI_BETTER_SKILLS_PARTIAL_SKILL_READS=1 restores pi's native partial reads. */
 export function fullFirstSkillReadEnabled(env: Record<string, string | undefined> = process.env): boolean {
@@ -174,6 +178,12 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 	/** Reads that kept their range only because another first read of the file was in flight, by tool call id. */
 	let waiting = new Map<string, SkillRecord>();
 	/**
+	 * The SKILL.md each top-level read of this turn resolved to after the guard
+	 * substituted or redirected its path, by tool call id. Pi persists the
+	 * original arguments, so the turn-end re-check uses this identity.
+	 */
+	let resolvedReads = new Map<string, SkillRecord>();
+	/**
 	 * Keys each result of this turn added to `loaded`, by tool call id. A later
 	 * extension can still replace the result before it persists, so at turn
 	 * end (`settle`) each key stays only if the persisted result still shows it.
@@ -190,8 +200,67 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 	const keyOf = (skill: SkillRecord) => catalog.realPathOf(skill.filePath);
 	const seen = (key: string) => loaded.has(key) || [...inFlight.values()].some((skill) => keyOf(skill) === key);
 
+	/**
+	 * The SKILL.md a read names. `$PI_WORKSPACE`/`${PI_WORKSPACE}` and `~` resolve here, so stored
+	 * arguments (pi persists them before the guard's substitution) name the same file; a
+	 * `$PI_SKILL_DIR` path depends on the skill active at the time and names none.
+	 */
 	function readTarget(input: Record<string, unknown>, cwd: string): SkillRecord | undefined {
-		return typeof input.path === "string" ? catalog.findSkillForPath(resolve(cwd, input.path)) : undefined;
+		if (typeof input.path !== "string") return undefined;
+		const path = homePath(substitutePiPathVars(input.path, cwd));
+		if (SKILL_DIR_VAR.test(path)) return undefined;
+		return catalog.findSkillForPath(resolve(cwd, path));
+	}
+
+	/**
+	 * A stored read whose path cannot name its file again: a `$PI_SKILL_DIR` path, or a relative
+	 * path absent from the workspace (the guard redirected it into a skill folder).
+	 */
+	function unresolvablePath(input: Record<string, unknown>, cwd: string): boolean {
+		if (typeof input.path !== "string") return false;
+		if (SKILL_DIR_VAR.test(input.path)) return true;
+		const path = homePath(substitutePiPathVars(input.path, cwd));
+		return !isAbsolute(path) && !cwdPathExists(cwd, path);
+	}
+
+	/**
+	 * The result as this extension delivers a completed first read of the file: the file's
+	 * frontmatter, then this skill's generated <skill_context>, and the file's last line. Dynamic
+	 * placeholder output between them can differ from the file, so line runs alone can miss it.
+	 */
+	function showsDeliveredFirstRead(skill: SkillRecord, doc: SkillDocument, text: string, cwd: string): boolean {
+		const frontmatter = FRONTMATTER.exec(doc.raw)?.[0];
+		const context = skillContextBlock(skill, cwd);
+		const head = frontmatter ? frontmatter + "\n" + context : context + "\n\n";
+		if (!text.startsWith(head)) return false;
+		const last = doc.raw.split("\n").map((line) => line.trim()).filter(Boolean).at(-1);
+		return last === undefined || text.split("\n").some((line) => line.trim() === last);
+	}
+
+	/**
+	 * Real evidence that a persisted read result shows this skill: the whole body, a strong run,
+	 * or the shape of a completed first read. A single shared line (`---`) is none.
+	 */
+	function persistedReadShows(skill: SkillRecord, doc: SkillDocument, text: string, cwd: string): boolean {
+		return skillLoadEvidence(doc, outputViews(text)) !== undefined || showsDeliveredFirstRead(skill, doc, text, cwd);
+	}
+
+	/**
+	 * For a stored read whose path names no file (unresolvablePath): the one skill its content
+	 * identifies by the tier-B rule (the whole body, or a long run from the file's start), or as a
+	 * completed first read of that skill. None when several skills qualify.
+	 */
+	function readTargetFromContent(text: string, cwd: string): SkillRecord | undefined {
+		const views = outputViews(text);
+		const found = new Map<string, SkillRecord>();
+		for (const skill of catalog.skills.values()) {
+			const doc = skillDocument(skill.filePath);
+			if (!doc) continue;
+			const evidence = skillLoadEvidence(doc, views);
+			const tierB = evidence !== undefined && ((evidence.complete && (evidence.strong || evidence.withFrontmatter)) || evidence.head);
+			if (tierB || showsDeliveredFirstRead(skill, doc, text, cwd)) found.set(keyOf(skill), skill);
+		}
+		return found.size === 1 ? [...found.values()][0] : undefined;
 	}
 
 	/**
@@ -263,13 +332,14 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 		cwd: string,
 		related: readonly Record<string, unknown>[] = [],
 		persisted = false,
+		resolvedRead?: SkillRecord,
 	): { skill?: SkillRecord; complete: boolean; completeSkills: SkillRecord[]; escaped: SkillRecord[] } | undefined {
 		if (toolName === "read") {
-			const skill = readTarget(input, cwd);
+			const skill =
+				resolvedRead ?? readTarget(input, cwd) ?? (persisted && unresolvablePath(input, cwd) ? readTargetFromContent(text, cwd) : undefined);
 			if (!skill) return undefined;
 			const doc = skillDocument(skill.filePath);
-			const views = outputViews(text);
-			if (doc && !(persisted ? skillLoadEvidence(doc, views) !== undefined : showsFileLine(doc, views))) return undefined;
+			if (doc && !(persisted ? persistedReadShows(skill, doc, text, cwd) : showsFileLine(doc, outputViews(text)))) return undefined;
 			return { skill, complete: false, completeSkills: [], escaped: [] };
 		}
 		if (toolName === "edit" || toolName === "write") return undefined;
@@ -405,10 +475,10 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 	}
 
 	/** Keys of the skills one persisted tool result loaded, by the rules of the live decision. */
-	function keysLoadedBy(result: ToolResultMessage, input: Record<string, unknown>, cwd: string): string[] {
+	function keysLoadedBy(result: ToolResultMessage, input: Record<string, unknown>, cwd: string, resolvedRead?: SkillRecord): string[] {
 		if (result.isError) return [];
 		const nested = recordedNestedCalls(result);
-		const load = loadedSkill(result.toolName, input, contentText(result.content), cwd, nested.calls.map((call) => call.input), true);
+		const load = loadedSkill(result.toolName, input, contentText(result.content), cwd, nested.calls.map((call) => call.input), true, resolvedRead);
 		if (!load) return [];
 		// As live: a call that names several SKILL.md files loaded only the skills it showed whole.
 		// A record that lost call arguments may hide a name, so it counts the same way.
@@ -439,7 +509,7 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 		unconfirmed = new Map();
 		const shown = new Map<string, string[]>();
 		for (const { result, input } of toolResultsSinceCompaction(ctx.sessionManager.getBranch())) {
-			if (pending.has(result.toolCallId)) shown.set(result.toolCallId, keysLoadedBy(result, input, ctx.cwd));
+			if (pending.has(result.toolCallId)) shown.set(result.toolCallId, keysLoadedBy(result, input, ctx.cwd, resolvedReads.get(result.toolCallId)));
 		}
 		for (const [toolCallId, keys] of pending) {
 			const persisted = shown.get(toolCallId) ?? [];
@@ -451,6 +521,7 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 	function rebuild(ctx: ExtensionContext): void {
 		inFlight = new Map();
 		waiting = new Map();
+		resolvedReads = new Map();
 		unconfirmed = new Map();
 		loaded = loadedOnBranch(ctx);
 		stale = false;
@@ -478,6 +549,7 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 		if (event.toolName !== "read" || !fullFirstSkillReadEnabled()) return;
 		const skill = readTarget(event.input, ctx.cwd);
 		if (!skill) return;
+		resolvedReads.set(event.toolCallId, skill);
 		syncDeliveries(ctx);
 		if (loaded.has(keyOf(skill))) return;
 		if (seen(keyOf(skill))) {
@@ -586,12 +658,14 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 		inFlight = new Map();
 		waiting = new Map();
 		if (ctx) confirmLoads(ctx);
+		resolvedReads = new Map();
 	}
 
 	function clear(): void {
 		loaded = new Set();
 		inFlight = new Map();
 		waiting = new Map();
+		resolvedReads = new Map();
 		unconfirmed = new Map();
 		deliveryTail = undefined;
 	}

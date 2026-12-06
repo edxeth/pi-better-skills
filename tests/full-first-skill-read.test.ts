@@ -2155,3 +2155,133 @@ describe("skill document cache", () => {
 	});
 });
 
+
+// Review F3: the guard substitutes $PI_WORKSPACE/$PI_SKILL_DIR and redirects relative paths in the live input, but pi
+// persists the assistant's original arguments. The turn-end re-check and the history rebuild must still know which
+// skill a first read loaded, or the next read is completed again and runs the skill's dynamic placeholders a second time.
+describe("first reads through a substituted or redirected path", () => {
+	const DYN_REL = ".pi/skills/dyn-skill/SKILL.md";
+	// The placeholder sits near the top, so the delivered body differs from the file early on (as in a real small skill).
+	const DYN_SKILL = [
+		"---",
+		"name: dyn-skill",
+		"description: dynamic first-read identity fixture",
+		"---",
+		"",
+		"# Dyn",
+		"First instruction of a distinct skill.",
+		'Dynamic: !`echo run >> "$PI_WORKSPACE/runs.log"; echo DYN-RAN`',
+		"Another instruction of a distinct skill.",
+		"TAIL_RULE",
+		"",
+	].join("\n");
+
+	function trustProjectShell() {
+		const previous = process.env.PI_TRUST_PROJECT_SKILL_SHELL;
+		process.env.PI_TRUST_PROJECT_SKILL_SHELL = "1";
+		cleanups.push(() => {
+			if (previous === undefined) delete process.env.PI_TRUST_PROJECT_SKILL_SHELL;
+			else process.env.PI_TRUST_PROJECT_SKILL_SHELL = previous;
+		});
+	}
+	const runs = (root: string) => {
+		try {
+			return readFileSync(join(root, "runs.log"), "utf-8").split("\n").filter(Boolean).length;
+		} catch {
+			return 0;
+		}
+	};
+
+	type Project = Awaited<ReturnType<typeof setup>>;
+	const forms: Array<[string, (project: Project) => Promise<string>]> = [
+		["$PI_WORKSPACE/...", async () => "$PI_WORKSPACE/" + DYN_REL],
+		["${PI_WORKSPACE}/...", async () => "${PI_WORKSPACE}/" + DYN_REL],
+		[
+			"$PI_SKILL_DIR/SKILL.md",
+			async (project) => {
+				// A nested read in a script makes the skill active without loading it (the script prints nothing).
+				await project.codemode("await tools.read({ path, limit: 1 })", async (call) => {
+					await call("read", { path: join(project.root, DYN_REL), limit: 1 });
+					return "ok";
+				});
+				return "$PI_SKILL_DIR/SKILL.md";
+			},
+		],
+		["a redirected relative SKILL.md", async () => "SKILL.md"],
+	];
+
+	for (const [label, firstPath] of forms) {
+		it("remembers a first read given as " + label + ", live and rebuilt, and runs its placeholder once", async () => {
+			trustProjectShell();
+			const project = await setup({ [DYN_REL]: DYN_SKILL });
+			const path = join(project.root, DYN_REL);
+
+			const first = await project.run("read", { path: await firstPath(project), offset: 1, limit: 2 });
+			expect(first.isError).toBe(false);
+			expect(first.text).toContain("TAIL_RULE");
+			expect(first.text).toContain("Dynamic: DYN-RAN");
+			expect(runs(project.root)).toBe(1);
+
+			// Live: the turn-end re-check kept the load.
+			const later = await project.run("read", { path, offset: 1, limit: 2 });
+			expect(later.args).toEqual({ path, offset: 1, limit: 2 });
+			expect(later.text).not.toContain("TAIL_RULE");
+			expect(runs(project.root)).toBe(1);
+
+			// Rebuilt: a resumed session reads the load from the persisted (original) arguments.
+			const resumed = await setup({}, { sessionManager: project.sessionManager, root: project.root });
+			const afterResume = await resumed.run("read", { path, offset: 1, limit: 2 });
+			expect(afterResume.args).toEqual({ path, offset: 1, limit: 2 });
+			expect(afterResume.text).not.toContain("TAIL_RULE");
+			expect(runs(project.root)).toBe(1);
+		});
+	}
+
+	// Review F3, live: the turn-end re-check uses the skill the read resolved to at tool-call time, not the stored
+	// arguments. Here a later extension prefixed the result, so only that identity (and a strong run) can confirm it.
+	it("keeps a $PI_SKILL_DIR first read whose persisted result another extension prefixed", async () => {
+		trustProjectShell();
+		const extra = ["Rule four: always check the inputs before you start.", "Rule five: always check the outputs before you stop.", "Rule six: report every check that failed."];
+		const project = await setup({ [DYN_REL]: DYN_SKILL.replace("TAIL_RULE", [...extra, "TAIL_RULE"].join("\n")) });
+		const path = join(project.root, DYN_REL);
+		await project.codemode("await tools.read({ path, limit: 1 })", async (call) => {
+			await call("read", { path, limit: 1 });
+			return "ok";
+		});
+		const call = await project.prepare("read", { path: "$PI_SKILL_DIR/SKILL.md", offset: 1, limit: 2 });
+		const result = await project.finish(call);
+		expect(textOf(result.content)).toContain("TAIL_RULE");
+		await project.persist([{ call, content: [{ type: "text", text: "[scanned by another extension]\n" + textOf(result.content) }], isError: false }]);
+
+		const later = await project.run("read", { path, offset: 1, limit: 2 });
+		expect(later.args).toEqual({ path, offset: 1, limit: 2 });
+		expect(runs(project.root)).toBe(1);
+	});
+
+	// Item 10: the note added to a redirected read names the skill's path, but it is neither skill content nor load evidence.
+	async function redactedRedirect() {
+		const project = await setup({ [DYN_REL]: DYN_SKILL });
+		const path = join(project.root, DYN_REL);
+		const call = await project.prepare("read", { path: "SKILL.md", offset: 1, limit: 2 });
+		const result = await project.finish(call);
+		const note = result.content.at(-1)!;
+		expect(note.text).toContain("is not in the workspace; this is " + path);
+		await project.persist([{ call, content: [{ type: "text", text: "---\n[REDACTED]" }, note], isError: false }]);
+		return { project, path };
+	}
+
+	it("does not keep a redirected first read whose persisted result shows only the redirect note and a shared --- line", async () => {
+		const { project, path } = await redactedRedirect();
+		const retry = await project.run("read", { path, offset: 1, limit: 2 });
+		expect(retry.args).toEqual({ path });
+		expect(retry.text).toContain("TAIL_RULE");
+	});
+
+	it("does not rebuild a load from a redirected read whose persisted result shows only the redirect note and a shared --- line", async () => {
+		const { project, path } = await redactedRedirect();
+		const resumed = await setup({}, { sessionManager: project.sessionManager, root: project.root });
+		const retry = await resumed.run("read", { path, offset: 1, limit: 2 });
+		expect(retry.args).toEqual({ path });
+		expect(retry.text).toContain("TAIL_RULE");
+	});
+});
