@@ -524,12 +524,15 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 	}
 
 	/**
-	 * Sync the catalog (cheap enough for every use point, and a no-op when
-	 * nothing changed), then fold in loads of skills it just gained. Runs at the
-	 * next turn start or tool call, before that tool runs. Pending first reads survive.
+	 * Sync the catalog (a no-op when nothing changed), then fold in loads of
+	 * skills it just gained. Runs at the run start and at every tool call and
+	 * result, before that tool runs. Pending first reads survive. Tool events
+	 * (`toolEvent`) take membership from pi but reuse the skill files' last
+	 * frontmatter check within one turn (see FILE_CHECK_REUSE_MS).
 	 */
-	function refreshFirstReadIfStale(ctx: ExtensionContext): void {
-		catalog.syncFromPi();
+	function refreshFirstReadIfStale(ctx: ExtensionContext, toolEvent = false): void {
+		if (toolEvent) catalog.syncFromPiCached();
+		else catalog.syncFromPi();
 		firstRead.refreshIfStale(ctx);
 	}
 
@@ -924,10 +927,12 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 
 	pi.on("agent_start", async () => {
 		turnFlushed = false;
+		catalog.expireFileChecks();
 	});
 
 	pi.on("turn_start", async () => {
 		turnFlushed = false;
+		catalog.expireFileChecks();
 	});
 
 	pi.on("turn_end", async (_event, ctx) => {
@@ -1074,7 +1079,7 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 	pi.on("tool_call", async (event, ctx) => {
 		// A run can span discovery (startup turns), and pi before 1.3.0 skipped
 		// before_agent_start for idle-triggered turns: catch up before this tool runs.
-		refreshFirstReadIfStale(ctx);
+		refreshFirstReadIfStale(ctx, true);
 		// Pi sets parentToolCallId on calls another tool made (a codemode script).
 		const parentToolCallId = event.parentToolCallId;
 		// Check delivered skill bodies against their files before this tool can change one:
@@ -1167,7 +1172,7 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		const redirected = redirectedReads.get(event.toolCallId);
 		redirectedReads.delete(event.toolCallId);
 		// Discovery can complete while the tool ran: result handling must see the skills pi has now.
-		refreshFirstReadIfStale(ctx);
+		refreshFirstReadIfStale(ctx, true);
 		if (sessionInitialized) residency.reconcile(ctx);
 		if (event.isError) {
 			residency.releaseToolCall(event.toolCallId);

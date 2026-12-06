@@ -4,7 +4,6 @@ import { isAbsolute, relative, resolve } from "node:path";
 import {
 	contentText,
 	normalizeSkillText,
-	realpathOrResolve,
 	resultConfirmsFullSkillBody,
 	skillDocument,
 	type SkillCatalog,
@@ -188,7 +187,7 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 	 */
 	let stale = false;
 
-	const keyOf = (skill: SkillRecord) => realpathOrResolve(skill.filePath);
+	const keyOf = (skill: SkillRecord) => catalog.realPathOf(skill.filePath);
 	const seen = (key: string) => loaded.has(key) || [...inFlight.values()].some((skill) => keyOf(skill) === key);
 
 	function readTarget(input: Record<string, unknown>, cwd: string): SkillRecord | undefined {

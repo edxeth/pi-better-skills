@@ -276,6 +276,15 @@ type RunSkillOptions = { readonly skills: ReadonlyArray<Pick<Skill, "name" | "fi
 const SKILL_COMMAND_PREFIX = "skill:";
 
 /**
+ * How long tool events may reuse what the catalog last read from the skill
+ * files (frontmatter globs and disable flag, real paths) without touching the
+ * disk again. A turn boundary (`expireFileChecks`) ends the window early, and
+ * every other sync point reads the files afresh, so an edited SKILL.md shows
+ * from the next turn on, or after this long within one long turn.
+ */
+const FILE_CHECK_REUSE_MS = 1000;
+
+/**
  * The catalog mirrors pi's loaded skill set exactly: `sync` takes the skill
  * entries of `pi.getCommands()`, which project pi's live resource loader. That
  * set already holds every source (settings, packages, default roots, CLI flags,
@@ -290,15 +299,33 @@ export function createSkillCatalog(options: { onCatalogChange?: () => void } = {
 	let readCommands: (() => ReadonlyArray<SkillCommand>) | undefined;
 	/** The latest run's prompt options, held by reference (see `observeRun`). */
 	let runOptions: RunSkillOptions | undefined;
+	/** When the last sync read every skill file (performance.now()); undefined after a turn boundary. */
+	let filesCheckedAt: number | undefined;
+	/** Real path per skill file path, kept while the catalog and its file-check window hold. */
+	let realPaths = new Map<string, string>();
+
+	/**
+	 * `realpathOrResolve(filePath)`, remembered until the catalog changes or the
+	 * next sync that reads the skill files (at most FILE_CHECK_REUSE_MS, never
+	 * across a turn): an identity key for hot loops, not for trust decisions.
+	 */
+	function realPathOf(filePath: string): string {
+		let real = realPaths.get(filePath);
+		if (real === undefined) {
+			real = realpathOrResolve(filePath);
+			realPaths.set(filePath, real);
+		}
+		return real;
+	}
 
 	function findSkillForPath(path: string): SkillRecord | undefined {
 		const targetPath = resolve(path);
-		const known = Array.from(skills.values());
+		const known = skillList;
 		const exact = known.find((skill) => resolve(skill.filePath) === targetPath);
 		if (exact) return exact;
 
 		const target = realpathOrResolve(path);
-		const matching = known.find((skill) => realpathOrResolve(skill.filePath) === target);
+		const matching = known.find((skill) => realPathOf(skill.filePath) === target);
 		// Under --no-skills, an arbitrary on-disk SKILL.md must not become an
 		// ad-hoc catalog record; only entries pi actually loaded still resolve.
 		// Only a file named exactly SKILL.md: docs/MY_SKILL.md is an ordinary file.
@@ -357,6 +384,7 @@ export function createSkillCatalog(options: { onCatalogChange?: () => void } = {
 		if (sameSkillMaps(skills, next)) return;
 		skills = next;
 		skillList = Array.from(next.values());
+		realPaths = new Map();
 		options.onCatalogChange?.();
 	}
 
@@ -367,15 +395,37 @@ export function createSkillCatalog(options: { onCatalogChange?: () => void } = {
 	 * observers only see a change when one happened.
 	 */
 	function sync(commands: ReadonlyArray<SkillCommand>): void {
+		syncCommands(commands, false);
+	}
+
+	/**
+	 * `reuseFileChecks`: within the file-check window, a skill pi still loads
+	 * from the same path keeps its record without a new stat; new or moved
+	 * skills are always read. Membership always follows `commands`.
+	 */
+	function syncCommands(commands: ReadonlyArray<SkillCommand>, reuseFileChecks: boolean): void {
+		const now = performance.now();
+		const reuse = reuseFileChecks && filesCheckedAt !== undefined && now - filesCheckedAt < FILE_CHECK_REUSE_MS;
+		if (!reuse) {
+			filesCheckedAt = now;
+			realPaths = new Map();
+		}
 		const next = new Map<string, SkillRecord>();
 		for (const command of commands) {
 			if (command.source !== "skill" || !command.name.startsWith(SKILL_COMMAND_PREFIX)) continue;
 			const filePath = command.sourceInfo?.path;
 			if (!filePath) continue;
 			const name = command.name.slice(SKILL_COMMAND_PREFIX.length);
-			if (!next.has(name)) next.set(name, skillRecordFromCommand(name, filePath));
+			if (next.has(name)) continue;
+			const previous = reuse ? skills.get(name) : undefined;
+			next.set(name, previous?.filePath === filePath ? previous : skillRecordFromCommand(name, filePath));
 		}
 		commitCatalog(next);
+	}
+
+	/** A turn boundary: the next sync reads every skill file again. */
+	function expireFileChecks(): void {
+		filesCheckedAt = undefined;
 	}
 
 	/**
@@ -416,7 +466,17 @@ export function createSkillCatalog(options: { onCatalogChange?: () => void } = {
 
 	/** Sync from the connected source; does nothing while disconnected. */
 	function syncFromPi(): void {
-		if (readCommands) sync(readCommands());
+		if (readCommands) syncCommands(readCommands(), false);
+	}
+
+	/**
+	 * Sync for hot paths (every tool call and result): membership from pi as
+	 * always, file-derived fields reused inside the file-check window.
+	 * `skillDocument()` itself still stats on every use, so delivered and
+	 * compared bodies are always current.
+	 */
+	function syncFromPiCached(): void {
+		if (readCommands) syncCommands(readCommands(), true);
 	}
 
 	return {
@@ -430,10 +490,13 @@ export function createSkillCatalog(options: { onCatalogChange?: () => void } = {
 		connect,
 		disconnect,
 		syncFromPi,
+		syncFromPiCached,
+		expireFileChecks,
 		observeRun,
 		modelInvocationDisabled,
 		findSkillForPath,
 		findSkillsReferencedByCommand,
+		realPathOf,
 		resolveRelativeResource,
 	};
 }
