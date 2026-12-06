@@ -2,16 +2,13 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { createEventBus, SessionManager } from "@earendil-works/pi-coding-agent";
-import { loadSkillCommands } from "./support/skill-commands";
+import { deliverOneToolResult } from "./support/tool-result";
 
 /**
  * README "Supported glob patterns": a glob with a slash matches the path
  * relative to the workspace. Driven through the registered tool_result
  * handler with real files, as a tool call that names them reaches it.
  */
-
-type Handler = (event: unknown, ctx: unknown) => unknown;
 
 const SKILLS: Record<string, string> = {
 	".pi/skills/ts-sources/SKILL.md": [
@@ -51,30 +48,8 @@ beforeAll(() => {
 });
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
-/** A fresh extension instance and session for one tool result; returns the delivered text. */
-async function deliver(input: Record<string, unknown>): Promise<string> {
-	const handlers = new Map<string, Handler[]>();
-	const ctx = { cwd: root, isProjectTrusted: () => true, hasUI: false, sessionManager: SessionManager.inMemory(root) };
-	const commands = await loadSkillCommands(root);
-	const pi = {
-		events: createEventBus(),
-		on: (event: string, handler: Handler) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
-		registerMessageRenderer: () => {},
-		getCommands: () => commands,
-		sendMessage: () => {},
-	};
-	const extension = (await import("../src/index")).default as (pi: unknown) => void;
-	extension(pi);
-	for (const handler of handlers.get("session_start") ?? []) await handler({}, ctx);
-	let content = [{ type: "text", text: "tool output" }];
-	for (const handler of handlers.get("tool_result") ?? []) {
-		const result = (await handler(
-			{ type: "tool_result", toolCallId: "call-glob-ws", toolName: "mcp__fs__view", input, content, isError: false },
-			ctx,
-		)) as { content?: typeof content } | undefined;
-		if (result?.content) content = result.content;
-	}
-	return content.map((block) => block.text).join("\n");
+function deliver(input: Record<string, unknown>): Promise<string> {
+	return deliverOneToolResult(root, "mcp__fs__view", input);
 }
 
 describe("glob patterns with a slash, through the tool_result handler", () => {

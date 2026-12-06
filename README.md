@@ -235,6 +235,8 @@ Dynamic commands run from the current workspace and receive:
 - `PI_SKILL_DIR` — the active skill directory
 - `PI_WORKSPACE` — the current pi workspace
 
+A command runs exactly as the skill file has it. The shell expands `${PI_SKILL_DIR}` and `${PI_WORKSPACE}` from these variables, so a path with shell syntax in its name stays data. Quote them (`"${PI_WORKSPACE}"`) when a path can hold spaces.
+
 A placeholder runs only inside the text that the read skill's own file supplied to the tool result, with that skill's trust. Other text in the same result, such as a second skill or a JSON string, is left exactly as the tool returned it. Skill commands such as `/skill:name`, automatic loading, and referenced skills do not execute these placeholders. They show a skipped notice instead. The system-level guidance tells the model not to run the placeholders or repeat their commands unless you ask.
 
 Use this for lightweight context that genuinely helps the workflow. Do not use it for slow setup, long-running processes, or surprising side effects.
@@ -446,8 +448,10 @@ Project-scoped skills (`.pi/skills`, project `.agents/skills`, skill entries in 
 
 For that reason, dynamic shell execution is enabled by default only for user/global skill roots:
 
-- `~/.pi/agent/skills`
+- `~/.pi/agent/skills` (pi's agent directory, so `$PI_CODING_AGENT_DIR/skills` when you set `PI_CODING_AGENT_DIR`)
 - `~/.agents/skills`
+
+Trust follows the real location of the skill's folder. A skill folder that is a symlink inside one of these roots but points outside them is not trusted, and its placeholders show the skipped notice.
 
 Project-local skill shell execution is disabled by default because cloned repositories can contain untrusted `.pi/skills` content.
 
@@ -457,4 +461,4 @@ To opt in for project-local dynamic shell placeholders:
 export PI_TRUST_PROJECT_SKILL_SHELL=1
 ```
 
-Only do this in repositories you trust.
+Only do this in repositories you trust. It trusts only skills that pi loaded. Any other `SKILL.md` file, such as one in a docs folder or in `node_modules`, never runs placeholders.
