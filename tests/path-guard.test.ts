@@ -1,0 +1,299 @@
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { tmpdir } from "node:os";
+import { createEventBus, SessionManager, type SlashCommandInfo } from "@earendil-works/pi-coding-agent";
+import { loadSkillCommands } from "./support/skill-commands";
+
+/**
+ * Path guard contract (README "Skills can bundle real tools"): the bash guard
+ * blocks and suggests a skill path only on strong evidence: a regular skill
+ * file, no dot segment, a read or execute position, and a proven directory.
+ * When in doubt the command runs. Reads with $PI_SKILL_DIR / $PI_WORKSPACE run
+ * with the variables substituted, and a read redirected into a skill folder
+ * says so in its result.
+ *
+ * Driven through the real extension's tool_call and tool_result handlers.
+ */
+
+type Handler = (event: unknown, ctx: unknown) => unknown | Promise<unknown>;
+type Block = { type: "text"; text: string };
+
+const SKILL = `---
+name: fixture
+description: Path guard fixture
+---
+
+Run scripts/run.sh. Read references/guide.md.
+`;
+
+const PREFIX = "Blocked unresolved skill-relative resource path. Retry with the resolved command: ";
+
+let home: string;
+let root: string;
+let skillDir: string;
+let skillPath: string;
+let emit: (event: string, payload: unknown) => Promise<unknown>;
+let previous: { agentDir?: string; home?: string };
+let nextId = 0;
+
+/** A path inside the fixture skill. */
+const S = (path: string) => join(skillDir, path);
+
+function writeFile(path: string, content: string) {
+	mkdirSync(dirname(path), { recursive: true });
+	writeFileSync(path, content);
+}
+
+beforeAll(async () => {
+	home = realpathSync(mkdtempSync(join(tmpdir(), "pbs-path-guard-home-")));
+	root = realpathSync(mkdtempSync(join(tmpdir(), "pbs-path-guard-ws-")));
+	const agentDir = join(home, ".pi", "agent");
+	skillDir = join(agentDir, "skills", "fixture");
+	skillPath = join(skillDir, "SKILL.md");
+	writeFile(skillPath, SKILL);
+	for (const [path, content] of [
+		["scripts/run.sh", "#!/bin/sh\necho SKILL_OK\n"],
+		["scripts/tool.py", "print('ok')\n"],
+		["references/guide.md", "REFERENCE_OK\n"],
+		["examples/a.txt", "example\n"],
+		["tests/t.test.ts", "test\n"],
+		["docs/adr/0001.md", "adr\n"],
+		[".git/config", "[core]\n"],
+		[".pi/settings.json", "{}\n"],
+	]) writeFile(S(path), content);
+	chmodSync(S("scripts/run.sh"), 0o755);
+	mkdirSync(join(root, ".git"));
+	writeFile(join(root, "notes.md"), "WORKSPACE_NOTES\n");
+	mkdirSync(join(home, "elsewhere"));
+
+	previous = { agentDir: process.env.PI_CODING_AGENT_DIR, home: process.env.HOME };
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	process.env.HOME = home;
+
+	const commands: SlashCommandInfo[] = await loadSkillCommands(root);
+	const handlers = new Map<string, Handler[]>();
+	const ctx = {
+		cwd: root,
+		isProjectTrusted: () => true,
+		hasUI: false,
+		sessionManager: SessionManager.inMemory(root),
+		model: { provider: "zai", id: "glm-5.3-flash" },
+		modelRegistry: { find: () => undefined, hasConfiguredAuth: () => true },
+		getContextUsage: () => ({ tokens: 100 }),
+		getSystemPrompt: () => "",
+		isIdle: () => true,
+	};
+	const pi = {
+		events: createEventBus(),
+		on: (event: string, handler: Handler) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
+		registerMessageRenderer: () => {},
+		sendMessage: () => {},
+		setModel: async () => true,
+		getThinkingLevel: () => "off",
+		setThinkingLevel: () => {},
+		getCommands: () => commands,
+	};
+	emit = async (event, payload) => {
+		let result: unknown;
+		for (const handler of handlers.get(event) ?? []) result = (await handler(payload, ctx)) ?? result;
+		return result;
+	};
+	const extension = (await import("../src/index")).default as (pi: unknown) => void;
+	extension(pi);
+	await emit("session_start", {});
+});
+
+afterAll(() => {
+	if (previous.agentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+	else process.env.PI_CODING_AGENT_DIR = previous.agentDir;
+	if (previous.home === undefined) delete process.env.HOME;
+	else process.env.HOME = previous.home;
+	rmSync(root, { recursive: true, force: true });
+	rmSync(home, { recursive: true, force: true });
+});
+
+async function call(toolName: string, input: Record<string, unknown>, parentToolCallId?: string) {
+	const toolCallId = `guard-${++nextId}`;
+	const event = { type: "tool_call", toolName, toolCallId, input, ...(parentToolCallId ? { parentToolCallId } : {}) };
+	// SAFETY: the extension's tool_call handler returns Pi's block result or undefined.
+	const decision = (await emit("tool_call", event)) as { block?: boolean; reason?: string } | undefined;
+	return { toolCallId, decision, input };
+}
+
+async function decide(command: string): Promise<{ blocked: boolean; reason?: string }> {
+	const { decision } = await call("bash", { command });
+	return decision?.block ? { blocked: true, reason: decision.reason } : { blocked: false };
+}
+
+async function result(
+	toolCallId: string,
+	toolName: string,
+	input: Record<string, unknown>,
+	content: Block[],
+	extra: { isError?: boolean; parentToolCallId?: string } = {},
+) {
+	// SAFETY: the extension's tool_result handler returns a partial result or undefined.
+	return (await emit("tool_result", {
+		type: "tool_result", toolCallId, toolName, input, content, isError: extra.isError ?? false,
+		...(extra.parentToolCallId ? { parentToolCallId: extra.parentToolCallId } : {}),
+	})) as { content?: Block[]; details?: unknown } | undefined;
+}
+
+// Items 1-5: commands that were correct, or whose evidence is weak, must run.
+describe("bash guard lets correct or doubtful commands run", () => {
+	const skillRel = ".pi/agent/skills/fixture";
+	it.each([
+		// 1. cd into the home directory resolves like an absolute path.
+		["tilde cd into the skill", `cd ~/${skillRel} && scripts/run.sh`],
+		["bare tilde cd, then relative cd", `cd ~ && cd ${skillRel} && scripts/run.sh`],
+		["$HOME cd", `cd $HOME/${skillRel} && scripts/run.sh`],
+		["${HOME} cd", `cd \${HOME}/${skillRel} && scripts/run.sh`],
+		["double-quoted $HOME cd", `cd "$HOME/${skillRel}" && scripts/run.sh`],
+		// 2. & inside redirections is not a background operator.
+		["2>&1 before a later use", "cd SKILL && scripts/run.sh 2>&1 | head -3; scripts/run.sh"],
+		[">&2 before a later use", "cd SKILL && scripts/run.sh >&2; scripts/run.sh"],
+		["&> before a later use", "cd SKILL && scripts/run.sh &>/dev/null; scripts/run.sh"],
+		["&>> before a later use", "cd SKILL && scripts/run.sh &>>/dev/null; scripts/run.sh"],
+		["<&0 before a later use", "cd SKILL && scripts/run.sh <&0; scripts/run.sh"],
+		// 3. A directory the guard cannot prove means no block.
+		["cd into a directory the command creates", "git clone --depth 1 https://example.invalid/r repo; cd repo && cat references/guide.md"],
+		["cd into a variable", 'cd "$DIR" && cat references/guide.md'],
+		["cd into a missing directory", "cd missing && cat references/guide.md"],
+		["pushd", "pushd somewhere && cat references/guide.md"],
+		["popd", "popd && cat references/guide.md"],
+		["cd -", "cd - && cat references/guide.md"],
+		["tilde-user cd", "cd ~nobody && cat references/guide.md"],
+		["single-quoted $HOME stays literal", `cd '$HOME' && cat references/guide.md`],
+		// 4. Only regular files without dot segments are skill resources.
+		["directory argument", "ls tests/"],
+		["directory without slash suffix", "ls docs/adr"],
+		["directory to rm", "rm -rf examples/"],
+		["dot segment", "cat .git/config"],
+		["dot-slash dot segment", "cat ./.git/config"],
+		["nested dot segment", "cat .pi/settings.json"],
+		["sibling directory", "ls ../fixture/tests"],
+		["sibling dot segment", "cat ../fixture/.git/config"],
+		// 5. Only read or execute positions.
+		["write after mkdir", "mkdir -p scripts && printf x > scripts/run.sh"],
+		["append redirection", "echo x >> examples/a.txt"],
+		["stderr redirection", "cat notes.md 2> references/guide.md"],
+		["&> redirection target", "echo x &> scripts/run.sh"],
+		[">& redirection target", "echo x >& scripts/run.sh"],
+		[">| redirection target", "echo x >| scripts/run.sh"],
+		["rm of a file", "rm -f examples/a.txt"],
+		["git add", "git add scripts/run.sh"],
+		["find prune", "find . -path ./tests/t.test.ts -prune -o -type f -print"],
+		["sed -i", "sed -i s/a/b/ scripts/run.sh"],
+		["sed --in-place", "sed --in-place=.bak s/a/b/ scripts/run.sh"],
+		["perl -pi", "perl -pi -e s/a/b/ scripts/run.sh"],
+		["cp destination", "cp notes.md examples/a.txt"],
+		["tee", "echo x | tee references/guide.md"],
+		["touch", "touch scripts/run.sh"],
+		["chmod", "chmod +x scripts/run.sh"],
+		["mv", "mv scripts/run.sh x"],
+		["echo argument", "echo references/guide.md"],
+		["unknown command argument", "mytool references/guide.md"],
+		["here-string operand", "cat <<< references/guide.md"],
+		["sibling assignment", "X=../fixture/references/guide.md"],
+		["sibling option value of printf", "printf '%s' --path=../fixture/references/guide.md"],
+	])("lets %s run", async (_name, command) => {
+		expect(await decide(command.replaceAll("SKILL", skillDir))).toEqual({ blocked: false });
+	});
+});
+
+// Item 5 and 6: read or execute positions still block with the same corrected command,
+// and the reason names the path missing in the workspace.
+describe("bash guard still blocks strong evidence", () => {
+	const blocked = (command: string, token: string, dir: string) =>
+		({ blocked: true, reason: `${PREFIX}${command} ("${token}" does not exist in ${dir}.)` });
+
+	it.each([
+		["command word with argument", "scripts/run.sh arg", "scripts/run.sh"],
+		["dot-slash command word", "./scripts/run.sh", "./scripts/run.sh"],
+		["timeout wrapper", "timeout 60 scripts/run.sh x", "scripts/run.sh"],
+		["timeout options", "timeout -s KILL 60 scripts/run.sh", "scripts/run.sh"],
+		["interpreter", "python3 scripts/tool.py", "scripts/tool.py"],
+		["cat", "cat references/guide.md", "references/guide.md"],
+		["sed -n", "sed -n 1,5p references/guide.md", "references/guide.md"],
+		["bash in a pipeline", "bash scripts/run.sh | head", "scripts/run.sh"],
+		["assignment prefix", "X=1 scripts/run.sh", "scripts/run.sh"],
+		["command substitution", "$(cat references/guide.md)", "references/guide.md"],
+		["sudo", "sudo scripts/run.sh", "scripts/run.sh"],
+		["env with assignments", "env A=1 B=2 scripts/run.sh", "scripts/run.sh"],
+		["nice -n", "nice -n 5 scripts/run.sh", "scripts/run.sh"],
+		["xargs with options", "ls | xargs -n 1 scripts/run.sh", "scripts/run.sh"],
+		["cp source", "cp references/guide.md out.md", "references/guide.md"],
+		["input redirection", "wc -l < references/guide.md", "references/guide.md"],
+		["after then", "if true; then scripts/run.sh; fi", "scripts/run.sh"],
+		["reader after 2>&1", "cat references/guide.md 2>&1 | head", "references/guide.md"],
+		["sibling reference", "cat ../fixture/references/guide.md", "../fixture/references/guide.md"],
+	])("blocks %s", async (_name, command, token) => {
+		const resolved = token.startsWith("../fixture/") ? S(token.slice("../fixture/".length)) : S(token.replace(/^\.\//, ""));
+		const expected = command.replace(token, resolved);
+		expect(await decide(command)).toEqual(blocked(expected, token, root));
+	});
+
+	it("blocks after a proven cd and names that directory", async () => {
+		const elsewhere = join(home, "elsewhere");
+		expect(await decide("cd ~/elsewhere && cat references/guide.md")).toEqual(
+			blocked(`cd ~/elsewhere && cat ${S("references/guide.md")}`, "references/guide.md", elsewhere),
+		);
+	});
+});
+
+// Item 7: with no active skill, $PI_SKILL_DIR keeps its block (runs before any activation).
+it("still blocks a $PI_SKILL_DIR read while no skill is active", async () => {
+	const read = await call("read", { path: "$PI_SKILL_DIR/references/guide.md" });
+	expect(read.decision).toEqual({
+		block: true,
+		reason: "Blocked PI_SKILL_DIR use because no active skill is known yet. Read the relevant SKILL.md first, or use an absolute skill path.",
+	});
+});
+
+// Items 7 and 8: read redirection.
+describe("read guard", () => {
+	beforeAll(async () => {
+		// Make the fixture skill the active one: a first read of its SKILL.md.
+		const first = await call("read", { path: skillPath });
+		await result(first.toolCallId, "read", first.input, [{ type: "text", text: readFileSync(skillPath, "utf8") }]);
+	});
+
+	it("substitutes $PI_SKILL_DIR and $PI_WORKSPACE in place and lets the read run", async () => {
+		const skillRead = await call("read", { path: "$PI_SKILL_DIR/references/guide.md" });
+		expect(skillRead.decision).toBeUndefined();
+		expect(skillRead.input.path).toBe(S("references/guide.md"));
+		const workspaceRead = await call("read", { path: "${PI_WORKSPACE}/notes.md" });
+		expect(workspaceRead.decision).toBeUndefined();
+		expect(workspaceRead.input.path).toBe(join(root, "notes.md"));
+		// A substitution is not a redirection: no note.
+		expect(await result(skillRead.toolCallId, "read", skillRead.input, [{ type: "text", text: "REFERENCE_OK\n" }])).toBeUndefined();
+	});
+
+	it("keeps directories and dot segments out of the read redirection", async () => {
+		for (const path of ["tests", "docs/adr", ".git/config", "./.git/config"]) {
+			const read = await call("read", { path });
+			expect(read.input.path).toBe(path);
+		}
+	});
+
+	it("appends a note to a top-level read redirected into the skill folder", async () => {
+		const read = await call("read", { path: "references/guide.md" });
+		expect(read.input.path).toBe(S("references/guide.md"));
+		const output = await result(read.toolCallId, "read", read.input, [{ type: "text", text: "REFERENCE_OK\n" }]);
+		expect(output?.content).toEqual([
+			{ type: "text", text: "REFERENCE_OK\n" },
+			{ type: "text", text: `[pi-better-skills: "references/guide.md" is not in the workspace; this is ${S("references/guide.md")}]` },
+		]);
+		expect(output && "details" in output).toBe(false);
+	});
+
+	it("leaves nested and failed redirected reads exact", async () => {
+		const nested = await call("read", { path: "references/guide.md" }, "parent-1");
+		expect(nested.input.path).toBe(S("references/guide.md"));
+		expect(await result(nested.toolCallId, "read", nested.input, [{ type: "text", text: "REFERENCE_OK\n" }], { parentToolCallId: "parent-1" })).toBeUndefined();
+		const failed = await call("read", { path: "references/guide.md" });
+		expect(await result(failed.toolCallId, "read", failed.input, [{ type: "text", text: "EACCES" }], { isError: true })).toBeUndefined();
+	});
+});
+

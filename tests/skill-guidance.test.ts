@@ -160,9 +160,10 @@ it.each(["loaded", "not loaded"])("resolves missing workspace resources when the
 		const read = results[results.length - 2];
 		const bash = results[results.length - 1];
 		expect(read.isError).toBe(false);
-		expect(textOf(read)).toBe("REFERENCE_OK\n");
+		// The redirected read says where it read from.
+		expect(textOf(read)).toBe(`REFERENCE_OK\n\n[pi-better-skills: "references/guide.md" is not in the workspace; this is ${join(built.skillDir, "references/guide.md")}]`);
 		expect(bash.isError).toBe(true);
-		expect(textOf(bash)).toBe(`Blocked unresolved skill-relative resource path. Retry with the resolved command: cat ${join(built.skillDir, "references/guide.md")}`);
+		expect(textOf(bash)).toBe(`Blocked unresolved skill-relative resource path. Retry with the resolved command: cat ${join(built.skillDir, "references/guide.md")} ("references/guide.md" does not exist in ${built.cwd}.)`);
 	} finally {
 		built.cleanup();
 	}
@@ -187,7 +188,7 @@ it("passes a quoted literal through untouched and still blocks the bare skill pa
 		expect(textOf(results[1])).toBe("sed -n 1p references/guide.md");
 		// The bare unquoted token still resolves against the skill and blocks.
 		expect(results[2].isError).toBe(true);
-		expect(textOf(results[2])).toBe(`Blocked unresolved skill-relative resource path. Retry with the resolved command: cat ${join(built.skillDir, "references/guide.md")}`);
+		expect(textOf(results[2])).toBe(`Blocked unresolved skill-relative resource path. Retry with the resolved command: cat ${join(built.skillDir, "references/guide.md")} ("references/guide.md" does not exist in ${built.cwd}.)`);
 	} finally {
 		built.cleanup();
 	}
@@ -209,10 +210,11 @@ it("keeps commands that cd into the skill root before relative use", async () =>
 		// cd into the skill root makes the relative path resolvable as written.
 		expect(results[1].isError).toBe(false);
 		expect(textOf(results[1])).toBe("REFERENCE_OK\n");
-		// A cd target that does not exist keeps the session cwd, so the same
-		// relative token is still resolved and blocked.
+		// A cd target that does not exist leaves the directory unknown: the
+		// command runs as written and fails in the shell, without advice.
 		expect(results[2].isError).toBe(true);
-		expect(textOf(results[2])).toBe(`Blocked unresolved skill-relative resource path. Retry with the resolved command: cd ${built.cwd}/missing && cat ${join(built.skillDir, "references/guide.md")}`);
+		expect(textOf(results[2])).toContain("missing");
+		expect(textOf(results[2])).not.toContain("Blocked unresolved");
 		expect(results[3].isError).toBe(false);
 		expect(textOf(results[3])).toBe("p\nREFERENCE_OK\n");
 	} finally {
@@ -220,7 +222,7 @@ it("keeps commands that cd into the skill root before relative use", async () =>
 	}
 });
 
-it("blocks writes whose cd is conditionally skipped or backgrounded", async () => {
+it("never suggests a skill path for a write, even when its cd is skipped or backgrounded", async () => {
 	const built = await fixture();
 	try {
 		built.faux.setResponses([
@@ -233,13 +235,15 @@ it("blocks writes whose cd is conditionally skipped or backgrounded", async () =
 		await built.session.prompt("Read the skill, then write its reference from uncertain directories.");
 		const results = built.session.messages.filter(message => message.role === "toolResult");
 		expect(results).toHaveLength(4);
-		// A cd the shell may skip (|| branch) or run in a subshell (background
-		// list) cannot vouch for the relative token: the guard still resolves
-		// it against the skill and blocks the ambiguous write.
-		expect(results[1].isError).toBe(true);
-		expect(textOf(results[1])).toBe(`Blocked unresolved skill-relative resource path. Retry with the resolved command: true || cd ${built.skillDir}; printf X > ${join(built.skillDir, "references/guide.md")}`);
-		expect(results[2].isError).toBe(true);
-		expect(textOf(results[2])).toBe(`Blocked unresolved skill-relative resource path. Retry with the resolved command: cd ${built.skillDir} && : & wait; printf X > ${join(built.skillDir, "references/guide.md")}`);
+		// An output redirection target is never rewritten into the skill folder
+		// (README: block only in read or execute positions). Both writes run in
+		// the workspace, where references/ is missing, so the shell fails them
+		// and the skill's file stays unchanged.
+		for (const write of [results[1], results[2]]) {
+			expect(write.isError).toBe(true);
+			expect(textOf(write)).not.toContain("Blocked unresolved");
+		}
+		expect(readFileSync(join(built.skillDir, "references/guide.md"), "utf8")).toBe("REFERENCE_OK\n");
 		// A compact separator still puts the lookup on the token side.
 		expect(results[3].isError).toBe(false);
 		expect(textOf(results[3])).toBe("REFERENCE_OK\n");
@@ -269,7 +273,7 @@ it("runs a compact separator directly followed by a skill script", async () => {
 		expect(textOf(results[1])).toBe("SKILL_OK\n");
 		// A cd the || branch may skip cannot vouch for the reference.
 		expect(results[2].isError).toBe(true);
-		expect(textOf(results[2])).toBe(`Blocked unresolved skill-relative resource path. Retry with the resolved command: true || cd ${built.skillDir} && cat ${join(built.skillDir, "references/guide.md")}`);
+		expect(textOf(results[2])).toBe(`Blocked unresolved skill-relative resource path. Retry with the resolved command: true || cd ${built.skillDir} && cat ${join(built.skillDir, "references/guide.md")} ("references/guide.md" does not exist in ${built.cwd}.)`);
 	} finally {
 		built.cleanup();
 	}
@@ -298,8 +302,9 @@ it("keeps explicit workspace and skill paths unambiguous despite collisions", as
 			{ isError: false, text: "SKILL_ONLY\n" },
 			{ isError: false, text: "WORKSPACE_ONLY\n" },
 			{ isError: false, text: "SKILL_ONLY\n" },
-			{ isError: true, text: `Blocked unresolved PI path variable. Retry read with the resolved path: ${join(built.cwd, "docs/guide.md")}` },
-			{ isError: true, text: `Blocked unresolved PI path variable. Retry read with the resolved path: ${join(built.skillDir, "docs/guide.md")}` },
+			// Reads with the variables run with them substituted (README).
+			{ isError: false, text: "WORKSPACE_ONLY\n" },
+			{ isError: false, text: "SKILL_ONLY\n" },
 		]);
 	} finally {
 		built.cleanup();
