@@ -2173,6 +2173,24 @@ describe("skill document cache", () => {
 		renameSync(next, path);
 		expect(skillDocument(path)?.body).toBe("NEW-RENAMED-BOD");
 	});
+
+	// Review F8: an in-place rewrite of the same size with the mtime restored keeps inode, size and mtime; ctime changes.
+	it("re-reads a SKILL.md rewritten in place with the same size and its modification time restored", async () => {
+		const path = join(dir, "in-place", "SKILL.md");
+		mkdirSync(dirname(path), { recursive: true });
+		writeFileSync(path, "---\nname: kept\ndescription: d\n---\n\nOLD-BODY-AAA\n");
+		utimesSync(path, 1_700_000_000, 1_700_000_000);
+		expect(skillDocument(path)?.body).toBe("OLD-BODY-AAA");
+		const before = statSync(path);
+		// ctime has the clock's resolution: wait so the rewrite gets a later one.
+		await Bun.sleep(20);
+
+		writeFileSync(path, "---\nname: kept\ndescription: d\n---\n\nNEW-BODY-BBB\n");
+		utimesSync(path, 1_700_000_000, 1_700_000_000);
+		const after = statSync(path);
+		expect([after.ino, after.size, after.mtimeMs]).toEqual([before.ino, before.size, before.mtimeMs]);
+		expect(skillDocument(path)?.body).toBe("NEW-BODY-BBB");
+	});
 });
 
 

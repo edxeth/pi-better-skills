@@ -89,16 +89,16 @@ export function resultConfirmsFullSkillBody(resultText: string, skillBody: strin
 const skillDocumentCache = new Map<string, { revision: string; doc: SkillDocument }>();
 
 /**
- * Parse a SKILL.md once per file revision. Cached on mtime, size and inode
- * (a rewrite that keeps the mtime, or a file replaced by rename) so a turn that
+ * Parse a SKILL.md once per file revision. Cached on mtime, ctime, size and inode
+ * (a rewrite that keeps or restores the mtime, or a file replaced by rename) so a turn that
  * confirms bodies, decorates reads, and expands references reads each file
  * at most once. Invalid-YAML files yield undefined: without parseable
  * frontmatter no body can be confirmed from them.
  */
 export function skillDocument(filePath: string): SkillDocument | undefined {
 	try {
-		const { mtimeMs, size, ino } = statSync(filePath);
-		const revision = `${mtimeMs}:${size}:${ino}`;
+		const { mtimeMs, ctimeMs, size, ino } = statSync(filePath);
+		const revision = `${mtimeMs}:${ctimeMs}:${size}:${ino}`;
 		const cached = skillDocumentCache.get(filePath);
 		if (cached && cached.revision === revision) return cached.doc;
 		const doc = buildSkillDocument(filePath, readFileSync(filePath, "utf-8"));
