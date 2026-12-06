@@ -45,6 +45,10 @@ beforeAll(() => {
 	// A skill directory inside the trusted root that is a symlink to a folder outside it.
 	write(join(base, "outside", "linked-dyn", "SKILL.md"), dynSkill("linked-dyn", "LINKED"));
 	symlinkSync(join(base, "outside", "linked-dyn"), join(agentDir, "skills", "linked-dyn"));
+	// A real skill folder inside the trusted root whose SKILL.md is a symlink to a file outside it.
+	write(join(base, "outside", "file-linked.md"), dynSkill("file-linked-dyn", "FILELINKED"));
+	mkdirSync(join(agentDir, "skills", "file-linked-dyn"), { recursive: true });
+	symlinkSync(join(base, "outside", "file-linked.md"), join(agentDir, "skills", "file-linked-dyn", "SKILL.md"));
 
 	project = join(base, "project");
 	mkdirSync(join(project, ".git"), { recursive: true });
@@ -82,6 +86,13 @@ describe("dynamic shell trust", () => {
 		const text = await inAgentDir(() => readSkill(project, join(agentDir, "skills", "linked-dyn", "SKILL.md")));
 		expect(text).toContain("Value: " + SKIPPED);
 		expect(text).not.toContain("LINKED-42-z9");
+	});
+
+	// F1: trust follows the real path of the SKILL.md file too: a file link out of the trusted root is untrusted.
+	it("skips placeholders of a SKILL.md file symlinked into a trusted skill folder from outside it", async () => {
+		const text = await inAgentDir(() => readSkill(project, join(agentDir, "skills", "file-linked-dyn", "SKILL.md")));
+		expect(text).toContain("Value: " + SKIPPED);
+		expect(text).not.toContain("FILELINKED-42-z9");
 	});
 
 	// PI_TRUST_PROJECT_SKILL_SHELL=1 trusts the project skills pi loaded.

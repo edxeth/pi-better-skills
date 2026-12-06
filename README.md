@@ -469,7 +469,7 @@ For that reason, dynamic shell execution is enabled by default only for user/glo
 - `~/.pi/agent/skills` (pi's agent directory, so `$PI_CODING_AGENT_DIR/skills` when you set `PI_CODING_AGENT_DIR`)
 - `~/.agents/skills`
 
-Trust follows the real location of the skill's folder. A skill folder that is a symlink inside one of these roots but points outside them is not trusted, and its placeholders show the skipped notice.
+Trust follows the real location of the skill's folder and of its `SKILL.md` file. A skill folder or a `SKILL.md` file that is a symlink inside one of these roots but points outside them is not trusted, and its placeholders show the skipped notice.
 
 Project-local skill shell execution is disabled by default because cloned repositories can contain untrusted `.pi/skills` content.
 

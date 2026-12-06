@@ -76,13 +76,14 @@ export function insertSkillContext(text: string, skill: { baseDir: string }, wor
 /**
  * Skills under pi's agent directory (`getAgentDir()`, which honors
  * PI_CODING_AGENT_DIR) or `~/.agents/skills` are trusted by the realpath of
- * their folder, so a symlink out of those roots is not. The project opt-in
+ * their folder and of their SKILL.md file (the file that supplies the
+ * commands), so a folder or file symlink out of those roots is not. The project opt-in
  * trusts only skills pi loaded (`loadedByPi`), never any other SKILL.md.
  */
 function isTrustedForDynamicShell(skill: SkillRecord, loadedByPi: boolean): boolean {
-	const base = realpathOrResolve(skill.baseDir);
 	const trustedRoots = [realpathOrResolve(join(getAgentDir(), "skills")), realpathOrResolve(homePath("~/.agents/skills"))];
-	const trusted = trustedRoots.some((root) => base === root || base.startsWith(root + "/"));
+	const inTrustedRoot = (path: string) => trustedRoots.some((root) => path === root || path.startsWith(root + "/"));
+	const trusted = inTrustedRoot(realpathOrResolve(skill.baseDir)) && inTrustedRoot(realpathOrResolve(skill.filePath));
 	if (trusted) return true;
 	return loadedByPi && /^(1|true|yes)$/i.test(process.env.PI_TRUST_PROJECT_SKILL_SHELL ?? "");
 }
