@@ -2101,6 +2101,33 @@ describe("load evidence details", () => {
 		expect(numbered.content[1]!.text).toContain(END_MARKER);
 	});
 
+	// Extra D: grep -n with context prints context lines as 12-text and matching lines as 12:text.
+	it("recognizes grep -n context output, whose context lines are numbered with a hyphen", async () => {
+		const project = await setup({ [SKILL_REL]: longSkill("long-guide", 400) });
+		const other = await setup({ [SKILL_REL]: longSkill("long-guide", 400) });
+
+		const context = await project.run("bash", { command: `grep -n -C3 'rule number 100 ' ${SKILL_REL}` });
+		const split = await other.run("bash", { command: `grep -n -B2 -A5 'rule number 300 ' ${SKILL_REL}` });
+
+		expect(context.text).toMatch(/^\d+-Step 99:/m);
+		expect(context.content.length).toBe(2);
+		expect(context.content[1]!.text).toContain(END_MARKER);
+		expect(split.content.length).toBe(2);
+		expect(split.content[1]!.text).toContain(END_MARKER);
+	});
+
+	// Extra D, other direction: a skill whose own lines start with a number and a hyphen still matches them as printed.
+	it("still matches skill lines that themselves start with a number and a hyphen", async () => {
+		const body = Array.from({ length: 12 }, (_, index) => `${index + 3}-step rotation number ${index} of the hyphen guide, kept long enough.`);
+		const raw = ["---", "name: hyphen", "description: hyphen-numbered lines", "---", "", "# Hyphen", ...body, "HYPHEN-END"].join("\n") + "\n";
+		const project = await setup({ ".pi/skills/hyphen/SKILL.md": raw });
+
+		const window = await project.run("bash", { command: "sed -n '9,12p' .pi/skills/hyphen/SKILL.md" });
+
+		expect(window.content.length).toBe(2);
+		expect(window.content[1]!.text).toContain("HYPHEN-END");
+	});
+
 	// The other direction: a skill whose own lines start with a number and a space still matches them as printed.
 	it("still matches skill lines that themselves start with a number and a space", async () => {
 		const body = Array.from({ length: 12 }, (_, index) => `${index + 2} cups of flour go into recipe step ${index} of the baking guide.`);

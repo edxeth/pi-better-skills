@@ -8,7 +8,7 @@ import type { SkillDocument } from "./skill-catalog";
  * a run of consecutive file lines found in the output, wherever it starts.
  *
  * Lines are compared trimmed; blank lines are skipped on both sides. A leading
- * line-number prefix (cat -n, nl, grep -n, numbered read tools, `12 text`)
+ * line-number prefix (cat -n, nl, grep -n with its `12-text` context lines, numbered read tools, `12 text`)
  * is also tolerated: such a line matches as printed or without its prefix,
  * so a file line that itself starts with a number still matches as printed.
  * Output that serializes text as escaped string literals (JSON, nested JSON,
@@ -26,7 +26,8 @@ const MIN_RUN_CHARS = 40;
  */
 const UNNAMED_MIN_RUN_LINES = 6;
 const UNNAMED_MIN_RUN_CHARS = 200;
-const LINE_NUMBER_PREFIX = /^\d+[\t:|→\s]\s*/;
+/** `12:text`, `12\ttext`, `12 text`, `12|text`, `12→text`, and grep's context form `12-text`. */
+const LINE_NUMBER_PREFIX = /^\d+[\t:|→\s-]\s*/;
 /** A bare number: a numbered blank line (cat -n) or a real line holding only a number. */
 const BARE_NUMBER = /^\d+$/;
 
