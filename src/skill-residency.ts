@@ -32,12 +32,32 @@ function sessionMessageText(message: SessionContextMessage): string {
 	return "";
 }
 
-function residencyMessage(message: SessionContextMessage): ResidencyMessage | undefined {
-	const raw = sessionMessageText(message);
+function residencyMessageFromText(raw: string, toolResult: boolean, toolCallId: string | undefined): ResidencyMessage | undefined {
 	const text = normalizeSkillText(raw);
 	if (!text) return undefined;
+	return { text, anchors: deliveryAnchors(text), toolCallId, raw: toolResult ? raw : undefined };
+}
+
+/**
+ * Derived residency data per session message object. For message entries pi's
+ * buildSessionContext returns the stored message object itself, so an
+ * unchanged message is normalized and scanned once; projected messages
+ * (custom messages, summaries, context edits) are new objects per call and
+ * simply miss. The result depends only on the message's text, whether it is a
+ * tool result, and its tool call id; all are compared on every hit, so a
+ * message changed in place recomputes.
+ */
+type ResidencyMessageCache = WeakMap<object, { raw: string; toolResult: boolean; toolCallId: string | undefined; value: ResidencyMessage | undefined }>;
+
+function residencyMessage(message: SessionContextMessage, cache: ResidencyMessageCache): ResidencyMessage | undefined {
+	const raw = sessionMessageText(message);
 	const toolResult = message.role === "toolResult";
-	return { text, anchors: deliveryAnchors(text), toolCallId: toolResult ? message.toolCallId : undefined, raw: toolResult ? raw : undefined };
+	const toolCallId = toolResult ? message.toolCallId : undefined;
+	const cached = cache.get(message);
+	if (cached && cached.raw === raw && cached.toolResult === toolResult && cached.toolCallId === toolCallId) return cached.value;
+	const value = residencyMessageFromText(raw, toolResult, toolCallId);
+	cache.set(message, { raw, toolResult, toolCallId, value });
+	return value;
 }
 
 /** The delivery anchors of one normalized message text, in order. */
@@ -121,6 +141,7 @@ export function createSkillResidency(catalog: SkillCatalog) {
 	// still needs the persisted result with that id to show the unchanged body whole. Lost
 	// with the extension instance (a reload), like `deliveredResults`.
 	let shownWholeByToolCall = new Map<string, Array<{ name: string; filePath: string; bodySnapshot: string }>>();
+	let messageCache: ResidencyMessageCache = new WeakMap();
 	let reconciledSessionId: string | undefined;
 	let reconciledLeafId: string | null | undefined;
 	let reconciledSkills: Map<string, SkillRecord> | undefined;
@@ -223,6 +244,7 @@ export function createSkillResidency(catalog: SkillCatalog) {
 		deliveredResults = new Map();
 		shownWholeByToolCall = new Map();
 		wholeBodyCache = undefined;
+		messageCache = new WeakMap();
 		releaseAll();
 		injectedSkillNames = new Set();
 		activeSkill = undefined;
@@ -253,7 +275,7 @@ export function createSkillResidency(catalog: SkillCatalog) {
 		// Evidence stays inside one persisted message. This prevents an incomplete
 		// anchor from claiming a matching body that appears in a later message.
 		const messages = context.messages
-			.map(residencyMessage)
+			.map((message) => residencyMessage(message, messageCache))
 			.filter((message): message is ResidencyMessage => message !== undefined);
 
 		// Skill-first scanning would re-read and re-normalize every catalog body
