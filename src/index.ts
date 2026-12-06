@@ -798,7 +798,7 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		// this flush, so nothing stays pending at agent_end.
 		flushPendingApiSkills();
 		residency.releaseAll();
-		firstRead.settle();
+		firstRead.settle(ctx);
 		// Every script of this turn has returned its result by now.
 		nestedCalls = new Map();
 	});
@@ -1045,7 +1045,7 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 	pi.on("agent_end", async (_event, ctx) => {
 		if (sessionInitialized) residency.reconcile(ctx);
 		residency.releaseAll();
-		firstRead.settle();
+		firstRead.settle(sessionInitialized ? ctx : undefined);
 		await restoreOriginalState(ctx);
 	});
 }
