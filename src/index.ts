@@ -16,6 +16,7 @@ import {
 import { createSkillCatalog, cwdPathExists, realpathOrResolve, skillDocument, substitutePiPathVars, type SkillRecord } from "./skill-catalog";
 import { createSkillResidency } from "./skill-residency";
 import {
+	catalogSkillOverrides,
 	createSkillDelivery,
 	insertSkillContext,
 	withReferenceIndex,
@@ -32,7 +33,9 @@ export { cliSkillPaths, cliSkillsOnly, resultConfirmsSkillBody } from "./skill-c
 
 
 
-const VALID_THINKING = new Set(["off", "minimal", "low", "medium", "high", "xhigh"]);
+// Pi's ModelThinkingLevel values (pi-ai MODEL_THINKING_LEVELS). Pi clamps a
+// level the current model lacks to the nearest one it supports.
+const VALID_THINKING = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
 
 
@@ -291,25 +294,88 @@ type ResolvedInlineSkillMatch = {
 	replacement: InlineSkillReplacement;
 };
 
+/**
+ * The spans of fenced code blocks (``` or ~~~ fences; an unclosed fence runs
+ * to the end) and of inline code spans (a run of backticks up to the next run
+ * of the same length). A `/skill:` token inside them is literal text.
+ */
+function codeSpans(text: string): Array<[number, number]> {
+	const fences: Array<[number, number]> = [];
+	let open: { char: string; length: number; start: number } | undefined;
+	let offset = 0;
+	for (const line of text.split("\n")) {
+		const end = offset + line.length;
+		const marker = line.match(/^ {0,3}(`{3,}|~{3,})/)?.[1];
+		if (open) {
+			if (marker && marker[0] === open.char && marker.length >= open.length && line.trim() === marker) {
+				fences.push([open.start, end]);
+				open = undefined;
+			}
+		} else if (marker) open = { char: marker[0]!, length: marker.length, start: offset };
+		offset = end + 1;
+	}
+	if (open) fences.push([open.start, text.length]);
+	const spans = [...fences];
+	const runs = [...text.matchAll(/`+/g)].filter((run) => !fences.some(([start, end]) => run.index! >= start && run.index! < end));
+	// Each run's index among the runs of its length; cursors only move forward, so this stays linear.
+	const byLength = new Map<number, number[]>();
+	runs.forEach((run, j) => {
+		const same = byLength.get(run[0].length);
+		if (same) same.push(j);
+		else byLength.set(run[0].length, [j]);
+	});
+	const cursors = new Map<number, number>();
+	for (let i = 0; i < runs.length; i++) {
+		const length = runs[i]![0].length;
+		const same = byLength.get(length)!;
+		let cursor = cursors.get(length) ?? 0;
+		while (cursor < same.length && same[cursor]! <= i) cursor++;
+		cursors.set(length, cursor);
+		if (cursor >= same.length) continue; // a lone backtick run is text
+		const close = same[cursor]!;
+		spans.push([runs[i]!.index!, runs[close]!.index! + length]);
+		i = close;
+	}
+	return spans;
+}
+
 function findInlineSkillMatches(text: string): InlineSkillMatch[] {
+	const code = codeSpans(text);
 	return [...text.matchAll(INLINE_SKILL_TOKEN)]
 		.map((match) => ({ match, start: match.index ?? 0 }))
-		.filter(({ start }) => start === 0 || /\s/.test(text[start - 1] ?? ""));
+		.filter(({ start }) => start === 0 || /\s/.test(text[start - 1] ?? ""))
+		.filter(({ start }) => !code.some(([from, to]) => start >= from && start < to));
+}
+
+/**
+ * The skill a token names, and the name's length in the token: the whole name,
+ * or else the name without trailing `.`, `-` and `_` characters, which then
+ * stay in the text (`Use /skill:alpha.` ends a sentence).
+ */
+function resolveTokenName(
+	name: string,
+	resolve: (name: string) => InlineSkillRef | undefined,
+): { skill: InlineSkillRef; length: number } | undefined {
+	const whole = resolve(name);
+	if (whole) return { skill: whole, length: name.length };
+	const trimmed = name.replace(/[._-]+$/, "");
+	const skill = trimmed && trimmed !== name ? resolve(trimmed) : undefined;
+	return skill ? { skill, length: trimmed.length } : undefined;
 }
 
 /** Decide whether one resolved token is stripped or rendered as a bare name. */
 function makeInlineSkillReplacement(
 	text: string,
-	match: RegExpMatchArray,
+	tokenLength: number,
 	start: number,
 	name: string,
 ): InlineSkillReplacement {
 	const leading = text.slice(0, start).trim() === "";
-	const restTrimmed = text.slice(start + match[0].length).trimStart();
+	const restTrimmed = text.slice(start + tokenLength).trimStart();
 	const keepBareName = restTrimmed.startsWith("/") && !restTrimmed.startsWith("/skill:");
 	return {
 		start,
-		end: start + match[0].length,
+		end: start + tokenLength,
 		name: leading && !keepBareName ? "" : name,
 	};
 }
@@ -324,8 +390,9 @@ function resolveInlineSkillMatch(
 ): ResolvedInlineSkillMatch | undefined {
 	const { match, start } = candidate;
 	if (start === 0 && !includeLeading) return undefined; // leading skill -> pi core expands ordinary single-skill prompts
-	const skill = resolve(match[1]);
-	if (!skill) return undefined; // unknown skill: leave token verbatim
+	const named = resolveTokenName(match[1]!, resolve);
+	if (!named) return undefined; // unknown skill: leave token verbatim
+	const { skill } = named;
 
 	let body: string;
 	try {
@@ -337,7 +404,7 @@ function resolveInlineSkillMatch(
 	const inner = decorate ? decorate(body, skill) : body;
 	return {
 		display: formatInlineSkillDisplay(skill, inner),
-		replacement: makeInlineSkillReplacement(text, match, start, skill.name),
+		replacement: makeInlineSkillReplacement(text, "/skill:".length + named.length, start, skill.name),
 	};
 }
 
@@ -561,18 +628,39 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 	// ---------------------------------------------------------------------------
 	// Model/thinking override state
 	// ---------------------------------------------------------------------------
-	// Tracks temporary model/thinking switches from SKILL.md frontmatter.
-	// Originals are captured before the first override and restored on agent_end.
-	// One explicit state flag: the tool_result handler awaits every override
-	// before returning, so agent_end can never restore while an override is
-	// still in flight, and sequential reads never recapture originals.
+	// Tracks temporary model/thinking switches from SKILL.md frontmatter, each
+	// field on its own: the value before this extension's first change in the
+	// run, and the value it set last. agent_end restores a field only when this
+	// extension changed it and it still holds that value, so a choice the user
+	// made during the run stays. Overrides and the restore run one at a time in
+	// call order (overrideChain): parallel tool results cannot capture a
+	// temporary model as the original, and agent_end waits for them.
 
-	let overrideActive = false;
-	let originalModelRef: { provider: string; id: string } | undefined;
-	let originalThinking: string | undefined;
+	type ModelRef = { provider: string; id: string };
+	let modelChange: { original: ModelRef | undefined; applied: ModelRef } | undefined;
+	let thinkingChange: { original: string; applied: string } | undefined;
+	let overrideChain: Promise<void> = Promise.resolve();
 
-	async function applyModelOverride(modelStr: string, ctx: ExtensionContext): Promise<boolean> {
-		if (!modelStr.includes("/")) return false;
+	function serializeOverrides(step: () => Promise<void>): Promise<void> {
+		const next = overrideChain.then(step);
+		overrideChain = next.catch(() => {});
+		return next;
+	}
+
+	const modelRef = (model: { provider: string; id: string } | undefined): ModelRef | undefined =>
+		model ? { provider: model.provider as string, id: model.id } : undefined;
+	const sameModel = (left: ModelRef | undefined, right: ModelRef | undefined) =>
+		left !== undefined && right !== undefined && left.provider === right.provider && left.id === right.id;
+
+	/** Record a thinking level this extension caused: set directly, or moved by its model switch. */
+	function noteThinking(before: string, setDirectly: boolean): void {
+		const now = pi.getThinkingLevel();
+		if (setDirectly || now !== before || thinkingChange) thinkingChange = { original: thinkingChange?.original ?? before, applied: now };
+	}
+
+	/** The model switched to, or undefined when the switch was skipped or failed. */
+	async function applyModelOverride(modelStr: string, ctx: ExtensionContext): Promise<ModelRef | undefined> {
+		if (!modelStr.includes("/")) return undefined;
 
 		const slashIndex = modelStr.indexOf("/");
 		const provider = modelStr.slice(0, slashIndex);
@@ -581,12 +669,12 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 
 		if (!model) {
 			if (ctx.hasUI) ctx.ui.notify(`Skill references unknown model: ${modelStr}`, "warning");
-			return false;
+			return undefined;
 		}
 
 		if (!ctx.modelRegistry.hasConfiguredAuth(model)) {
 			if (ctx.hasUI) ctx.ui.notify(`Skill wants model ${modelStr} but auth is not configured`, "warning");
-			return false;
+			return undefined;
 		}
 
 		// Context window safety: skip if current usage exceeds the target model's window
@@ -599,65 +687,91 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 					"warning",
 				);
 			}
-			return false;
+			return undefined;
 		}
 
-		return await pi.setModel(model as any);
+		let switched: boolean;
+		try {
+			switched = await pi.setModel(model as any);
+		} catch (error) {
+			// Pi's setModel throws when the provider's auth check fails: skipped like missing auth.
+			if (ctx.hasUI) ctx.ui.notify(`Skill wants model ${modelStr} but the switch failed: ${error instanceof Error ? error.message : String(error)}`, "warning");
+			return undefined;
+		}
+		return switched ? modelRef(model) : undefined;
 	}
 
-	async function applySkillOverrides(
-		fields: { model?: string; thinking?: string },
-		ctx: ExtensionContext,
-	): Promise<void> {
+	/**
+	 * Apply one skill's model and thinking level, after every earlier override
+	 * or restore finished. Only skills pi loaded get here (catalogSkillOverrides).
+	 */
+	function applySkillOverrides(fields: { model?: string; thinking?: string }, ctx: ExtensionContext): Promise<void> {
 		const modelStr = fields.model;
 		const thinkingStr = fields.thinking;
-		if (!modelStr && !thinkingStr) return;
-
-		// Capture originals on the first override within the current agent loop
-		if (!overrideActive) {
-			const currentModel = ctx.model;
-			if (currentModel) {
-				originalModelRef = { provider: currentModel.provider as string, id: currentModel.id };
+		if (!modelStr && !thinkingStr) return Promise.resolve();
+		return serializeOverrides(async () => {
+			if (modelStr) {
+				const before = modelRef(ctx.model);
+				const thinkingBefore = pi.getThinkingLevel();
+				const applied = await applyModelOverride(modelStr, ctx);
+				if (applied) {
+					modelChange = { original: modelChange ? modelChange.original : before, applied };
+					// Pi applies the new model's default thinking level on a switch.
+					noteThinking(thinkingBefore, false);
+				}
 			}
-			originalThinking = pi.getThinkingLevel();
-		}
 
-		let applied = false;
-
-		if (modelStr) {
-			const ok = await applyModelOverride(modelStr, ctx);
-			if (ok) applied = true;
-		}
-
-		if (thinkingStr) {
-			if (VALID_THINKING.has(thinkingStr)) {
-				pi.setThinkingLevel(thinkingStr as any);
-				applied = true;
-			} else if (ctx.hasUI) {
-				ctx.ui.notify(`Skill references invalid thinking level: ${thinkingStr}`, "warning");
+			if (thinkingStr) {
+				if (VALID_THINKING.has(thinkingStr)) {
+					const before = pi.getThinkingLevel();
+					pi.setThinkingLevel(thinkingStr as any);
+					noteThinking(before, true);
+				} else if (ctx.hasUI) {
+					ctx.ui.notify(`Skill references invalid thinking level: ${thinkingStr}`, "warning");
+				}
 			}
-		}
-
-		if (applied) overrideActive = true;
+		});
 	}
 
-	async function restoreOriginalState(ctx: ExtensionContext): Promise<void> {
-		if (!overrideActive) return;
-		overrideActive = false;
+	// Skills a /skill: prompt invokes apply their overrides when the prompt
+	// that carries them starts its run: an idle prompt at its run's
+	// before_agent_start, a queued prompt when Pi delivers it (message_start),
+	// matched by the text Pi delivers. Referenced skills are not invoked.
+	type PromptInvocation = { skills: SkillRecord[]; active: SkillRecord | undefined };
+	let idleInvocation: PromptInvocation | undefined;
+	let queuedInvocations: Array<PromptInvocation & { role: "user" | "custom"; text: string }> = [];
 
-		if (originalModelRef) {
-			const model = ctx.modelRegistry.find(originalModelRef.provider, originalModelRef.id);
-			if (model) {
-				await pi.setModel(model as any);
+	/** Apply invoked skills' overrides in prompt order, as sequential reads stack. */
+	async function applyInvokedOverrides(skills: readonly SkillRecord[], ctx: ExtensionContext): Promise<void> {
+		for (const skill of skills) {
+			const fields = catalogSkillOverrides(catalog, skill);
+			if (fields) await applySkillOverrides(fields, ctx);
+		}
+	}
+
+	/** The run's single restore point (agent_end): only fields this extension changed and nobody changed since. */
+	function restoreOriginalState(ctx: ExtensionContext): Promise<void> {
+		return serializeOverrides(async () => {
+			const model = modelChange;
+			const thinking = thinkingChange;
+			modelChange = undefined;
+			thinkingChange = undefined;
+			if (!model && !thinking) return;
+			const thinkingNow = pi.getThinkingLevel();
+			if (model?.original && sameModel(modelRef(ctx.model), model.applied)) {
+				const original = ctx.modelRegistry.find(model.original.provider, model.original.id);
+				if (original) {
+					try {
+						await pi.setModel(original as any);
+					} catch (error) {
+						if (ctx.hasUI) ctx.ui.notify(`Could not restore model ${model.original.provider}/${model.original.id}: ${error instanceof Error ? error.message : String(error)}`, "warning");
+					}
+				}
 			}
-		}
-
-		if (originalThinking) {
-			pi.setThinkingLevel(originalThinking as any);
-		}
-
-		originalModelRef = undefined;
-		originalThinking = undefined;
+			if (thinking && thinkingNow === thinking.applied) pi.setThinkingLevel(thinking.original as any);
+			// A model restore applies that model's default level; keep the level the user chose.
+			else if (pi.getThinkingLevel() !== thinkingNow) pi.setThinkingLevel(thinkingNow as any);
+		});
 	}
 
 	/** Gate for one regex match: may this token span be rewritten at all? */
@@ -743,16 +857,29 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 	// Pi draws a delivered prompt right after these handlers. A split prompt gets
 	// its rows first, stored only now that Pi delivers it: a prompt taken back
 	// out of the queue (Alt+Up) leaves no rows.
-	pi.on("message_start", async (event) => {
-		if (!splitPrompts || event.message.role !== "user") return;
+	// A queued /skill: prompt starts here too: its skill becomes active and its
+	// overrides apply, before the request that carries it.
+	pi.on("message_start", async (event, ctx) => {
+		const role = event.message.role;
+		if (role !== "user" && role !== "custom") return;
 		const content = (event.message as { content: string | Array<{ type: string; text?: string }> }).content;
 		const text = typeof content === "string" ? content : content.map((block) => (block.type === "text" ? (block.text ?? "") : "")).join("");
-		const split = parseSplitPrompt(text);
-		if (split) pi.appendEntry(SKILL_ROWS_ENTRY, { skills: split.skills });
+		if (splitPrompts && role === "user") {
+			const split = parseSplitPrompt(text);
+			if (split) pi.appendEntry(SKILL_ROWS_ENTRY, { skills: split.skills });
+		}
+		// Pi can append image hints to a queued prompt's text.
+		const index = queuedInvocations.findIndex((entry) => entry.role === role && (text === entry.text || text.startsWith(entry.text + "\n\n")));
+		if (index < 0) return;
+		const [invocation] = queuedInvocations.splice(index, 1);
+		residency.activeSkill = invocation!.active;
+		await applyInvokedOverrides(invocation!.skills, ctx);
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
 		sessionInitialized = true;
+		idleInvocation = undefined;
+		queuedInvocations = [];
 		loadReferenceSettings(ctx);
 		catalog.connect(() => pi.getCommands());
 		apiContext = ctx;
@@ -784,6 +911,8 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", async () => {
 		sessionInitialized = false;
+		idleInvocation = undefined;
+		queuedInvocations = [];
 		catalog.disconnect();
 		apiContext = undefined;
 		pendingApiSkills = [];
@@ -824,6 +953,8 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 	// index rides inside its own block; with the restore switch, referenced
 	// skills use the shared delivery plan so parents and children travel together.
 	pi.on("input", async (event, ctx) => {
+		// Only the prompt this input starts may apply an idle invocation.
+		idleInvocation = undefined;
 		if (event.source === "extension") return; // don't rewrite extension-injected text
 		// The first message can name a skill that only an extension's resources_discover added.
 		// Residency must see extension skills too before references are expanded against it.
@@ -854,7 +985,23 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		// skill-relative paths resolve against it, as after a read of its
 		// SKILL.md. A prompt that invokes several skills leaves none in use, so
 		// an earlier skill's directory cannot stand in for the ones now invoked.
-		residency.activeSkill = result.skills.length === 1 ? catalog.skills.get(result.skills[0]!.name) : undefined;
+		// A queued prompt changes it only when Pi delivers it (message_start).
+		const invoked = result.skills.flatMap((display) => {
+			const skill = catalog.skills.get(display.name);
+			return skill ? [skill] : [];
+		});
+		const active = result.skills.length === 1 ? catalog.skills.get(result.skills[0]!.name) : undefined;
+		const streaming = Boolean(event.streamingBehavior);
+		if (!streaming) {
+			residency.activeSkill = active;
+			idleInvocation = { skills: invoked, active };
+			// Idle, Pi has no queued prompt left: earlier entries were taken back (Alt+Up).
+			queuedInvocations = [];
+		}
+		const queueUserText = (text: string) => {
+			if (streaming) queuedInvocations.push({ role: "user", text, skills: invoked, active });
+			return text;
+		};
 		if (isOrdinarySingleLeadingSkillCommand(event.text, result.skills)) {
 			// Keep core's layout without letting its expansion bypass the guidance.
 			// Only injected referenced bodies need rows of their own.
@@ -862,7 +1009,7 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 			const injectsBodies =
 				injectReferences && references.expands(parent.name) && hasResolvableReference(parent.content, (name) => catalog.skills.get(name));
 			if (!injectsBodies) {
-				return { action: "transform" as const, text: inlineSkillsIntoText(result.text, result.skills) };
+				return { action: "transform" as const, text: queueUserText(inlineSkillsIntoText(result.text, result.skills)) };
 			}
 		}
 
@@ -884,10 +1031,16 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		const text = split ? splitText : plan.text;
 		const options = event.streamingBehavior ? { deliverAs: event.streamingBehavior } : undefined;
 		for (const skill of messages) {
-			pi.sendMessage(inlineSkillMessage([skill]), options);
+			const message = inlineSkillMessage([skill]);
+			// Separately queued skills (a prompt that starts with a template) start at their own delivery.
+			if (streaming) {
+				const skills = invoked.filter((candidate) => candidate.name === skill.name);
+				queuedInvocations.push({ role: "custom", text: message.content, skills, active });
+			}
+			pi.sendMessage(message, options);
 		}
 
-		return { action: "transform" as const, text };
+		return { action: "transform" as const, text: messages.length === 0 ? queueUserText(text) : text };
 	});
 
 	const discoverPiDocsSkill = registerPiDocsRequestStrip(pi);
@@ -912,6 +1065,10 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		refreshFirstReadIfStale(ctx);
 		if (sessionInitialized) residency.reconcile(ctx);
 		warnUnknownExcludedSkills(ctx);
+		// An idle /skill: prompt's run: its skills' overrides apply before the first request.
+		const invocation = idleInvocation;
+		idleInvocation = undefined;
+		if (invocation) await applyInvokedOverrides(invocation.skills, ctx);
 	});
 
 	pi.on("tool_call", async (event, ctx) => {

@@ -2,7 +2,7 @@ import { exec } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { getAgentDir, parseFrontmatter, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
 	contentText,
 	hasAutoInjectableGlobs,
@@ -188,6 +188,18 @@ export async function decorateOwnedSpan(
 	if (!text.includes(skillContextBlock(skill, workspace))) owned = insertSkillContext(owned, skill, workspace, doc.body);
 	owned = await executeDynamicShell(owned, skill, doc, workspace, loadedByPi, run);
 	return text.slice(0, span.start) + owned + text.slice(span.end);
+}
+
+/**
+ * The model and thinking level a skill requests, for a skill pi loaded only:
+ * the catalog skill with the same real path, with the values from its parsed
+ * file, never from text that a tool printed. Undefined when it requests none.
+ */
+export function catalogSkillOverrides(catalog: SkillCatalog, skill: { filePath: string }): { model?: string; thinking?: string } | undefined {
+	const key = realpathOrResolve(skill.filePath);
+	const loaded = catalog.skillList.find((candidate) => realpathOrResolve(candidate.filePath) === key);
+	const doc = loaded ? skillDocument(loaded.filePath) : undefined;
+	return doc && (doc.model || doc.thinking) ? { model: doc.model, thinking: doc.thinking } : undefined;
 }
 
 /** One injected referenced skill, in the <skill name location> wrapper residency recognizes. */
@@ -519,19 +531,8 @@ export function createSkillDelivery(deps: {
 			const decoratedText = decorateIndex >= 0 ? (textOf(event.content[decorateIndex]!) ?? "") : "";
 			const span = decorateIndex >= 0 ? ownedSpan(skillDoc, decoratedText) : undefined;
 			const ownedText = span ? decoratedText.slice(span.start, span.end) : "";
-			if (bodyBlockIndex >= 0) {
-				modelOverride = doc && (doc.model || doc.thinking) ? { model: doc.model, thinking: doc.thinking } : undefined;
-			} else if (ownedText) {
-				// A partial read: only the frontmatter the skill's own text shows, never the whole file.
-				try {
-					const fm = parseFrontmatter<Record<string, unknown>>(ownedText).frontmatter;
-					const model = typeof fm.model === "string" ? fm.model.trim() : undefined;
-					const thinking = typeof fm.thinking === "string" ? fm.thinking.trim() : undefined;
-					modelOverride = model || thinking ? { model, thinking } : undefined;
-				} catch {
-					modelOverride = undefined;
-				}
-			}
+			// Only a complete load of a skill pi loaded switches the model; a partial read switches nothing.
+			if (bodyBlockIndex >= 0) modelOverride = catalogSkillOverrides(catalog, skill);
 			// References come from this skill's own text: its body when the result
 			// shows it whole anywhere (also inside an escaped string), otherwise the
 			// part its file supplied. Neighboring output, another skill's included, is never a source.
