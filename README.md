@@ -55,7 +55,7 @@ or:
 Read reference/troubleshooting.md before continuing.
 ```
 
-If the relative path does not exist in the workspace, the native `read` and `bash` tools fall back to the skill resource. Existing workspace files and directories take precedence, even when a skill contains the same path. Use `$PI_SKILL_DIR/path` or an absolute skill path to select the bundled resource explicitly. `$PI_SKILL_DIR` is the folder of the active skill. That is the skill that a `/skill:name` prompt invokes, or the skill whose `SKILL.md` the agent read last. After a prompt that invokes several skills, no skill is active until the agent reads a `SKILL.md` file.
+If the relative path does not exist in the workspace, the native `read` and `bash` tools fall back to the skill resource. Existing workspace files and directories take precedence, even when a skill contains the same path. Use `$PI_SKILL_DIR/path` or an absolute skill path to select the bundled resource explicitly. `$PI_SKILL_DIR` is the folder of the active skill. That is the skill that a `/skill:name` prompt invokes, or the skill whose `SKILL.md` the agent read last. A prompt that you send while the agent works changes the active skill only when pi delivers it. After a prompt that invokes several skills, no skill is active until the agent reads a `SKILL.md` file.
 
 Path checks use Pi's workspace directory. They do not interpret directory changes inside shell commands. Custom tools keep their own path semantics.
 
@@ -168,7 +168,7 @@ You can mention multiple skills in one message:
 /skill:visual-explainer What's docs.lakebed.dev about? /skill:firecrawl
 ```
 
-For multi-skill messages, `pi-better-skills` handles the skill expansion itself. Each skill appears as its own `[skill] <name>` row before your prompt. For an idle prompt, the model also gets each skill as a separate message before the cleaned user request. Skill bodies stay separate from the cleaned idle request. Some models may reread these skill files despite already receiving their contents: earlier GPT-6 Astra tests observed this with separate messages. The current fix prioritizes separate rows and a stable conversation prefix; that model behavior has not been remeasured with the restored system guidance. A prompt that you send while the agent works (Enter or Alt+Enter) keeps its skills inside the queued message: Alt+Up returns them to the editor with it, and the model gets them only with it. Its rows appear when Pi delivers it. A prompt with a skill whose text contains its own `</skill>` line keeps Pi's usual display, where only the first skill is a row. Pi's HTML export shows these prompts as plain text with their skill blocks. The extension removes a leading `/skill:name` from the prompt, like vanilla pi. A skill named later in the prompt keeps its bare name in the sentence. A prompt that names only one skill, at its start, keeps Pi's usual layout and gets the same guidance as a file read.
+For multi-skill messages, `pi-better-skills` handles the skill expansion itself. Each skill appears as its own `[skill] <name>` row before your prompt. For an idle prompt, the model also gets each skill as a separate message before the cleaned user request. Skill bodies stay separate from the cleaned idle request. Some models may reread these skill files despite already receiving their contents: earlier GPT-6 Astra tests observed this with separate messages. The current fix prioritizes separate rows and a stable conversation prefix; that model behavior has not been remeasured with the restored system guidance. A prompt that you send while the agent works (Enter or Alt+Enter) keeps its skills inside the queued message: Alt+Up returns them to the editor with it, and the model gets them only with it. Its rows appear when Pi delivers it. A queued prompt that starts with a prompt template (`/tmpl … /skill:name`) is the exception. Pi expands a template only at the start of the text, and it offers extensions no way to expand one, so the skills go into the queue as separate messages before the prompt. In Pi's one-at-a-time queue mode, the model can then get such a skill one turn before the prompt. A prompt with a skill whose text contains its own `</skill>` line keeps Pi's usual display, where only the first skill is a row. Pi's HTML export shows these prompts as plain text with their skill blocks. The extension removes a leading `/skill:name` from the prompt, like vanilla pi. A skill named later in the prompt keeps its bare name in the sentence. A prompt that names only one skill, at its start, keeps Pi's usual layout and gets the same guidance as a file read. A `/skill:name` inside backticks or inside a fenced code block is plain text: the extension leaves it as you wrote it. A period, dash or underscore right after a skill name stays in the text when the name without it names a skill, so `Use /skill:alpha.` invokes `alpha`.
 
 After installing or editing the extension in an existing pi session, reload pi:
 
@@ -252,11 +252,15 @@ thinking: high
 ---
 ```
 
-When the agent loads the skill, `pi-better-skills` switches to that model and thinking level. Both fields are optional. Omit one to leave it unchanged.
+When the agent loads the skill, or when you invoke it with `/skill:name`, `pi-better-skills` switches to that model and thinking level. Both fields are optional. Omit one to leave it unchanged.
 
-Valid thinking levels: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`.
+A `/skill:name` prompt switches before the first request of its run. A prompt that you send while the agent works switches when Pi delivers it, not when you queue it. A prompt that invokes several skills applies them in prompt order, so for each field the last skill wins. Skills that another skill references and skills that `globs` inject switch nothing.
 
-The switch lasts for one user request. After the agent finishes responding, the original model and thinking level are restored. Sequential skill reads within one request stack correctly — restoring walks back through each override.
+Only a skill that pi loaded can switch the model or the thinking level. A `SKILL.md` file that pi did not load, for example one in a project folder, switches nothing. The values come from the skill's file, never from tool output. A partial read switches nothing, unless the extension completes it to the whole skill (see "Skills load whole the first time").
+
+Valid thinking levels: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. If the current model does not support the level, Pi uses the nearest level that the model supports.
+
+The switch lasts for one user request. After the agent finishes responding, the extension restores what it changed. It restores the model only if it switched the model and the model is still the one it switched to. If you pick another model during the request, your choice stays. The same rule applies to the thinking level. A model switch that failed is not undone. Several switches within one request stack, and the restore returns to the values from before the first one.
 
 ### What gets skipped
 
@@ -265,6 +269,7 @@ The switch lasts for one user request. After the agent finishes responding, the 
 | Model doesn't exist in registry | Skipped, no crash |
 | No auth configured for model | Skipped, no crash |
 | Invalid thinking level | Skipped, no crash |
+| Skill that pi did not load | Skipped |
 | Current context exceeds target model's window | Skipped, no crash |
 
 Invalid values produce a UI notification when pi runs interactively. In print or RPC mode they fail silently.
