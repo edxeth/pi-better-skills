@@ -317,10 +317,23 @@ function codeSpans(text: string): Array<[number, number]> {
 	if (open) fences.push([open.start, text.length]);
 	const spans = [...fences];
 	const runs = [...text.matchAll(/`+/g)].filter((run) => !fences.some(([start, end]) => run.index! >= start && run.index! < end));
+	// Each run's index among the runs of its length; cursors only move forward, so this stays linear.
+	const byLength = new Map<number, number[]>();
+	runs.forEach((run, j) => {
+		const same = byLength.get(run[0].length);
+		if (same) same.push(j);
+		else byLength.set(run[0].length, [j]);
+	});
+	const cursors = new Map<number, number>();
 	for (let i = 0; i < runs.length; i++) {
-		const close = runs.findIndex((run, j) => j > i && run[0].length === runs[i]![0].length);
-		if (close < 0) continue; // a lone backtick run is text
-		spans.push([runs[i]!.index!, runs[close]!.index! + runs[close]![0].length]);
+		const length = runs[i]![0].length;
+		const same = byLength.get(length)!;
+		let cursor = cursors.get(length) ?? 0;
+		while (cursor < same.length && same[cursor]! <= i) cursor++;
+		cursors.set(length, cursor);
+		if (cursor >= same.length) continue; // a lone backtick run is text
+		const close = same[cursor]!;
+		spans.push([runs[i]!.index!, runs[close]!.index! + length]);
 		i = close;
 	}
 	return spans;
