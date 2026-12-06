@@ -654,10 +654,20 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 	const sameModel = (left: ModelRef | undefined, right: ModelRef | undefined) =>
 		left !== undefined && right !== undefined && left.provider === right.provider && left.id === right.id;
 
-	/** Record a thinking level this extension caused: set directly, or moved by its model switch. */
+	/**
+	 * Record a thinking level this extension caused: set directly, or moved by its model switch.
+	 * The extension owns the level only while it equals the value it last caused (`before` is
+	 * the level just before this step). A level that differs is the user's: a later model switch
+	 * that leaves it alone does not claim it, and one that moves it restores the user's level.
+	 */
 	function noteThinking(before: string, setDirectly: boolean): void {
 		const now = pi.getThinkingLevel();
-		if (setDirectly || now !== before || thinkingChange) thinkingChange = { original: thinkingChange?.original ?? before, applied: now };
+		const owned = thinkingChange !== undefined && thinkingChange.applied === before;
+		if (!setDirectly && now === before) {
+			if (!owned) thinkingChange = undefined;
+			return;
+		}
+		thinkingChange = { original: owned ? thinkingChange!.original : before, applied: now };
 	}
 
 	/** The model switched to, or undefined when the switch was skipped or failed. */

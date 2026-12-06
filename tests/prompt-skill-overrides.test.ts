@@ -47,7 +47,7 @@ function writeSkill(cwd: string, name: string, fields: string, body: string): vo
 	writeFileSync(join(dirname(path), "notes.txt"), `notes of ${name}\n`);
 }
 
-async function startSession(options: { queueMode?: "one-at-a-time" | "all"; template?: string } = {}): Promise<Harness> {
+async function startSession(options: { queueMode?: "one-at-a-time" | "all"; template?: string; defaultThinkingLevel?: "high" } = {}): Promise<Harness> {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "pbs-prompt-overrides-")));
 	const agentDir = join(root, "agent");
 	const cwd = join(root, "workspace");
@@ -59,6 +59,7 @@ async function startSession(options: { queueMode?: "one-at-a-time" | "all"; temp
 	writeSkill(cwd, "parent-skill", "", "PARENT_BODY: also apply `/skill:child-skill` here.");
 	writeSkill(cwd, "plain-skill", "", "PLAIN_BODY: no overrides.");
 	writeSkill(cwd, "other-skill", "", "OTHER_BODY: no overrides either.");
+	writeSkill(cwd, "model-only", `model: faux/${TARGET}\n`, "MODEL_ONLY_BODY");
 	if (options.template) {
 		mkdirSync(join(cwd, ".pi/prompts"), { recursive: true });
 		writeFileSync(join(cwd, ".pi/prompts/tmpl.md"), options.template);
@@ -101,6 +102,7 @@ async function startSession(options: { queueMode?: "one-at-a-time" | "all"; temp
 		runtime.registerNativeProvider(faux.provider);
 		const queueMode = options.queueMode ?? "one-at-a-time";
 		const settingsManager = SettingsManager.inMemory({
+			...(options.defaultThinkingLevel ? { defaultThinkingLevel: options.defaultThinkingLevel } : {}),
 			compaction: { enabled: false }, retry: { enabled: false }, cacheWarming: "off", steeringMode: queueMode, followUpMode: queueMode,
 		});
 		settingsManager.setProjectTrusted(true);
@@ -323,6 +325,29 @@ describe("a queued prompt that starts with a prompt template", () => {
 			expect(last(h.requests[2]!)).toContain("TEMPLATE_TEXT: do it with alpha-skill");
 			// The skill's model applies from the delivery of its skill message.
 			expect(h.requests.map(({ model }) => model)).toEqual([BASE, TARGET, TARGET]);
+		} finally {
+			h.cleanup();
+		}
+	});
+});
+
+// Review F7, in a real session: a skill sets low, the user selects high, and a queued model-only skill switches to a
+// model whose default level is high. The user's high survives agent_end.
+describe("a user's thinking choice between overrides", () => {
+	it("keeps the user's level when a later model-only skill leaves it unchanged", async () => {
+		const h = await startSession({ defaultThinkingLevel: "high" });
+		try {
+			h.faux.setResponses([() => fauxAssistantMessage([fauxToolCall("hold", {})]), recorded(h, text("ok"))]);
+			const run = h.session.prompt("/skill:beta-skill begin");
+			await h.holding;
+			expect(h.session.thinkingLevel).toBe("low");
+			h.session.setThinkingLevel("high");
+			await h.session.prompt("/skill:model-only continue", { streamingBehavior: "steer" });
+			h.release();
+			await run;
+
+			expect(h.requests.map(({ model, thinking }) => ({ model, thinking }))).toEqual([{ model: TARGET, thinking: "high" }]);
+			expect(settled(h.session)).toEqual({ model: BASE, thinking: "high" });
 		} finally {
 			h.cleanup();
 		}

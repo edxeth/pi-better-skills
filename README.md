@@ -275,7 +275,7 @@ Only a skill that pi loaded can switch the model or the thinking level. A `SKILL
 
 Valid thinking levels: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. If the current model does not support the level, Pi uses the nearest level that the model supports.
 
-The switch lasts for one user request. After the agent finishes responding, the extension restores what it changed. It restores the model only if it switched the model and the model is still the one it switched to. If you pick another model during the request, your choice stays. The same rule applies to the thinking level. A model switch that failed is not undone. Several switches within one request stack, and the restore returns to the values from before the first one.
+The switch lasts for one user request. After the agent finishes responding, the extension restores what it changed. It restores the model only if it switched the model and the model is still the one it switched to. If you pick another model during the request, your choice stays. The same rule applies to the thinking level, also when a later skill in the same request switches only the model. A model switch that failed is not undone. Several switches within one request stack, and the restore returns to the values from before the first one.
 
 ### What gets skipped
 

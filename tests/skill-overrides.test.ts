@@ -29,6 +29,8 @@ type Options = {
 	setModelGate?: () => Promise<void>;
 	/** setModel reports failure and changes nothing. */
 	failSetModel?: boolean;
+	/** The thinking level pi applies when it switches to this model id (its default level). */
+	defaultThinking?: Record<string, string>;
 };
 
 async function setup(files: Record<string, string>, options: Options = {}) {
@@ -71,6 +73,8 @@ async function setup(files: Record<string, string>, options: Options = {}) {
 			calls.push(`model:${model.id}`);
 			if (options.failSetModel) return false;
 			state.model = { provider: model.provider, id: model.id };
+			const level = options.defaultThinking?.[model.id];
+			if (level !== undefined) state.thinking = level;
 			await options.setModelGate?.();
 			return true;
 		},
@@ -119,6 +123,51 @@ describe("thinking levels", () => {
 			expect(p.state.thinking).toBe("max");
 			await p.emit("agent_end", {});
 			expect(p.calls).toEqual(["thinking:max", "thinking:off"]);
+		} finally {
+			p.cleanup();
+		}
+	});
+});
+
+// Review F7: the extension owns the thinking level only while it equals the value the extension last set
+// (or its own model switch produced). A level the user picked in between stays the user's.
+describe("thinking ownership across a later model-only override", () => {
+	const LOW = skillFile("beta", "thinking: low\n");
+	const MODEL_ONLY = skillFile("gamma", "model: zai/glm-target\n");
+	const GAMMA = ".pi/skills/gamma/SKILL.md";
+
+	for (const [label, defaultThinking] of [
+		["leaves the level unchanged", {}],
+		["applies its default level", { "glm-target": "medium" }],
+	] as const) {
+		it("keeps the user's level when a model-only switch " + label, async () => {
+			const p = await setup({ [BETA]: LOW, [GAMMA]: MODEL_ONLY }, { defaultThinking });
+			try {
+				await p.result("read", { path: join(p.root, BETA) }, LOW);
+				expect(p.state.thinking).toBe("low");
+				// The user picks high during the run.
+				p.state.thinking = "high";
+				await p.result("read", { path: join(p.root, GAMMA) }, MODEL_ONLY);
+				expect(p.state.model.id).toBe("glm-target");
+				await p.emit("agent_end", {});
+				expect(p.state.model).toEqual(ORIGINAL);
+				expect(p.state.thinking).toBe("high");
+			} finally {
+				p.cleanup();
+			}
+		});
+	}
+
+	// Control: no user choice in between, so the extension still owns the level its switch moved.
+	it("restores the original level after its own thinking and model switches", async () => {
+		const p = await setup({ [BETA]: LOW, [GAMMA]: MODEL_ONLY }, { defaultThinking: { "glm-target": "medium" } });
+		try {
+			await p.result("read", { path: join(p.root, BETA) }, LOW);
+			await p.result("read", { path: join(p.root, GAMMA) }, MODEL_ONLY);
+			expect(p.state.thinking).toBe("medium");
+			await p.emit("agent_end", {});
+			expect(p.state.model).toEqual(ORIGINAL);
+			expect(p.state.thinking).toBe("off");
 		} finally {
 			p.cleanup();
 		}
