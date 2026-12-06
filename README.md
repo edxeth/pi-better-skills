@@ -337,7 +337,7 @@ A skill injects once while its body is in the conversation. If compaction or tre
 | `docs/**` | Everything under `docs/` | `docs/api/overview.md` |
 | `**/fixtures/**` | Everything under any `fixtures/` dir | `tests/fixtures/data.json` |
 
-Dot files are matched. Bare patterns without a `/` match against the filename, so `*.tsx` works the same as `**/*.tsx`.
+Dot files are matched. Bare patterns without a `/` match against the filename in any directory, so `*.tsx` works the same as `**/*.tsx`. Patterns with a `/` match the path relative to the workspace, so `src/**/*.ts` matches `src/utils/parse.ts` but not `lib/src/parse.ts`. Patterns that start with `**/` match at any depth, also for files outside the workspace.
 
 ### What gets injected
 

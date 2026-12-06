@@ -16,18 +16,63 @@ function skill(name: string, globs?: string[], disableModelInvocation?: boolean)
 }
 
 describe("matchesGlobs", () => {
+	const ws = "/work/space";
+
 	it("matches paths against configured globs", () => {
-		expect(matchesGlobs("src/Button.tsx", ["**/*.tsx"])).toBe(true);
-		expect(matchesGlobs("src/Button.vue", ["**/*.tsx"])).toBe(false);
+		expect(matchesGlobs(join(ws, "src/Button.tsx"), ["**/*.tsx"], ws)).toBe(true);
+		expect(matchesGlobs(join(ws, "src/Button.vue"), ["**/*.tsx"], ws)).toBe(false);
 	});
 
 	it("matches basename patterns and dotfiles", () => {
-		expect(matchesGlobs("any/dir/Dockerfile", ["Dockerfile"])).toBe(true);
-		expect(matchesGlobs("dir/.env", ["**/.env"])).toBe(true);
+		expect(matchesGlobs(join(ws, "any/dir/Dockerfile"), ["Dockerfile"], ws)).toBe(true);
+		expect(matchesGlobs(join(ws, "dir/.env"), ["**/.env"], ws)).toBe(true);
 	});
 
 	it("returns false for an empty glob list", () => {
-		expect(matchesGlobs("src/a.ts", [])).toBe(false);
+		expect(matchesGlobs(join(ws, "src/a.ts"), [], ws)).toBe(false);
+	});
+
+	// README "Supported glob patterns": every row, with its documented example path under the workspace.
+	const README_ROWS: Array<[pattern: string, examples: string[]]> = [
+		["*.tsx", ["src/Button.tsx"]],
+		["**/*.tsx", ["src/components/Button.tsx"]],
+		["src/**/*.ts", ["src/utils/parse.ts"]],
+		["Dockerfile", ["project/Dockerfile"]],
+		["*.{ts,tsx}", ["src/utils.ts", "src/Button.tsx"]],
+		["**/*.css", ["src/styles.css"]],
+		["**/*.test.ts", ["src/Button.test.ts"]],
+		["docs/**", ["docs/api/overview.md"]],
+		["**/fixtures/**", ["tests/fixtures/data.json"]],
+	];
+	for (const [pattern, examples] of README_ROWS) {
+		it(`README row ${pattern} matches its example ${examples.join(", ")}`, () => {
+			for (const example of examples) expect(matchesGlobs(join(ws, example), [pattern], ws)).toBe(true);
+		});
+	}
+
+	// README rule: a pattern with a slash matches the path relative to the workspace.
+	it("anchors a pattern with a slash at the workspace directory", () => {
+		expect(matchesGlobs(join(ws, "lib/src/utils/parse.ts"), ["src/**/*.ts"], ws)).toBe(false);
+		expect(matchesGlobs(join(ws, "lib/docs/a.md"), ["docs/**"], ws)).toBe(false);
+		expect(matchesGlobs("/elsewhere/src/utils/parse.ts", ["src/**/*.ts"], ws)).toBe(false);
+		expect(matchesGlobs(join(ws, "src/utils/parse.js"), ["src/**/*.ts"], ws)).toBe(false);
+	});
+
+	// README rule: a pattern that starts with **/ matches at any depth, also outside the workspace.
+	it("matches a leading **/ pattern at any depth, also for files outside the workspace", () => {
+		expect(matchesGlobs("/elsewhere/tests/fixtures/data.json", ["**/fixtures/**"], ws)).toBe(true);
+		expect(matchesGlobs("/elsewhere/src/Button.tsx", ["**/*.tsx"], ws)).toBe(true);
+		expect(matchesGlobs(join(ws, "tests/data.json"), ["**/fixtures/**"], ws)).toBe(false);
+	});
+
+	// README rule: a pattern without a slash matches the file name in any directory, inside or outside the workspace.
+	it("matches a pattern without a slash against the file name anywhere", () => {
+		expect(matchesGlobs("/elsewhere/deep/Dockerfile", ["Dockerfile"], ws)).toBe(true);
+		expect(matchesGlobs("/elsewhere/deep/Dockerfile.dev", ["Dockerfile"], ws)).toBe(false);
+	});
+
+	it("resolves a relative path against the workspace", () => {
+		expect(matchesGlobs("src/utils/parse.ts", ["src/**/*.ts"], ws)).toBe(true);
 	});
 });
 
@@ -57,8 +102,8 @@ describe("skillDocument glob extraction", () => {
 			);
 			const doc = skillDocument(skillPath);
 			expect(doc?.globs).toEqual(["**/*.{ts,tsx}"]);
-			expect(matchesGlobs("src/components/Button.tsx", doc?.globs ?? [])).toBe(true);
-			expect(matchesGlobs("src/components/Button.vue", doc?.globs ?? [])).toBe(false);
+			expect(matchesGlobs(join(dir, "src/components/Button.tsx"), doc?.globs ?? [], dir)).toBe(true);
+			expect(matchesGlobs(join(dir, "src/components/Button.vue"), doc?.globs ?? [], dir)).toBe(false);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}

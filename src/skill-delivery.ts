@@ -458,7 +458,7 @@ export function createSkillDelivery(deps: {
 			// Session-scoped deduplication: the body stays in the transcript, so
 			// a skill already in context is never injected a second time.
 			if (residency.hasKnown(candidate.name)) continue;
-			if (!candidatePaths.some((path) => matchesGlobs(path, candidate.globs!))) continue;
+			if (!candidatePaths.some((path) => matchesGlobs(path, candidate.globs!, ctx.cwd))) continue;
 			const doc = skillDocument(candidate.filePath);
 			if (!doc) continue; // unreadable skills are skipped without claims
 			prepends.push(
