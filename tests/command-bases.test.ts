@@ -380,6 +380,101 @@ describe("isRewritableToken", () => {
 		expect(allowed("while read l; do a/b; done", "a/b")).toBe(true);
 	});
 
+	// Review F4: the first positional argument of a pattern reader is its pattern or program, not a file,
+	// unless an option gave the pattern; option values that are not files stay data.
+	it("treats a pattern reader's pattern or program operand as data", () => {
+		for (const program of ["grep", "egrep", "fgrep", "rg", "sed", "awk", "jq", "yq"]) {
+			expect(allowed(`${program} a/b notes.txt`, "a/b")).toBe(false);
+			expect(allowed(`${program} pat a/b`, "a/b")).toBe(true);
+		}
+		expect(allowed("grep -n TODO a/b", "a/b")).toBe(true);
+		expect(allowed("sed -n 1,5p a/b", "a/b")).toBe(true);
+		expect(allowed("grep -A 3 a/b notes.txt", "a/b")).toBe(false);
+		expect(allowed("grep -C3 a/b notes.txt", "a/b")).toBe(false);
+		expect(allowed("grep -- a/b notes.txt", "a/b")).toBe(false);
+		// The pattern came from an option: every positional is a file.
+		expect(allowed("rg -e TODO a/b", "a/b")).toBe(true);
+		expect(allowed("grep -e a/b notes.txt", "a/b")).toBe(false);
+		expect(allowed("grep --regexp=a/b notes.txt", "a/b")).toBe(false);
+		expect(allowed("grep --regexp a/b notes.txt", "a/b")).toBe(false);
+		expect(allowed("sed -e s/x/y/ a/b", "a/b")).toBe(true);
+		expect(allowed("sed -ne s/x/y/p a/b", "a/b")).toBe(true);
+		expect(allowed("sed --expression=s/x/y/ a/b", "a/b")).toBe(true);
+		// A pattern or program file given by an option is a file.
+		expect(allowed("grep -f a/b notes.txt", "a/b")).toBe(true);
+		expect(allowed("grep --file=a/b notes.txt", "a/b")).toBe(true);
+		expect(allowed("grep -f pats c/d", "c/d")).toBe(true);
+		expect(allowed("awk -f a/b notes.txt", "a/b")).toBe(true);
+		expect(allowed("awk -f prog c/d", "c/d")).toBe(true);
+		expect(allowed("awk -F : '{print}' a/b", "a/b")).toBe(true);
+		expect(allowed("awk -v x=a/b '{print}' notes", "a/b")).toBe(false);
+		expect(allowed("jq -f a/b data.json", "a/b")).toBe(true);
+		expect(allowed("jq --from-file a/b data.json", "a/b")).toBe(true);
+		expect(allowed("jq -r .a a/b", "a/b")).toBe(true);
+		expect(allowed("jq --arg name a/b .a data.json", "a/b")).toBe(false);
+	});
+
+	// Extra A: an interpreter's script operand is an execute position; the script's arguments are data,
+	// and a program given by an option (or an in-place edit) leaves the whole command alone.
+	it("treats only an interpreter's script operand as a position", () => {
+		expect(allowed("python3 a/b.py c/d.md", "a/b.py")).toBe(true);
+		expect(allowed("python3 a/b.py c/d.md", "c/d.md")).toBe(false);
+		expect(allowed("python3 -u a/b.py", "a/b.py")).toBe(true);
+		expect(allowed("bash -x a/b.sh c/d", "a/b.sh")).toBe(true);
+		expect(allowed("node --require x a/b.js", "a/b.js")).toBe(true);
+		expect(allowed("bun run a/b.ts c/d", "a/b.ts")).toBe(true);
+		expect(allowed("bun run a/b.ts c/d", "c/d")).toBe(false);
+		for (const command of [
+			"python3 -m black a/b",
+			"python3 -c pass a/b",
+			"bash -c a/b",
+			"sh -c x a/b",
+			"node -e x a/b",
+			"node --eval=x a/b",
+			"node -p x a/b",
+			"bun -e x a/b",
+			"deno eval x a/b",
+			"ruby -pi -e s a/b",
+			"ruby -e x a/b",
+			"perl -ne print a/b",
+			"perl -pi -e s/a/b/ a/b",
+			"perl -i.bak -pe s a/b",
+			"php -r x a/b",
+			"awk -i inplace '{print}' a/b",
+			"awk -iinplace '{print}' a/b",
+		]) {
+			expect([command, allowed(command, "a/b")]).toEqual([command, false]);
+		}
+		expect(allowed("php -f a/b.php c/d", "a/b.php")).toBe(true);
+	});
+
+	// Extra B: the value of an option that names an output is never rewritten; reader option values that are files still are.
+	it("never treats an output option's value as a position", () => {
+		for (const command of ["diff --output=a/b x", "diff --output a/b x", "cat -o a/b x", "cat --log-file=a/b x", "cp --target=a/b x y", "cat --out a/b"]) {
+			expect([command, allowed(command, "a/b")]).toEqual([command, false]);
+		}
+		expect(allowed("diff --output=out.txt a/b x", "a/b")).toBe(true);
+		expect(allowed("grep --file=a/b x", "a/b")).toBe(true);
+	});
+
+	// Extra C: a path the command itself creates earlier (an output redirection, an argument of another
+	// program, a copy's destination) is not rewritten where the command later reads it.
+	it("does not treat a path the command created earlier as a position", () => {
+		expect(allowed("echo hi > a/b; cat a/b", "a/b")).toBe(false);
+		expect(allowed("touch a/b; cat a/b", "a/b")).toBe(false);
+		expect(allowed("touch ./a/b && cat a/b", "a/b")).toBe(false);
+		expect(allowed("cp x a/b && bash ./a/b", "./a/b")).toBe(false);
+		expect(allowed("mkdir -p a && printf x > a/b && sh a/b", "a/b")).toBe(false);
+		// A read before the write is still a position, and so is a path another word only mentions as data of a reader.
+		expect(allowed("cat a/b; touch a/b", "a/b")).toBe(false);
+		const command = "cat a/b; touch a/b";
+		expect(isRewritableToken(command, plainWordSpans(command), 4, 7)).toBe(true);
+		expect(allowed("grep a/b notes; cat a/b", "a/b")).toBe(true);
+		// echo and printf only print their arguments: they create nothing.
+		expect(allowed("echo a/b; cat a/b", "a/b")).toBe(true);
+		expect(allowed("printf '%s' a/b; cat a/b", "a/b")).toBe(true);
+	});
+
 	it("rejects quoted, partly quoted, escaped, and fragment tokens", () => {
 		expect(allowed('echo "a/b"', "a/b")).toBe(false);
 		expect(allowed("echo 'p'a/b", "a/b")).toBe(false);

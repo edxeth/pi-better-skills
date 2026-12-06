@@ -1001,12 +1001,185 @@ export function plainWordSpans(command: string): PlainSpan[] {
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*\+?=/;
 /** Reserved words that start a compound command: the next word is a command word. */
 const RESERVED = new Set(["if", "then", "elif", "else", "do", "while", "until", "!", "{"]);
-/** Programs whose arguments name files they read or run. */
+/** Programs whose arguments name files they read or run (PATTERN_READERS and INTERPRETERS have their own rules). */
 const READERS = new Set([
-	"cat", "head", "tail", "less", "more", "bat", "nl", "wc", "file", "stat", "ls", "sed", "awk", "grep", "egrep", "fgrep",
-	"rg", "jq", "yq", "diff", "cmp", "source", ".", "bash", "sh", "zsh", "python", "python3", "node", "bun", "deno",
-	"ruby", "perl", "php",
+	"cat", "head", "tail", "less", "more", "bat", "nl", "wc", "file", "stat", "ls", "diff", "cmp", "source", ".",
 ]);
+/**
+ * Readers whose first positional argument is a pattern or program (data), unless an option
+ * gave it (`pattern`). `values`: options that take a separate value (data unless in `files`);
+ * `files`: options whose value is a file the program reads; `pairs`: options that take two
+ * values; `dataAfter`: options after which every positional is data (jq --args).
+ */
+type PatternReader = { pattern: string[]; values: string[]; files: string[]; pairs?: string[]; dataAfter?: string[] };
+const GREP: PatternReader = {
+	pattern: ["-e", "-f", "--regexp", "--file"],
+	values: ["-e", "-f", "-m", "-A", "-B", "-C", "-d", "-D", "--regexp", "--file", "--max-count", "--after-context", "--before-context", "--context", "--label"],
+	files: ["-f", "--file"],
+};
+const PATTERN_READERS: Record<string, PatternReader> = {
+	grep: GREP,
+	egrep: GREP,
+	fgrep: GREP,
+	rg: {
+		...GREP,
+		values: [...GREP.values, "-g", "-t", "-T", "-j", "-M", "-r", "--glob", "--iglob", "--type", "--type-not", "--threads", "--max-columns", "--replace", "--type-add"],
+	},
+	sed: { pattern: ["-e", "-f", "--expression", "--file"], values: ["-e", "-f", "-l", "--expression", "--file", "--line-length"], files: ["-f", "--file"] },
+	awk: { pattern: ["-f", "--file"], values: ["-f", "-v", "-F", "--file", "--assign", "--field-separator"], files: ["-f", "--file"] },
+	jq: {
+		pattern: ["-f", "--from-file"],
+		values: ["-f", "-L", "--from-file", "--indent"],
+		files: ["-f", "--from-file"],
+		pairs: ["--arg", "--argjson", "--slurpfile", "--rawfile"],
+		dataAfter: ["--args", "--jsonargs"],
+	},
+	yq: { pattern: ["--from-file"], values: ["-I", "-p", "-o", "--indent", "--input-format", "--output-format", "--from-file"], files: ["--from-file"] },
+};
+/**
+ * Interpreters: only the script operand (the first positional) is an execute position; the
+ * script's arguments are data. `program`: options that supply the program (or an in-place
+ * edit, or stdin) instead of a script, after which nothing in the command is a position;
+ * `values`: options that take a separate value; `script`: options whose value is the script;
+ * `subcommands`: a leading positional after which the next positional is the script; `noScript`:
+ * leading positionals that run no script file.
+ */
+type Interpreter = { program: string[]; values: string[]; script?: string[]; subcommands?: string[]; noScript?: string[] };
+const SHELL: Interpreter = { program: ["-c", "-s"], values: ["-o", "-O", "+o", "+O"] };
+const INTERPRETERS: Record<string, Interpreter> = {
+	bash: SHELL,
+	sh: SHELL,
+	zsh: SHELL,
+	python: { program: ["-c", "-m"], values: ["-W", "-X", "-c", "-m"] },
+	python3: { program: ["-c", "-m"], values: ["-W", "-X", "-c", "-m"] },
+	node: { program: ["-e", "-p", "--eval", "--print"], values: ["-r", "--require", "--import", "--loader", "-C", "--conditions", "--env-file"] },
+	bun: { program: ["-e", "-p", "--eval", "--print"], values: ["-r", "--preload", "--cwd", "--env-file", "--config", "-c"], subcommands: ["run"], noScript: ["x", "test", "install", "add", "remove", "build", "eval"] },
+	deno: { program: ["--eval"], values: ["--config", "-c", "--import-map", "-L", "--log-level"], subcommands: ["run"], noScript: ["eval", "repl", "test", "fmt", "lint", "task", "install", "compile"] },
+	ruby: { program: ["-e", "-n", "-p", "-i"], values: ["-I", "-r", "-C", "-E", "-e"] },
+	perl: { program: ["-e", "-E", "-n", "-p", "-i"], values: ["-I", "-M", "-m", "-e", "-E"] },
+	php: { program: ["-r", "-B", "-R", "-F", "-E"], values: ["-c", "-d", "-z", "-r", "-B", "-R", "-F", "-E", "-f"], script: ["-f"] },
+};
+/** Builtins that only print or test their arguments: they create no file, so their arguments are not created paths. */
+const PRINTERS = new Set(["echo", "printf", "test", "[", ":", "true", "false"]);
+/** Options whose value names an output: never a position, in either form (`--output=PATH`, `-o PATH`). */
+const OUTPUT_OPTIONS = new Set(["o", "out", "output", "outfile", "output-file", "log", "log-file", "save", "write", "dest", "destination", "target"]);
+
+/** A short option cluster (`-ne`, `-C3`): each flag, and the attached value of a value-taking one. */
+function shortCluster(word: string, values: readonly string[]): { flags: string[]; valueOption?: string; attached: boolean } {
+	const flags: string[] = [];
+	for (let index = 1; index < word.length; index++) {
+		const flag = "-" + word[index];
+		flags.push(flag);
+		if (values.includes(flag)) return { flags, valueOption: flag, attached: index + 1 < word.length };
+	}
+	return { flags, attached: false };
+}
+
+/**
+ * Positions among the arguments of a pattern reader: the first positional is the pattern
+ * unless an option gave one; file-valued option values and the remaining positionals are files.
+ */
+function patternReaderPositions(spec: PatternReader, args: ReadonlyArray<{ text: string; word: Word }>, positions: Set<Word>): void {
+	let patternGiven = false;
+	let optionsEnded = false;
+	let dataOnly = false;
+	const files: Word[] = [];
+	const operands: Word[] = [];
+	for (let index = 0; index < args.length; index++) {
+		const { text, word } = args[index]!;
+		if (!optionsEnded && text === "--") {
+			optionsEnded = true;
+			continue;
+		}
+		if (!optionsEnded && text.startsWith("-") && text.length > 1) {
+			let option: string;
+			let attached: boolean;
+			if (text.startsWith("--")) {
+				option = text.split("=")[0]!;
+				attached = text.includes("=");
+			} else {
+				const cluster = shortCluster(text, spec.values);
+				if (cluster.flags.some((flag) => spec.pattern.includes(flag))) patternGiven = true;
+				option = cluster.valueOption ?? "";
+				attached = cluster.attached;
+			}
+			if (spec.pattern.includes(option)) patternGiven = true;
+			if (spec.dataAfter?.includes(option)) dataOnly = true;
+			if (spec.pairs?.includes(option)) {
+				index += 2;
+				continue;
+			}
+			if (!spec.values.includes(option)) continue;
+			if (attached) {
+				// `--file=x` keeps its word; an attached short value (`-fx`) is no plain path token.
+				if (spec.files.includes(option) && text.startsWith("--")) files.push(word);
+				continue;
+			}
+			const value = args[index + 1];
+			if (value && spec.files.includes(option)) files.push(value.word);
+			index++;
+			continue;
+		}
+		operands.push(word);
+		if (dataOnly && operands.length > 1) operands.pop();
+	}
+	for (const word of files) positions.add(word);
+	for (const word of patternGiven ? operands : operands.slice(1)) positions.add(word);
+}
+
+/**
+ * Positions among the arguments of an interpreter: its script operand only. A program given
+ * by an option (or an in-place edit) leaves the command without positions.
+ */
+function interpreterPositions(spec: Interpreter, args: ReadonlyArray<{ text: string; word: Word }>, positions: Set<Word>): void {
+	let subcommandSeen = false;
+	for (let index = 0; index < args.length; index++) {
+		const { text, word } = args[index]!;
+		if (text === "--") {
+			const next = args[index + 1];
+			if (next) positions.add(next.word);
+			return;
+		}
+		if ((text.startsWith("-") || text.startsWith("+")) && text.length > 1) {
+			let option: string;
+			let attached: boolean;
+			let programGiven: boolean;
+			if (text.startsWith("--")) {
+				option = text.split("=")[0]!;
+				attached = text.includes("=");
+				programGiven = spec.program.includes(option);
+			} else {
+				const cluster = shortCluster(text, spec.values);
+				programGiven = cluster.flags.some((flag) => spec.program.includes(flag)) || spec.program.includes(text.slice(0, 2));
+				option = cluster.valueOption ?? "";
+				attached = cluster.attached;
+			}
+			if (programGiven) return;
+			if (!spec.values.includes(option)) continue;
+			if (!attached) {
+				const value = args[index + 1];
+				if (value && spec.script?.includes(option)) positions.add(value.word);
+				if (spec.script?.includes(option)) return;
+				index++;
+			}
+			continue;
+		}
+		if (!subcommandSeen && spec.noScript?.includes(text)) return;
+		if (!subcommandSeen && spec.subcommands?.includes(text)) {
+			subcommandSeen = true;
+			continue;
+		}
+		positions.add(word);
+		return;
+	}
+}
+
+/** Whether an option word names an output (OUTPUT_OPTIONS), and whether its value is attached (`--output=x`). */
+function outputOption(text: string): { attached: boolean } | undefined {
+	if (!text.startsWith("-") || text.length < 2) return undefined;
+	const name = text.replace(/^--?/, "").split("=")[0]!;
+	return OUTPUT_OPTIONS.has(name) ? { attached: text.includes("=") } : undefined;
+}
 /** Programs that read every argument except the last (the destination). */
 const COPIERS = new Set(["cp", "install", "rsync"]);
 /**
@@ -1030,10 +1203,14 @@ const WRAPPERS: Record<string, Wrapper> = {
 /**
  * The words in a read or execute position: a simple command's command word
  * (after leading assignments, reserved words, and the WRAPPERS), every
- * argument of a READERS program (none for `sed -i` or `perl -i`), every
- * argument but the last of a COPIERS program, and `<file` targets. Output
- * redirection targets, here-string operands, and the arguments of any other
- * program are not positions.
+ * argument of a READERS program, the file operands of a PATTERN_READERS
+ * program (none for an in-place edit), the script operand of an INTERPRETERS
+ * program, every argument but the last of a COPIERS program, and `<file`
+ * targets. Output redirection targets, here-string operands, the values of
+ * output options (OUTPUT_OPTIONS), and the arguments of any other program
+ * are not positions. A path the command creates before it reads it (an
+ * output redirection target, an argument of another program, a copy's
+ * destination, earlier in the text) is not a position at the later read.
  *
  * A simple command is the word run between list, pipeline, and newline
  * operators, `(`/`)`, and substitution bounds; reserved words other than
@@ -1042,9 +1219,12 @@ const WRAPPERS: Record<string, Wrapper> = {
  */
 function readOrExecWords(command: string, words: Array<{ start: number; end: number; word: Word }>): Set<Word> {
 	const positions = new Set<Word>();
+	// Words that may create the file they name, with their offsets (extra C).
+	const created: Array<{ text: string; start: number }> = [];
 	const byCommand = new Map<number, Array<{ text: string; word: Word; start: number }>>();
 	for (const { start, end, word } of words) {
 		if (word.redirect === "in") positions.add(word);
+		if (word.redirect === "out") created.push({ text: command.slice(start, end), start });
 		if (word.redirect !== null || word.fd) continue;
 		const argv = byCommand.get(word.cmd) ?? [];
 		argv.push({ text: command.slice(start, end), word, start });
@@ -1085,14 +1265,40 @@ function readOrExecWords(command: string, words: Array<{ start: number; end: num
 		if (stopped || k >= argv.length) continue;
 		positions.add(argv[k].word);
 		const program = argv[k].text.slice(argv[k].text.lastIndexOf("/") + 1);
-		const args = argv.slice(k + 1);
-		if (READERS.has(program)) {
-			const inPlace = (program === "sed" || program === "perl") &&
-				args.some(({ text }) => /^-[A-Za-z]*i/.test(text) || text.startsWith("--in-place"));
-			if (!inPlace) for (const arg of args) positions.add(arg.word);
+		// Output option values are never positions (extra B).
+		const args: typeof argv = [];
+		for (let index = k + 1; index < argv.length; index++) {
+			const output = outputOption(argv[index]!.text);
+			if (output) {
+				if (!output.attached) index++;
+				continue;
+			}
+			args.push(argv[index]!);
+		}
+		const pattern = PATTERN_READERS[program];
+		const interpreter = INTERPRETERS[program];
+		if (pattern) {
+			const inPlace = (program === "sed" && args.some(({ text }) => /^-[A-Za-z]*i/.test(text) || text.startsWith("--in-place"))) ||
+				(program === "awk" && args.some(({ text }, index) => /^-i(?:inplace)?$/.test(text) && (text === "-iinplace" || args[index + 1]?.text === "inplace")));
+			if (!inPlace) patternReaderPositions(pattern, args, positions);
+		} else if (interpreter) {
+			interpreterPositions(interpreter, args, positions);
+		} else if (READERS.has(program)) {
+			for (const arg of args) positions.add(arg.word);
 		} else if (COPIERS.has(program)) {
 			for (const arg of args.slice(0, -1)) positions.add(arg.word);
+			const destination = args.at(-1);
+			if (destination) created.push(destination);
+		} else if (!PRINTERS.has(program)) {
+			for (const arg of argv.slice(k + 1)) created.push(arg);
 		}
+	}
+	// Extra C: a later occurrence of a path the command may have created is not rewritten.
+	const pathOf = (text: string) => text.slice(text.lastIndexOf("=") + 1).replace(/^\.\//, "");
+	for (const { start, end, word } of words) {
+		if (!positions.has(word)) continue;
+		const path = pathOf(command.slice(start, end));
+		if (created.some((earlier) => earlier.start < start && pathOf(earlier.text) === path)) positions.delete(word);
 	}
 	return positions;
 }

@@ -197,6 +197,25 @@ describe("bash guard lets correct or doubtful commands run", () => {
 		["here-string operand", "cat <<< references/guide.md"],
 		["sibling assignment", "X=../fixture/references/guide.md"],
 		["sibling option value of printf", "printf '%s' --path=../fixture/references/guide.md"],
+		// Review F4: a reader's pattern operand is data, not a file.
+		["grep pattern operand", "grep references/guide.md notes.md"],
+		["rg pattern operand", "rg -n references/guide.md notes.md"],
+		["sed script operand", "sed references/guide.md notes.md"],
+		["grep pattern after a value option", "grep -m 1 references/guide.md notes.md"],
+		// Extra A: an interpreter's arguments after the script, or any program given by an option.
+		["ruby in-place one-liner", "ruby -pi -e 's/a/b/' references/guide.md"],
+		["python module run", "python3 -m black scripts/tool.py"],
+		["python -c", "python3 -c 'import sys' scripts/tool.py"],
+		["perl one-liner", "perl -ne print references/guide.md"],
+		["node eval", "node -e 'console.log(1)' scripts/run.sh"],
+		["awk in place", "awk -i inplace '{print}' references/guide.md"],
+		// Extra B: output option values.
+		["output option value", "diff --output=references/guide.md notes.md notes.md"],
+		["separate output option value", "cat --output references/guide.md notes.md"],
+		// Extra C: a path the command creates before it reads it.
+		["create then read with a redirection", "echo hi > references/guide.md; cat references/guide.md"],
+		["touch then read", "touch scripts/run.sh; cat scripts/run.sh"],
+		["copy then run", "cp notes.md scripts/run.sh && sh ./scripts/run.sh"],
 	])("lets %s run", async (_name, command) => {
 		expect(await decide(command.replaceAll("SKILL", skillDir))).toEqual({ blocked: false });
 	});
@@ -228,6 +247,15 @@ describe("bash guard still blocks strong evidence", () => {
 		["after then", "if true; then scripts/run.sh; fi", "scripts/run.sh"],
 		["reader after 2>&1", "cat references/guide.md 2>&1 | head", "references/guide.md"],
 		["sibling reference", "cat ../fixture/references/guide.md", "../fixture/references/guide.md"],
+		// Review F4: the file operand of a pattern reader still blocks.
+		["grep -n file operand", "grep -n TODO references/guide.md", "references/guide.md"],
+		["rg -e file operand", "rg -e TODO references/guide.md", "references/guide.md"],
+		["grep pattern file", "grep -f references/guide.md notes.md", "references/guide.md"],
+		// The main pass never rewrote an inline option value; the sibling pass still does.
+		["grep --file sibling value", "grep --file=../fixture/references/guide.md notes.md", "../fixture/references/guide.md"],
+		// Extra A: the script operand still blocks; its arguments stay as written.
+		["interpreter with script arguments", "python3 scripts/tool.py out/report.md", "scripts/tool.py"],
+		["read before a later create", "cat references/guide.md; touch references/guide.md", "references/guide.md"],
 	])("blocks %s", async (_name, command, token) => {
 		const resolved = token.startsWith("../fixture/") ? S(token.slice("../fixture/".length)) : S(token.replace(/^\.\//, ""));
 		const expected = command.replace(token, resolved);
