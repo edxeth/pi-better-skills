@@ -1,6 +1,6 @@
 import { type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { isAbsolute, relative, resolve } from "node:path";
 import {
 	contentText,
 	normalizeSkillText,
@@ -10,9 +10,10 @@ import {
 	type SkillCatalog,
 	type SkillDocument,
 	type SkillRecord,
+	withoutComments,
 } from "./skill-catalog";
 import { skillContextBlock } from "./skill-delivery";
-import { outputViews, skillLoadEvidence } from "./skill-load-evidence";
+import { outputViews, showsFileLine, skillLoadEvidence } from "./skill-load-evidence";
 import { createDeliveredBodyMatcher } from "./skill-residency";
 
 /**
@@ -171,6 +172,14 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 	let matcher: { skills: SkillCatalog["skills"]; match: ReturnType<typeof createDeliveredBodyMatcher> } | undefined;
 	/** First reads whose result has not arrived yet, by tool call id. */
 	let inFlight = new Map<string, SkillRecord>();
+	/** Reads that kept their range only because another first read of the file was in flight, by tool call id. */
+	let waiting = new Map<string, SkillRecord>();
+	/**
+	 * Keys each result of this turn added to `loaded`, by tool call id. A later
+	 * extension can still replace the result before it persists, so at turn
+	 * end (`settle`) each key stays only if the persisted result still shows it.
+	 */
+	let unconfirmed = new Map<string, Set<string>>();
 	/**
 	 * The catalog gained or lost skills since `loaded` was last derived from the
 	 * branch. History names loads by catalog skill, and extension skills join
@@ -219,17 +228,6 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 		deliveryTail = branch.at(-1)?.id;
 	}
 
-	/**
-	 * The SKILL.md a successful result loaded, and whether the result already
-	 * holds all of it. Any `read` of the file counts, even a ranged one. Any
-	 * other tool counts when its output shows a run of consecutive file lines
-	 * (skill-load-evidence.ts), so a grep hit or a stat that names the file is
-	 * not a load. Candidates are the catalog plus a SKILL.md the input names,
-	 * which covers files outside the catalog. When no input of the call
-	 * names a skill file, a run counts only when it is the longer run or the
-	 * output holds the whole body. The strongest run that counts wins; a tie
-	 * (identical text in two skills) names no skill.
-	 */
 	/** Every string in a tool input, however deep it sits. */
 	function stringsIn(value: unknown, found: string[] = []): string[] {
 		if (typeof value === "string") found.push(value);
@@ -238,6 +236,25 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 		return found;
 	}
 
+	/**
+	 * The SKILL.md a successful result loaded, and whether the result already
+	 * holds all of it. A `read` of the file counts while its output shows a
+	 * line of the file (a result another extension replaced does not), even a
+	 * ranged one. Any other tool counts when its output shows a run of
+	 * consecutive file lines (skill-load-evidence.ts), so a grep hit or a stat
+	 * that names the file is not a load. Candidates are the catalog plus a
+	 * SKILL.md the input names, which covers files outside the catalog.
+	 *
+	 * Two tiers of evidence, per skill. Tier A, the call (or a call its script
+	 * made) names this skill: its SKILL.md path, or its folder in any path
+	 * form: any strong run or the whole body counts. Tier B, the call does not
+	 * name it (the text SKILL.md, another skill's path, or a path in a comment
+	 * do not name it): only the whole body, or a long run that starts at the
+	 * file's own start (its first line or the body's first line), counts. A
+	 * skill's template copied into another file shares lines from the middle
+	 * of the skill, never its start. The longest run that counts wins; a run
+	 * of another skill as long as it (identical text in two skills) names no skill.
+	 */
 	function loadedSkill(
 		toolName: string,
 		input: Record<string, unknown>,
@@ -247,32 +264,42 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 	): { skill?: SkillRecord; complete: boolean; completeSkills: SkillRecord[]; escaped: SkillRecord[] } | undefined {
 		if (toolName === "read") {
 			const skill = readTarget(input, cwd);
-			return skill ? { skill, complete: false, completeSkills: [], escaped: [] } : undefined;
+			if (!skill) return undefined;
+			const doc = skillDocument(skill.filePath);
+			if (doc && !showsFileLine(doc, outputViews(text))) return undefined;
+			return { skill, complete: false, completeSkills: [], escaped: [] };
 		}
 		if (toolName === "edit" || toolName === "write") return undefined;
 
+		// By real path: a SKILL.md named through a symlinked folder is the catalog's skill, not a second candidate.
 		const candidates = new Map<string, SkillRecord>();
-		for (const skill of catalog.skills.values()) candidates.set(skill.filePath, skill);
+		for (const skill of catalog.skills.values()) candidates.set(keyOf(skill), skill);
 		// Calls a codemode script made can name a SKILL.md the script's own input does not.
-		const namedFiles = new Set<string>();
+		const namedKeys = new Set<string>();
 		for (const value of [input ?? {}, ...related].flatMap((values) => Object.values(values))) {
 			if (typeof value !== "string") continue;
 			for (const named of catalog.findSkillsReferencedByCommand(value, cwd)) {
-				namedFiles.add(named.filePath);
-				if (!candidates.has(named.filePath)) candidates.set(named.filePath, named);
+				const key = keyOf(named);
+				namedKeys.add(key);
+				if (!candidates.has(key)) candidates.set(key, named);
 			}
 		}
 
-		// Some input string, at any depth, of the call or of a call its script made holds "SKILL.md": a plain path,
-		// a path in a shell variable or behind a variable prefix, a symlink. Without one, only the output shows a skill.
-		const inputStrings = stringsIn([input ?? {}, ...related]);
-		const namesSkillFile = inputStrings.some((value) => value.includes("SKILL.md"));
-		// A call names a skill when an input names its SKILL.md, or its directory in any path form (a glob, a computed file name).
+		// Every input string, at any depth, of the call or of a call its script made, without its comments.
+		const inputStrings = stringsIn([input ?? {}, ...related]).map(withoutComments);
+		// A call names a skill when an input names its SKILL.md, or its folder in any path form (a glob, a computed
+		// file name, a shell variable), absolute or relative to the workspace.
+		const folderForms = (skill: SkillRecord) => {
+			const inWorkspace = relative(cwd, skill.baseDir);
+			return inWorkspace && !inWorkspace.startsWith("..") && !isAbsolute(inWorkspace) ? [skill.baseDir, inWorkspace] : [skill.baseDir];
+		};
 		const namesSkill = (skill: SkillRecord) =>
-			namedFiles.has(skill.filePath) || inputStrings.some((value) => value.includes(skill.baseDir + "/") || value.endsWith(skill.baseDir));
+			namedKeys.has(keyOf(skill)) ||
+			folderForms(skill).some((folder) => inputStrings.some((value) => value.includes(folder + "/") || value.endsWith(folder)));
 		const views = outputViews(text);
 		let best: { skill: SkillRecord; complete: boolean; lines: number } | undefined;
-		let tied = false;
+		// The run length of every skill the output shows, counted or not: an equal run of another skill is a tie.
+		const runs: Array<{ skill: SkillRecord; lines: number }> = [];
 		// A script can print several SKILL.md files: each one shown whole is a load of its own.
 		const shownWhole: Array<{ skill: SkillRecord; withFrontmatter: boolean }> = [];
 		// Skills the output shows only inside escaped strings: delivery must not edit those blocks.
@@ -281,23 +308,22 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 			const doc = skillDocument(skill.filePath);
 			const evidence = doc ? skillLoadEvidence(doc, views) : undefined;
 			if (!doc || !evidence) continue;
+			const named = namesSkill(skill);
 			// A whole body shorter than a strong run is a load only when the call names this skill or the output shows its frontmatter.
-			if (!evidence.strong && !namesSkill(skill) && !evidence.withFrontmatter) continue;
+			if (!evidence.strong && !named && !evidence.withFrontmatter) continue;
 			const plainWhole = resultConfirmsFullSkillBody(text, doc.body);
 			const complete = evidence.complete || plainWhole;
 			if (complete) shownWhole.push({ skill, withFrontmatter: evidence.withFrontmatter });
 			// Plainness rests on the printed lines, not on a whitespace-normalized match, which a
 			// one-line body inside a JSON string also passes.
 			if (!evidence.plain) escaped.push(skill);
-			// A few lines of common Markdown match many files, so output alone needs the longer run or the whole body.
-			if (!namesSkillFile && !complete && !evidence.long) continue;
-			if (best && evidence.lines === best.lines) tied = true;
-			if (!best || evidence.lines > best.lines) {
-				best = { skill, complete, lines: evidence.lines };
-				tied = false;
-			}
+			runs.push({ skill, lines: evidence.lines });
+			// Tier B: a few lines of common Markdown, or a template the skill holds, match many files.
+			if (!named && !complete && !evidence.head) continue;
+			if (!best || evidence.lines > best.lines) best = { skill, complete, lines: evidence.lines };
 		}
 		const completeSkills = unambiguous(shownWhole);
+		const tied = best !== undefined && runs.some(({ skill, lines }) => skill !== best!.skill && lines === best!.lines);
 		if (best && !tied) return { skill: best.skill, complete: best.complete, completeSkills, escaped };
 		// A tie names no single skill, but every skill shown whole is still a load.
 		return completeSkills.length > 0 ? { complete: false, completeSkills, escaped } : undefined;
@@ -335,13 +361,16 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 	 * the file is invisible to delivery.
 	 */
 	function completeBodyBlock(skill: SkillRecord, doc: SkillDocument, cwd: string): string {
-		const hasFrontmatter = FRONTMATTER.test(doc.raw);
+		const frontmatter = FRONTMATTER.exec(doc.raw);
 		// 1-based file line of the body's first line, so line-based edits made
-		// from this copy can be mapped back to the file.
-		const bodyLine = doc.raw.slice(0, doc.raw.indexOf(doc.body)).split("\n").length;
+		// from this copy can be mapped back to the file. Counted from the
+		// frontmatter's end: the parsed body has LF line ends, a CRLF file does not.
+		const afterFrontmatter = frontmatter ? doc.raw.slice(frontmatter[0].length) : "";
+		const leadingBlank = afterFrontmatter.length - afterFrontmatter.trimStart().length;
+		const bodyLine = doc.raw.slice(0, (frontmatter?.[0].length ?? 0) + leadingBlank).split("\n").length;
 		return [
 			`<skill name="${skill.name}" location="${skill.filePath}">`,
-			firstLoadNote(hasFrontmatter ? bodyLine : undefined),
+			firstLoadNote(frontmatter ? bodyLine : undefined),
 			"",
 			skillContextBlock(skill, cwd),
 			"",
@@ -366,25 +395,60 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 	function loadedOnBranch(ctx: ExtensionContext): Set<string> {
 		const branch = ctx.sessionManager.getBranch();
 		const found = new Set<string>();
-		for (const { result, input } of toolResultsSinceCompaction(branch)) {
-			if (result.isError) continue;
-			const nested = recordedNestedCalls(result);
-			const load = loadedSkill(result.toolName, input, contentText(result.content), ctx.cwd, nested.calls.map((call) => call.input));
-			if (!load) continue;
-			// As live: a call that names several SKILL.md files loaded only the skills it showed whole.
-			// A record that lost call arguments may hide a name, so it counts the same way.
-			const severalNamed = !nested.complete || namesSeveralSkills(result.toolName, input, nested.calls, ctx.cwd);
-			if (load.skill && (load.complete || !severalNamed)) found.add(keyOf(load.skill));
-			for (const skill of load.completeSkills) found.add(keyOf(skill));
-		}
+		for (const { result, input } of toolResultsSinceCompaction(branch)) for (const key of keysLoadedBy(result, input, ctx.cwd)) found.add(key);
 		for (const entry of branch.slice(epochStart(branch))) for (const key of deliveredKeys(entry)) found.add(key);
 		deliveryTail = branch.at(-1)?.id;
 		return found;
 	}
 
+	/** Keys of the skills one persisted tool result loaded, by the rules of the live decision. */
+	function keysLoadedBy(result: ToolResultMessage, input: Record<string, unknown>, cwd: string): string[] {
+		if (result.isError) return [];
+		const nested = recordedNestedCalls(result);
+		const load = loadedSkill(result.toolName, input, contentText(result.content), cwd, nested.calls.map((call) => call.input));
+		if (!load) return [];
+		// As live: a call that names several SKILL.md files loaded only the skills it showed whole.
+		// A record that lost call arguments may hide a name, so it counts the same way.
+		const severalNamed = !nested.complete || namesSeveralSkills(result.toolName, input, nested.calls, cwd);
+		const keys = load.completeSkills.map(keyOf);
+		if (load.skill && (load.complete || !severalNamed)) keys.push(keyOf(load.skill));
+		return keys;
+	}
+
+	/** Count a load of this result, and remember it until the persisted result confirms it. */
+	function markLoaded(toolCallId: string, key: string): void {
+		if (loaded.has(key)) return;
+		loaded.add(key);
+		const keys = unconfirmed.get(toolCallId);
+		if (keys) keys.add(key);
+		else unconfirmed.set(toolCallId, new Set([key]));
+	}
+
+	/**
+	 * Results are persisted by turn end. A load counts only if the persisted
+	 * result still shows it: a later extension can have replaced the result
+	 * (a redaction), and then the next load is the first again. Only the
+	 * results of this turn that added a load are evaluated again.
+	 */
+	function confirmLoads(ctx: ExtensionContext): void {
+		if (unconfirmed.size === 0) return;
+		const pending = unconfirmed;
+		unconfirmed = new Map();
+		const shown = new Map<string, string[]>();
+		for (const { result, input } of toolResultsSinceCompaction(ctx.sessionManager.getBranch())) {
+			if (pending.has(result.toolCallId)) shown.set(result.toolCallId, keysLoadedBy(result, input, ctx.cwd));
+		}
+		for (const [toolCallId, keys] of pending) {
+			const persisted = shown.get(toolCallId) ?? [];
+			for (const key of keys) if (!persisted.includes(key)) loaded.delete(key);
+		}
+	}
+
 	/** Reset for a new session, compaction, or tree navigation: history comes from the branch alone and pending first reads are dropped. */
 	function rebuild(ctx: ExtensionContext): void {
 		inFlight = new Map();
+		waiting = new Map();
+		unconfirmed = new Map();
 		loaded = loadedOnBranch(ctx);
 		stale = false;
 	}
@@ -412,7 +476,11 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 		const skill = readTarget(event.input, ctx.cwd);
 		if (!skill) return;
 		syncDeliveries(ctx);
-		if (seen(keyOf(skill))) return;
+		if (loaded.has(keyOf(skill))) return;
+		if (seen(keyOf(skill))) {
+			waiting.set(event.toolCallId, skill);
+			return;
+		}
 		inFlight.set(event.toolCallId, skill);
 		delete event.input.offset;
 		delete event.input.limit;
@@ -427,12 +495,17 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 	 * loaded and a later read still completes it.
 	 */
 	function completeResult(event: ToolResultEvent, ctx: ExtensionContext, related: readonly NestedCall[] = [], severalNamed = false): LoadOutcome {
-		const firstRead = inFlight.get(event.toolCallId);
+		const reserved = inFlight.get(event.toolCallId);
+		const waited = waiting.get(event.toolCallId);
 		inFlight.delete(event.toolCallId);
+		waiting.delete(event.toolCallId);
 		if (event.isError) return {};
 
+		// A read that kept its range because another first read was in flight is the first load once that read failed.
+		if (waited) syncDeliveries(ctx);
+		const firstRead = reserved ?? (waited && !seen(keyOf(waited)) ? waited : undefined);
 		if (firstRead) {
-			loaded.add(keyOf(firstRead));
+			markLoaded(event.toolCallId, keyOf(firstRead));
 			const firstLoads = [firstRead];
 			const raw = readRaw(firstRead);
 			if (raw === undefined || contentText(event.content) === raw) return { firstLoads };
@@ -452,16 +525,17 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 		const { skill, complete, escaped } = load;
 		const shownWhole = new Set(load.completeSkills.map(keyOf));
 		syncDeliveries(ctx);
-		// A parallel first read still in flight makes this one a later load.
+		// A parallel first read still in flight makes this one a later load, but not a load that counts:
+		// that read can still fail.
 		const first = skill !== undefined && !seen(keyOf(skill));
 		const firstLoads: SkillRecord[] = [];
-		if (skill && (complete || !severalNamed)) {
-			if (first) firstLoads.push(skill);
-			loaded.add(keyOf(skill));
+		if (skill && first && (complete || !severalNamed)) {
+			firstLoads.push(skill);
+			markLoaded(event.toolCallId, keyOf(skill));
 		}
 		for (const shown of load.completeSkills) {
 			if (seen(keyOf(shown))) continue;
-			loaded.add(keyOf(shown));
+			markLoaded(event.toolCallId, keyOf(shown));
 			firstLoads.push(shown);
 		}
 		const wholeLoads = firstLoads.filter((loadedNow) => shownWhole.has(keyOf(loadedNow)));
@@ -500,14 +574,22 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 		return seen(keyOf(skill));
 	}
 
-	/** Calls that were blocked before running never produce a result; drop them at turn end. */
-	function settle(): void {
+	/**
+	 * Turn or run end. Calls that were blocked before running never produce a
+	 * result: drop them. With the session context, keep only the loads this
+	 * turn's persisted results still show (`confirmLoads`).
+	 */
+	function settle(ctx?: ExtensionContext): void {
 		inFlight = new Map();
+		waiting = new Map();
+		if (ctx) confirmLoads(ctx);
 	}
 
 	function clear(): void {
 		loaded = new Set();
 		inFlight = new Map();
+		waiting = new Map();
+		unconfirmed = new Map();
 		deliveryTail = undefined;
 	}
 

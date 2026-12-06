@@ -8,9 +8,11 @@ import type { SkillDocument } from "./skill-catalog";
  * a run of consecutive file lines found in the output, wherever it starts.
  *
  * Lines are compared trimmed; blank lines are skipped on both sides. A leading
- * line-number prefix (cat -n, nl, grep -n, numbered read tools) is also
- * tolerated. Output that serializes text as escaped string literals (JSON,
- * nested JSON, single-quoted reprs) is also matched after decoding. Hash-
+ * line-number prefix (cat -n, nl, grep -n, numbered read tools, `12 text`)
+ * is also tolerated: such a line matches as printed or without its prefix,
+ * so a file line that itself starts with a number still matches as printed.
+ * Output that serializes text as escaped string literals (JSON, nested JSON,
+ * single-quoted reprs) is also matched after decoding. Hash-
  * anchored or otherwise reformatted lines are not recognized.
  */
 
@@ -19,18 +21,20 @@ const MIN_RUN_LINES = 3;
 /** Runs of short structural lines (---, ```, }) are not evidence. */
 const MIN_RUN_CHARS = 40;
 /**
- * The longer run that a call needs when it names no skill file and so rests on its output alone: three lines of
+ * The longer run that a call needs when it does not name this skill and so rests on its output alone: three lines of
  * common Markdown (a heading, a table header and its separator) appear in many files that are not this skill.
  */
 const UNNAMED_MIN_RUN_LINES = 6;
 const UNNAMED_MIN_RUN_CHARS = 200;
-const LINE_NUMBER_PREFIX = /^\d+(?:[\t:|→]|\s{2,})\s*/;
+const LINE_NUMBER_PREFIX = /^\d+[\t:|→\s]\s*/;
 /** A bare number: a numbered blank line (cat -n) or a real line holding only a number. */
 const BARE_NUMBER = /^\d+$/;
 
 type LineIndex = { lines: string[]; positions: Map<string, number[]>; bodyStart: number };
 /**
- * `long`: the run is also long enough for a call that names no skill file.
+ * `head`: a run long enough for a call that does not name this skill (six
+ * lines, 200 characters) starts at the file's first non-blank line or at the
+ * body's first non-blank line: the output shows the file's own start.
  * `strong`: the run is long enough to call a load at all; a complete body
  * shorter than that is evidence only for a call that names this skill's file.
  * `plain`: the output as printed, not only a decoded escaped string, shows a
@@ -38,7 +42,7 @@ type LineIndex = { lines: string[]; positions: Map<string, number[]>; bodyStart:
  * `withFrontmatter`: one run covers the whole file, frontmatter included, so
  * the output names the skill by its own `name:` line.
  */
-export type LoadEvidence = { lines: number; complete: boolean; long: boolean; strong: boolean; plain: boolean; withFrontmatter: boolean };
+export type LoadEvidence = { lines: number; complete: boolean; head: boolean; strong: boolean; plain: boolean; withFrontmatter: boolean };
 
 const indexCache = new WeakMap<SkillDocument, LineIndex>();
 
@@ -158,6 +162,9 @@ export function outputViews(text: string): OutputLines[] {
 }
 
 const isStrong = (run: Run | undefined): run is Run => run !== undefined && run.length >= MIN_RUN_LINES && run.chars >= MIN_RUN_CHARS;
+const isLong = (run: Run): boolean => run.length >= UNNAMED_MIN_RUN_LINES && run.chars >= UNNAMED_MIN_RUN_CHARS;
+/** More lines wins; of two runs with as many lines, the one with more characters (so a run that meets the character threshold). */
+const longer = (run: Run, than: Run | undefined): boolean => !than || run.length > than.length || (run.length === than.length && run.chars > than.chars);
 
 /**
  * The longest run of consecutive file lines in any output view, and whether
@@ -169,17 +176,24 @@ export function skillLoadEvidence(doc: SkillDocument, views: OutputLines[]): Loa
 	let complete = false;
 	let plain = false;
 	let withFrontmatter = false;
+	let head = false;
 	for (const [index, view] of views.entries()) {
 		const found = longestRun(lineIndex(doc), view);
-		if (found.best && (!best || found.best.length > best.length)) best = found.best;
+		if (found.best && longer(found.best, best)) best = found.best;
 		complete ||= found.complete;
 		withFrontmatter ||= found.withFrontmatter;
+		head ||= found.head;
 		if (index === 0) plain = found.complete || isStrong(found.best);
 	}
 	const strong = isStrong(best);
 	if (!best || (!strong && !complete)) return undefined;
-	const long = best.length >= UNNAMED_MIN_RUN_LINES && best.chars >= UNNAMED_MIN_RUN_CHARS;
-	return { lines: best.length, complete, long, strong, plain, withFrontmatter };
+	return { lines: best.length, complete, head, strong, plain, withFrontmatter };
+}
+
+/** Whether any output view shows at least one non-blank line of the file. */
+export function showsFileLine(doc: SkillDocument, views: OutputLines[]): boolean {
+	const { positions } = lineIndex(doc);
+	return views.some((view) => view.some((keys) => keys.some((key) => positions.has(key))));
 }
 
 /**
@@ -214,7 +228,7 @@ export function ownedSpan(doc: SkillDocument, text: string): { start: number; en
 					? { length: before.length + 1, chars: before.chars + chars, start: before.start, from: before.from }
 					: { length: 1, chars, start: position, from: lineStart };
 				current.set(position, run);
-				if (!best || run.length > best.length) best = { ...run, to: lineStart + line.length };
+				if (longer(run, best)) best = { ...run, to: lineStart + line.length };
 			}
 		}
 		previous = current;
@@ -222,12 +236,13 @@ export function ownedSpan(doc: SkillDocument, text: string): { start: number; en
 	return isStrong(best) ? { start: best.from, end: best.to } : undefined;
 }
 
-function longestRun(index: LineIndex, output: OutputLines): { best: Run | undefined; complete: boolean; withFrontmatter: boolean } {
+function longestRun(index: LineIndex, output: OutputLines): { best: Run | undefined; complete: boolean; withFrontmatter: boolean; head: boolean } {
 	const last = index.lines.length - 1;
 	let previous = new Map<number, Run>();
 	let best: Run | undefined;
 	let complete = false;
 	let withFrontmatter = false;
+	let head = false;
 
 	for (const keys of output) {
 		const current = new Map<number, Run>();
@@ -240,7 +255,8 @@ function longestRun(index: LineIndex, output: OutputLines): { best: Run | undefi
 					? { length: before.length + 1, chars: before.chars + chars, start: before.start }
 					: { length: 1, chars, start: position };
 				current.set(position, run);
-				if (!best || run.length > best.length) best = run;
+				if (longer(run, best)) best = run;
+				if ((run.start === 0 || run.start === index.bodyStart) && isLong(run)) head = true;
 				if (position === last && run.start <= index.bodyStart) complete = true;
 				if (position === last && run.start === 0 && index.bodyStart > 0) withFrontmatter = true;
 			}
@@ -252,5 +268,5 @@ function longestRun(index: LineIndex, output: OutputLines): { best: Run | undefi
 		}
 		previous = current;
 	}
-	return { best, complete, withFrontmatter };
+	return { best, complete, withFrontmatter, head };
 }

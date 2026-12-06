@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import picomatch from "picomatch";
 import { parseFrontmatter, type Skill, type SlashCommandInfo } from "@earendil-works/pi-coding-agent";
 import { neutralizeDynamicPlaceholders } from "./skill-refs";
@@ -47,6 +47,11 @@ export function realpathOrResolve(path: string): string {
 	}
 }
 
+/** A tool input string without its line comments (shell or Python `#`, JavaScript `//`) that start a line or follow whitespace. */
+export function withoutComments(text: string): string {
+	return text.replace(/(^|\s)(?:#|\/\/)[^\n]*/g, "$1");
+}
+
 export function normalizeSkillText(text: string): string {
 	return text.replace(/\s+/g, " ").trim();
 }
@@ -75,21 +80,23 @@ export function resultConfirmsFullSkillBody(resultText: string, skillBody: strin
 	return normalizeSkillText(resultText).includes(body);
 }
 
-const skillDocumentCache = new Map<string, { mtimeMs: number; doc: SkillDocument }>();
+const skillDocumentCache = new Map<string, { revision: string; doc: SkillDocument }>();
 
 /**
- * Parse a SKILL.md once per file revision. Cached on mtime so a turn that
+ * Parse a SKILL.md once per file revision. Cached on mtime, size and inode
+ * (a rewrite that keeps the mtime, or a file replaced by rename) so a turn that
  * confirms bodies, decorates reads, and expands references reads each file
  * at most once. Invalid-YAML files yield undefined: without parseable
  * frontmatter no body can be confirmed from them.
  */
 export function skillDocument(filePath: string): SkillDocument | undefined {
 	try {
-		const { mtimeMs } = statSync(filePath);
+		const { mtimeMs, size, ino } = statSync(filePath);
+		const revision = `${mtimeMs}:${size}:${ino}`;
 		const cached = skillDocumentCache.get(filePath);
-		if (cached && cached.mtimeMs === mtimeMs) return cached.doc;
+		if (cached && cached.revision === revision) return cached.doc;
 		const doc = buildSkillDocument(filePath, readFileSync(filePath, "utf-8"));
-		skillDocumentCache.set(filePath, { mtimeMs, doc });
+		skillDocumentCache.set(filePath, { revision, doc });
 		return doc;
 	} catch {
 		skillDocumentCache.delete(filePath);
@@ -294,18 +301,23 @@ export function createSkillCatalog(options: { onCatalogChange?: () => void } = {
 		const matching = known.find((skill) => realpathOrResolve(skill.filePath) === target);
 		// Under --no-skills, an arbitrary on-disk SKILL.md must not become an
 		// ad-hoc catalog record; only entries pi actually loaded still resolve.
-		if (!cliSkillsOnly() && path.endsWith("SKILL.md") && existsSync(path)) {
+		// Only a file named exactly SKILL.md: docs/MY_SKILL.md is an ordinary file.
+		if (!cliSkillsOnly() && basename(path) === "SKILL.md" && existsSync(path)) {
 			const baseDir = dirname(path);
 			return { name: matching?.name ?? baseDir.split(/[\\/]/).pop() ?? "skill", filePath: path, baseDir };
 		}
 		return matching;
 	}
 
-	/** Every skill whose SKILL.md the command names, in order of first mention. */
+	/**
+	 * Every skill whose SKILL.md the command names, in order of first mention.
+	 * A path in a comment names nothing; a path behind ~ or $HOME names the file
+	 * there, with the shell's HOME (os.homedir() can be cached).
+	 */
 	function findSkillsReferencedByCommand(command: string, cwd: string): SkillRecord[] {
 		const found: SkillRecord[] = [];
-		for (const match of command.matchAll(/(?:^|[\s"'])((?:\.?\.?\/|\/)?[^\s"']*SKILL\.md)\b/g)) {
-			const rawPath = match[1];
+		for (const match of withoutComments(command).matchAll(/(?:^|[\s"'])((?:[^\s"']*\/)?SKILL\.md)\b/g)) {
+			const rawPath = match[1]?.replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/)/, () => process.env.HOME || homedir());
 			if (!rawPath) continue;
 			const path = isAbsolute(rawPath) ? rawPath : resolve(cwd, rawPath);
 			const skill = findSkillForPath(path);

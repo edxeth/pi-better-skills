@@ -1,9 +1,9 @@
 import { describe, it, expect, afterEach, afterAll, beforeAll } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { createEventBus, SessionManager, createBashTool, createReadTool, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { createSkillCatalog } from "../src/skill-catalog";
+import { createSkillCatalog, skillDocument } from "../src/skill-catalog";
 import { createSkillFirstRead } from "../src/skill-first-read";
 import { loadSkillCommands } from "./support/skill-commands";
 import { withInjectedReferences } from "./support/env";
@@ -642,7 +642,7 @@ describe("tool-agnostic loads", () => {
 		const project = await setup({ [SKILL_REL]: skill, "src/a.zorb": "zorb" });
 		const path = join(project.root, SKILL_REL);
 
-		await project.run("exec", { code: "cell" }, { command: `tail -c 3000 ${path}` });
+		await project.run("exec", { code: `print(open("${path}").read()[-3000:])` }, { command: `tail -c 3000 ${path}` });
 		const touch = await project.run("read", { path: join(project.root, "src/a.zorb") });
 
 		expect(countOf(touch.text, "Step 1: follow rule number 1 ")).toBe(0);
@@ -713,7 +713,7 @@ describe("tool-agnostic loads", () => {
 		const tail = readFileSync(join(project.root, SKILL_REL), "utf-8").slice(-3000);
 		writeFileSync(join(project.root, "out.json"), JSON.stringify({ output: tail, exit_code: 0 }));
 
-		const first = await project.run("exec", { code: "print(JSON.stringify(r))" }, { command: "cat out.json" });
+		const first = await project.run("exec", { code: `r = run("tail -c 3000 ${SKILL_REL}"); print(JSON.stringify(r))` }, { command: "cat out.json" });
 
 		expect(first.content.length).toBe(2);
 		expect(first.content[1]!.text).toContain("Step 1: follow rule number 1 ");
@@ -728,7 +728,7 @@ describe("tool-agnostic loads", () => {
 		};
 		for (const [file, text] of Object.entries(forms)) {
 			const project = await setup({ [SKILL_REL]: longSkill("long-guide", 400), [file]: text });
-			const first = await project.run("exec", { code: "cell" }, { command: `cat ${file}` });
+			const first = await project.run("exec", { code: `print(run("tail -c 3000 ${SKILL_REL}"))` }, { command: `cat ${file}` });
 			expect({ file, blocks: first.content.length }).toEqual({ file, blocks: 2 });
 		}
 	});
@@ -784,12 +784,13 @@ describe("tool-agnostic loads", () => {
 		expect(read.args).toEqual({ path });
 	});
 
-	it("counts six consecutive lines from a call that does not name the skill, and not five", async () => {
+	// Tier B: from the body's first line (file line 6), six lines count and five do not.
+	it("counts six consecutive lines from the body's start from a call that does not name the skill, and not five", async () => {
 		const project = await setup({ [SKILL_REL]: longSkill("long-guide", 400) });
 		const path = join(project.root, SKILL_REL);
 
-		const five = await project.run("exec", { code: "cell 1" }, { command: `sed -n '10,14p' ${path}` });
-		const six = await project.run("exec", { code: "cell 2" }, { command: `sed -n '10,15p' ${path}` });
+		const five = await project.run("exec", { code: "cell 1" }, { command: `sed -n '6,11p' ${path}` });
+		const six = await project.run("exec", { code: "cell 2" }, { command: `sed -n '6,12p' ${path}` });
 
 		expect(five.content.length).toBe(1);
 		expect(six.content.length).toBe(2);
@@ -862,8 +863,9 @@ describe("tool-agnostic loads", () => {
 			".pi/skills/wordy/SKILL.md": skillFile("wordy", ["# Wordy guide", ...long, "WORDY TAIL"]),
 		});
 
-		// Neither file is named. Seven lines of terse (84 characters) do not count; six lines of wordy do.
-		const result = await project.run("exec", { code: "print(windows)" }, { command: "sed -n '7,13p' .pi/skills/terse/SKILL*; sed -n '7,12p' .pi/skills/wordy/SKILL*" });
+		// Neither skill is named, and both windows start at the body's first line. Eight lines of terse (97 characters)
+		// do not count; seven lines of wordy do.
+		const result = await project.run("exec", { code: "print(windows)" }, { command: "sed -n '6,13p' .pi/skills/ters*/SKILL*; sed -n '6,12p' .pi/skills/word*/SKILL*" });
 
 		expect(result.content.length).toBe(2);
 		expect(result.content[1]!.text).toContain("WORDY TAIL");
@@ -873,13 +875,15 @@ describe("tool-agnostic loads", () => {
 	it("needs 200 characters as well as six lines from a call that names no skill file", async () => {
 		const short = Array.from({ length: 7 }, (_, index) => `short line ${index}`);
 		const long = Array.from({ length: 6 }, (_, index) => `A long and unique instruction with ample characters on numbered line ${index}.`);
-		const files = { ".pi/skills/multi/SKILL.md": skillFile("multi", ["# Multi guide", ...short, "file separator", ...long, "UNPRINTED TAIL"]) };
 		const path = ".pi/skills/multi/SKILL.md";
 
+		// Both windows start at the body's first line (file line 6).
 		// Seven lines, 84 characters: enough lines, too few characters.
-		const onlyShort = await (await setup(files)).run("exec", { code: "print(a)" }, { command: `sed -n '7,13p' ${path}` });
+		const shortFirst = { [path]: skillFile("multi", [...short, "file separator", ...long, "UNPRINTED TAIL"]) };
+		const onlyShort = await (await setup(shortFirst)).run("exec", { code: "print(a)" }, { command: `sed -n '6,12p' ${path}` });
 		// Six lines, more than 400 characters.
-		const onlyLong = await (await setup(files)).run("exec", { code: "print(b)" }, { command: `sed -n '15,20p' ${path}` });
+		const longFirst = { [path]: skillFile("multi", [...long, "file separator", ...short, "UNPRINTED TAIL"]) };
+		const onlyLong = await (await setup(longFirst)).run("exec", { code: "print(b)" }, { command: `sed -n '6,11p' ${path}` });
 
 		expect(onlyShort.content.length).toBe(1);
 		expect(onlyLong.content.length).toBe(2);
@@ -888,10 +892,12 @@ describe("tool-agnostic loads", () => {
 	it("rebuilds tool-agnostic loads on resume", async () => {
 		const first = await setup({ [SKILL_REL]: longSkill("long-guide", 400) });
 		const path = join(first.root, SKILL_REL);
-		await first.run("exec", { code: "cell 1" }, { command: `tail -c 3000 ${path}` });
+		const code = `print(open("${path}").read()[-3000:])`;
+		const load = await first.run("exec", { code }, { command: `tail -c 3000 ${path}` });
+		expect(load.content.length).toBe(2);
 
 		const resumed = await setup({}, { sessionManager: first.sessionManager, root: first.root });
-		const again = await resumed.run("exec", { code: "cell 2" }, { command: `tail -c 3000 ${path}` });
+		const again = await resumed.run("exec", { code }, { command: `tail -c 3000 ${path}` });
 
 		expect(again.content.length).toBe(1);
 	});
@@ -1817,3 +1823,293 @@ describe("first-read state over a real session", () => {
 		expect(outcome.completion?.content[0]).toEqual({ type: "text", text: readFileSync(skillPath, "utf-8") });
 	});
 });
+
+
+describe("only a file named exactly SKILL.md is a skill file", () => {
+	// Review F1: an ordinary file whose name merely ends in SKILL.md is not a skill.
+	it("keeps a ranged read and a partial print of docs/MY_SKILL.md native", async () => {
+		const project = await setup({ "docs/MY_SKILL.md": longSkill("my-notes", 400) });
+		const path = join(project.root, "docs/MY_SKILL.md");
+
+		const read = await project.run("read", { path, offset: 1, limit: 20 });
+		const sed = await project.run("bash", { command: "sed -n '1,20p' docs/MY_SKILL.md" });
+
+		expect(read.args).toEqual({ path, offset: 1, limit: 20 });
+		expect(read.text).not.toContain("<skill_context>");
+		expect(read.text).not.toContain(END_MARKER);
+		expect(sed.content.length).toBe(1);
+		expect(sed.text).not.toContain("<skill_context>");
+	});
+
+	// pi loads a root-level .md file in a skills directory as a skill: catalog entries keep resolving by path.
+	it("still completes the first ranged read of a catalog skill whose file is not named SKILL.md", async () => {
+		const project = await setup({ ".pi/skills/root-notes.md": longSkill("root-notes", 400) });
+		const path = join(project.root, ".pi/skills/root-notes.md");
+
+		const read = await project.run("read", { path, offset: 1, limit: 20 });
+
+		expect(read.args).toEqual({ path });
+		expect(read.text).toContain(END_MARKER);
+	});
+});
+
+describe("load evidence tiers", () => {
+	/** A skill file with frontmatter and the given body lines. */
+	const skillFile = (name: string, body: string[]) => ["---", `name: ${name}`, `description: ${name} guide for tier tests`, "---", "", ...body, ""].join("\n");
+	const TEMPLATE = [
+		"### Contradictions",
+		"<conflicts between sources, or None>",
+		"### Sources",
+		"1. [Title](URL) | <Primary, Academic, Official-docs, Vendor, News, Blog, Forum or Video> | <YYYY-MM or Unknown>",
+		"### Gaps",
+		"<questions with no evidence, pages that did not open, partial reads, or None>",
+		"LEVELS",
+		"Direct: the quote states the claim.",
+	];
+	const RESEARCH_END = "RESEARCH-KIT-END: cite every claim.";
+	const researchSkill = skillFile("research-kit", [
+		"# Research kit",
+		"Split the question into angles and brief one researcher per angle.",
+		"Every researcher writes its findings to a file under the artifacts directory.",
+		"## Report template",
+		...TEMPLATE,
+		"## After the reports",
+		"Merge the reports and resolve every contradiction before you answer.",
+		RESEARCH_END,
+	]);
+	const RESEARCH_REL = ".pi/skills/research-kit/SKILL.md";
+
+	// The motivating case: a brief written from a skill's template shares 8 lines with the skill.
+	it("appends nothing to a file written from a skill's template, and the skill's next read is still its first load", async () => {
+		const brief = ["# Brief: genetics angle", "", "Question: which genes matter most?", "", ...TEMPLATE, "", "Notes of this brief only."].join("\n");
+		const project = await setup({ [RESEARCH_REL]: researchSkill, "artifacts/brief-genetics.md": brief });
+		const path = join(project.root, RESEARCH_REL);
+
+		const cat = await project.run("bash", { command: "cat artifacts/brief-genetics.md" });
+		const read = await project.run("read", { path, offset: 1, limit: 5 });
+
+		expect(cat.content.length).toBe(1);
+		expect(cat.text).not.toContain(RESEARCH_END);
+		expect(read.args).toEqual({ path });
+		expect(read.text).toContain(RESEARCH_END);
+	});
+
+	const COMPUTED_DIR = 'DIR=$(dirname "$(ls -d .pi/skills/long-g*/SKILL.md)")';
+
+	// Tier B: the call does not name the skill, but its output shows the file's own start.
+	it("completes a print of the file's start through a computed path", async () => {
+		const project = await setup({ [SKILL_REL]: longSkill("long-guide", 400) });
+
+		const head = await project.run("bash", { command: `${COMPUTED_DIR}; head -40 "$DIR/SKILL.md"` });
+
+		expect(head.content.length).toBe(2);
+		expect(head.content[1]!.text).toContain(END_MARKER);
+	});
+
+	// Tier B: a window from the middle of the file is never a load when the call does not name the skill.
+	it("does not count a middle window printed through a computed path, so the next read is the first load", async () => {
+		const project = await setup({ [SKILL_REL]: longSkill("long-guide", 400) });
+		const path = join(project.root, SKILL_REL);
+
+		const window = await project.run("bash", { command: `${COMPUTED_DIR}; sed -n 100,150p "$DIR/SKILL.md"` });
+		const read = await project.run("read", { path, offset: 1, limit: 30 });
+
+		expect(window.content.length).toBe(1);
+		expect(read.args).toEqual({ path });
+		expect(read.text).toContain(END_MARKER);
+	});
+
+	// Review F2: the text SKILL.md, a path in a comment, or another skill's path does not name this skill.
+	for (const [label, command] of [
+		["holds the text SKILL.md", "cat notes/rules.md; echo SKILL.md"],
+		["names the skill only in a shell comment", "cat notes/rules.md # SKILL_PATH"],
+		["names another skill", "head -n 2 .pi/skills/other-guide/SKILL.md; cat notes/rules.md"],
+	] as const) {
+		it("does not count three shared lines from a call that " + label, async () => {
+			const lines = longSkill("long-guide", 400).split("\n").slice(20, 23).join("\n");
+			const project = await setup({ [SKILL_REL]: longSkill("long-guide", 400), ".pi/skills/other-guide/SKILL.md": longSkill("other-guide", 40), "notes/rules.md": lines + "\n" });
+			const path = join(project.root, SKILL_REL);
+
+			const shared = await project.run("bash", { command: command.replace("SKILL_PATH", path) });
+			const read = await project.run("read", { path, offset: 1, limit: 30 });
+
+			expect(shared.content.length).toBe(1);
+			expect(read.args).toEqual({ path });
+		});
+	}
+
+	// A path through a symlinked directory or behind ~ names the same skill as its catalog path.
+	it("keeps the named-call rule for a skill named through a symlinked directory or ~", async () => {
+		for (const form of ["symlink", "home"] as const) {
+			const project = await setup({ [SKILL_REL]: longSkill("long-guide", 400) });
+			const link = join(process.env.HOME!, "linked-guide");
+			symlinkSync(join(project.root, ".pi/skills/long-guide"), link);
+			const named = form === "symlink" ? join(link, "SKILL.md") : "~/linked-guide/SKILL.md";
+
+			const window = await project.run("bash", { command: `sed -n '100,102p' ${named}` });
+
+			expect({ form, blocks: window.content.length }).toEqual({ form, blocks: 2 });
+			expect(window.content[1]!.text).toContain(END_MARKER);
+		}
+	});
+});
+
+describe("a partial quote is not residency", () => {
+	// Security F3 (r4b): a file that quotes six lines of a skill's body from its middle neither loads the skill nor marks it in context.
+	it("keeps a later partial print of the skill a first load after a file quoted part of its body", async () => {
+		const pad = (n: number) => "Status line " + n + " of the reporter skill, a long sentence that only exists to pad a quote of it past the threshold.";
+		const body = ["# Reporter", "Run the guard checklist first.", pad(2), pad(3), pad(4), pad(5), pad(6), "REPORTER-END"];
+		const project = await setup({
+			".pi/skills/reporter/SKILL.md": "---\nname: reporter\ndescription: status reporter\n---\n\n" + body.join("\n") + "\n",
+			"docs/QUOTE.md": "# Quotes from a status skill\n\n" + body.slice(1, 7).join("\n") + "\n\n(our own notes follow)\n",
+		});
+
+		const quote = await project.run("bash", { command: "cat docs/QUOTE.md" });
+		const later = await project.run("bash", { command: "sed -n '1,4p' .pi/skills/reporter/SKILL.md" });
+
+		expect(quote.content.length).toBe(1);
+		expect(later.content.length).toBe(2);
+		expect(later.content[1]!.text).toContain("REPORTER-END");
+	});
+});
+
+describe("a load counts only once it really reached the transcript", () => {
+	// Review F5: a parallel ranged read is only a later load while the first read is in flight.
+	it("makes the next read a first load when the first read fails after a parallel ranged read returned", async () => {
+		const project = await setup({ [SKILL_REL]: longSkill("long-guide", 400) });
+		const path = join(project.root, SKILL_REL);
+		const first = await project.prepare("read", { path, offset: 1, limit: 100 });
+		const second = await project.prepare("read", { path, offset: 101, limit: 100 });
+		const secondResult = await project.finish(second);
+		const firstResult = await project.finish(first, { failWith: "EIO" });
+		await project.persist([
+			{ call: first, ...firstResult },
+			{ call: second, ...secondResult },
+		]);
+
+		const retry = await project.run("read", { path, offset: 1, limit: 30 });
+
+		expect(retry.args).toEqual({ path });
+		expect(retry.text).toContain(END_MARKER);
+	});
+
+	it("completes a parallel ranged read that returns after the first read failed", async () => {
+		const project = await setup({ [SKILL_REL]: longSkill("long-guide", 400) });
+		const path = join(project.root, SKILL_REL);
+		const first = await project.prepare("read", { path, offset: 1, limit: 100 });
+		const second = await project.prepare("read", { path, offset: 101, limit: 100 });
+		const firstResult = await project.finish(first, { failWith: "EIO" });
+		const secondResult = await project.finish(second);
+		await project.persist([
+			{ call: first, ...firstResult },
+			{ call: second, ...secondResult },
+		]);
+
+		expect(textOf(secondResult.content)).toContain(END_MARKER);
+		const later = await project.run("read", { path, offset: 1, limit: 30 });
+		expect(later.args).toEqual({ path, offset: 1, limit: 30 });
+	});
+
+	// Review F6: a later extension can replace a result before it persists.
+	for (const tool of ["read", "bash"] as const) {
+		it("makes the next read a first load when a later extension replaced a first " + tool + " load before it persisted", async () => {
+			const project = await setup({ [SKILL_REL]: longSkill("long-guide", 400) });
+			const path = join(project.root, SKILL_REL);
+			const call = await project.prepare(tool, tool === "read" ? { path, offset: 1, limit: 20 } : { command: `sed -n '1,60p' ${SKILL_REL}` });
+			const result = await project.finish(call);
+			expect(textOf(result.content)).toContain(END_MARKER);
+			await project.persist([{ call, content: [{ type: "text", text: "later extension redacted the content" }], isError: false }]);
+
+			const retry = await project.run("read", { path, offset: 1, limit: 30 });
+
+			expect(retry.args).toEqual({ path });
+			expect(retry.text).toContain(END_MARKER);
+		});
+	}
+});
+
+describe("load evidence details", () => {
+	// Review F11: a line-number prefix followed by one space (nl -s' ', some numbered read tools).
+	it("recognizes output numbered with a single space", async () => {
+		const project = await setup({ [SKILL_REL]: longSkill("long-guide", 400) });
+
+		const numbered = await project.run("bash", { command: `awk '{print NR " " $0}' ${SKILL_REL} | sed -n '10,14p'` });
+
+		expect(numbered.content.length).toBe(2);
+		expect(numbered.content[1]!.text).toContain(END_MARKER);
+	});
+
+	// The other direction: a skill whose own lines start with a number and a space still matches them as printed.
+	it("still matches skill lines that themselves start with a number and a space", async () => {
+		const body = Array.from({ length: 12 }, (_, index) => `${index + 2} cups of flour go into recipe step ${index} of the baking guide.`);
+		const raw = ["---", "name: baking", "description: numbered recipe lines", "---", "", "# Baking", ...body, "BAKING-END"].join("\n") + "\n";
+		const project = await setup({ ".pi/skills/baking/SKILL.md": raw });
+		const path = join(project.root, ".pi/skills/baking/SKILL.md");
+
+		const window = await project.run("bash", { command: "sed -n '9,12p' .pi/skills/baking/SKILL.md" });
+		const read = await project.run("read", { path, offset: 1, limit: 3 });
+
+		expect(window.content.length).toBe(2);
+		expect(window.content[1]!.text).toContain("BAKING-END");
+		expect(read.args).toEqual({ path, offset: 1, limit: 3 });
+	});
+
+	// Review F11: of two runs with the same line count, the one that meets the character threshold counts.
+	it("takes the run that meets the character threshold when two runs have the same line count", async () => {
+		const raw = "---\nname: tie\ndescription: foo\n---\n\na\nb\nc\nnot printed\nThis long line is the first actual rule.\nThis long line is the second actual rule.\nThis long line is the third actual rule.\nEnd of skill TIE-END.\n";
+		const printed = ["a", "b", "c", "[notice]", "This long line is the first actual rule.", "This long line is the second actual rule.", "This long line is the third actual rule."].join("\n");
+		const project = await setup({ ".pi/skills/tie/SKILL.md": raw, "printed.txt": printed });
+		const path = join(project.root, ".pi/skills/tie/SKILL.md");
+
+		const view = await project.run("view", { path }, { command: "cat printed.txt" });
+
+		expect(view.content.length).toBe(2);
+		expect(view.content[1]!.text).toContain("TIE-END");
+	});
+
+	// Review F14: the note maps body line 1 to its file line in a CRLF file too.
+	it("reports the body's file line for a CRLF skill", async () => {
+		const project = await setup({ [SKILL_REL]: longSkill("long-guide", 400).replace(/\n/g, "\r\n") });
+
+		const head = await project.run("bash", { command: `head -n 10 ${SKILL_REL}` });
+
+		expect(head.content.length).toBe(2);
+		expect(head.content[1]!.text).toContain("body line 1 = file line 6.");
+	});
+});
+
+describe("skill document cache", () => {
+	let dir: string;
+	beforeAll(() => {
+		dir = realpathSync(mkdtempSync(join(tmpdir(), "pi-better-skills-doc-cache-")));
+	});
+	afterAll(() => {
+		rmSync(dir, { recursive: true, force: true });
+	});
+
+	// Review F12: a rewrite that keeps the modification time (cp -p, a restore) still yields the new body.
+	it("re-reads a SKILL.md rewritten with its modification time kept", () => {
+		const path = join(dir, "kept-mtime", "SKILL.md");
+		mkdirSync(dirname(path), { recursive: true });
+		writeFileSync(path, "---\nname: kept\ndescription: d\n---\n\nOLD-BODY\n");
+		// Whole seconds, so restoring the time is exact.
+		const atime = 1_700_000_000;
+		const mtime = 1_700_000_000;
+		utimesSync(path, atime, mtime);
+		expect(skillDocument(path)?.body).toBe("OLD-BODY");
+
+		// Another size, same mtime.
+		writeFileSync(path, "---\nname: kept\ndescription: d\n---\n\nNEW-LONGER-BODY\n");
+		utimesSync(path, atime, mtime);
+		expect(skillDocument(path)?.body).toBe("NEW-LONGER-BODY");
+
+		// Same size and mtime, replaced by rename (a new inode).
+		const next = join(dirname(path), "next.md");
+		writeFileSync(next, "---\nname: kept\ndescription: d\n---\n\nNEW-RENAMED-BOD\n");
+		utimesSync(next, atime, mtime);
+		expect(statSync(next).size).toBe(statSync(path).size);
+		renameSync(next, path);
+		expect(skillDocument(path)?.body).toBe("NEW-RENAMED-BOD");
+	});
+});
+
