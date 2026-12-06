@@ -16,6 +16,7 @@ import {
 import { createSkillCatalog, cwdPathExists, realpathOrResolve, skillDocument, substitutePiPathVars, type SkillRecord } from "./skill-catalog";
 import { createSkillResidency } from "./skill-residency";
 import {
+	catalogSkillOverrides,
 	createSkillDelivery,
 	insertSkillContext,
 	withReferenceIndex,
@@ -719,6 +720,22 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		});
 	}
 
+	// Skills a /skill: prompt invokes apply their overrides when the prompt
+	// that carries them starts its run: an idle prompt at its run's
+	// before_agent_start, a queued prompt when Pi delivers it (message_start),
+	// matched by the text Pi delivers. Referenced skills are not invoked.
+	type PromptInvocation = { skills: SkillRecord[]; active: SkillRecord | undefined };
+	let idleInvocation: PromptInvocation | undefined;
+	let queuedInvocations: Array<PromptInvocation & { role: "user" | "custom"; text: string }> = [];
+
+	/** Apply invoked skills' overrides in prompt order, as sequential reads stack. */
+	async function applyInvokedOverrides(skills: readonly SkillRecord[], ctx: ExtensionContext): Promise<void> {
+		for (const skill of skills) {
+			const fields = catalogSkillOverrides(catalog, skill);
+			if (fields) await applySkillOverrides(fields, ctx);
+		}
+	}
+
 	/** The run's single restore point (agent_end): only fields this extension changed and nobody changed since. */
 	function restoreOriginalState(ctx: ExtensionContext): Promise<void> {
 		return serializeOverrides(async () => {
@@ -814,16 +831,29 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 	// Pi draws a delivered prompt right after these handlers. A split prompt gets
 	// its rows first, stored only now that Pi delivers it: a prompt taken back
 	// out of the queue (Alt+Up) leaves no rows.
-	pi.on("message_start", async (event) => {
-		if (!splitPrompts || event.message.role !== "user") return;
+	// A queued /skill: prompt starts here too: its skill becomes active and its
+	// overrides apply, before the request that carries it.
+	pi.on("message_start", async (event, ctx) => {
+		const role = event.message.role;
+		if (role !== "user" && role !== "custom") return;
 		const content = (event.message as { content: string | Array<{ type: string; text?: string }> }).content;
 		const text = typeof content === "string" ? content : content.map((block) => (block.type === "text" ? (block.text ?? "") : "")).join("");
-		const split = parseSplitPrompt(text);
-		if (split) pi.appendEntry(SKILL_ROWS_ENTRY, { skills: split.skills });
+		if (splitPrompts && role === "user") {
+			const split = parseSplitPrompt(text);
+			if (split) pi.appendEntry(SKILL_ROWS_ENTRY, { skills: split.skills });
+		}
+		// Pi can append image hints to a queued prompt's text.
+		const index = queuedInvocations.findIndex((entry) => entry.role === role && (text === entry.text || text.startsWith(entry.text + "\n\n")));
+		if (index < 0) return;
+		const [invocation] = queuedInvocations.splice(index, 1);
+		residency.activeSkill = invocation!.active;
+		await applyInvokedOverrides(invocation!.skills, ctx);
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
 		sessionInitialized = true;
+		idleInvocation = undefined;
+		queuedInvocations = [];
 		loadReferenceSettings(ctx);
 		catalog.connect(() => pi.getCommands());
 		apiContext = ctx;
@@ -855,6 +885,8 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", async () => {
 		sessionInitialized = false;
+		idleInvocation = undefined;
+		queuedInvocations = [];
 		catalog.disconnect();
 		apiContext = undefined;
 		pendingApiSkills = [];
@@ -894,6 +926,8 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 	// index rides inside its own block; with the restore switch, referenced
 	// skills use the shared delivery plan so parents and children travel together.
 	pi.on("input", async (event, ctx) => {
+		// Only the prompt this input starts may apply an idle invocation.
+		idleInvocation = undefined;
 		if (event.source === "extension") return; // don't rewrite extension-injected text
 		// The first message can name a skill that only an extension's resources_discover added.
 		// Residency must see extension skills too before references are expanded against it.
@@ -924,7 +958,23 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		// skill-relative paths resolve against it, as after a read of its
 		// SKILL.md. A prompt that invokes several skills leaves none in use, so
 		// an earlier skill's directory cannot stand in for the ones now invoked.
-		residency.activeSkill = result.skills.length === 1 ? catalog.skills.get(result.skills[0]!.name) : undefined;
+		// A queued prompt changes it only when Pi delivers it (message_start).
+		const invoked = result.skills.flatMap((display) => {
+			const skill = catalog.skills.get(display.name);
+			return skill ? [skill] : [];
+		});
+		const active = result.skills.length === 1 ? catalog.skills.get(result.skills[0]!.name) : undefined;
+		const streaming = Boolean(event.streamingBehavior);
+		if (!streaming) {
+			residency.activeSkill = active;
+			idleInvocation = { skills: invoked, active };
+			// Idle, Pi has no queued prompt left: earlier entries were taken back (Alt+Up).
+			queuedInvocations = [];
+		}
+		const queueUserText = (text: string) => {
+			if (streaming) queuedInvocations.push({ role: "user", text, skills: invoked, active });
+			return text;
+		};
 		if (isOrdinarySingleLeadingSkillCommand(event.text, result.skills)) {
 			// Keep core's layout without letting its expansion bypass the guidance.
 			// Only injected referenced bodies need rows of their own.
@@ -932,7 +982,7 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 			const injectsBodies =
 				injectReferences && references.expands(parent.name) && hasResolvableReference(parent.content, (name) => catalog.skills.get(name));
 			if (!injectsBodies) {
-				return { action: "transform" as const, text: inlineSkillsIntoText(result.text, result.skills) };
+				return { action: "transform" as const, text: queueUserText(inlineSkillsIntoText(result.text, result.skills)) };
 			}
 		}
 
@@ -954,10 +1004,16 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		const text = split ? splitText : plan.text;
 		const options = event.streamingBehavior ? { deliverAs: event.streamingBehavior } : undefined;
 		for (const skill of messages) {
-			pi.sendMessage(inlineSkillMessage([skill]), options);
+			const message = inlineSkillMessage([skill]);
+			// Separately queued skills (a prompt that starts with a template) start at their own delivery.
+			if (streaming) {
+				const skills = invoked.filter((candidate) => candidate.name === skill.name);
+				queuedInvocations.push({ role: "custom", text: message.content, skills, active });
+			}
+			pi.sendMessage(message, options);
 		}
 
-		return { action: "transform" as const, text };
+		return { action: "transform" as const, text: messages.length === 0 ? queueUserText(text) : text };
 	});
 
 	const discoverPiDocsSkill = registerPiDocsRequestStrip(pi);
@@ -982,6 +1038,10 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		refreshFirstReadIfStale(ctx);
 		if (sessionInitialized) residency.reconcile(ctx);
 		warnUnknownExcludedSkills(ctx);
+		// An idle /skill: prompt's run: its skills' overrides apply before the first request.
+		const invocation = idleInvocation;
+		idleInvocation = undefined;
+		if (invocation) await applyInvokedOverrides(invocation.skills, ctx);
 	});
 
 	pi.on("tool_call", async (event, ctx) => {
