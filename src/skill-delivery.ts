@@ -1,8 +1,8 @@
 import { exec } from "node:child_process";
 import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { parseFrontmatter, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, parseFrontmatter, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
 	contentText,
 	hasAutoInjectableGlobs,
@@ -73,12 +73,18 @@ export function insertSkillContext(text: string, skill: { baseDir: string }, wor
 	return text.slice(0, end) + "\n" + context + "\n\n" + rest;
 }
 
-function isTrustedForDynamicShell(skill: SkillRecord): boolean {
+/**
+ * Skills under pi's agent directory (`getAgentDir()`, which honors
+ * PI_CODING_AGENT_DIR) or `~/.agents/skills` are trusted by the realpath of
+ * their folder, so a symlink out of those roots is not. The project opt-in
+ * trusts only skills pi loaded (`loadedByPi`), never any other SKILL.md.
+ */
+function isTrustedForDynamicShell(skill: SkillRecord, loadedByPi: boolean): boolean {
 	const base = realpathOrResolve(skill.baseDir);
-	const trustedRoots = [realpathOrResolve(homePath("~/.pi/agent/skills")), realpathOrResolve(homePath("~/.agents/skills"))];
+	const trustedRoots = [realpathOrResolve(join(getAgentDir(), "skills")), realpathOrResolve(homePath("~/.agents/skills"))];
 	const trusted = trustedRoots.some((root) => base === root || base.startsWith(root + "/"));
 	if (trusted) return true;
-	return /^(1|true|yes)$/i.test(process.env.PI_TRUST_PROJECT_SKILL_SHELL ?? "");
+	return loadedByPi && /^(1|true|yes)$/i.test(process.env.PI_TRUST_PROJECT_SKILL_SHELL ?? "");
 }
 
 function formatShellOutput(stdout: string, stderr: string): string {
@@ -118,39 +124,46 @@ export type DynamicCommandRunner = (command: string, skill: SkillRecord, workspa
  * be text that the skill's file supplied (ownedSpan): adjacent output, even
  * another skill's, never runs under this skill's trust. As a second check, a
  * placeholder runs, or gets the skipped notice, only when its exact source
- * text is in the skill's file.
+ * text is in the skill's file. A command runs exactly as the file has it: the
+ * shell expands ${PI_SKILL_DIR} and ${PI_WORKSPACE} from its environment, so
+ * a path never becomes command text. For a trusted skill, the text outside
+ * placeholders shows both variables as real paths.
  */
 export async function executeDynamicShell(
 	content: string,
 	skill: SkillRecord,
 	doc: SkillDocument,
 	workspace: string,
+	loadedByPi: boolean,
 	run: DynamicCommandRunner = runDynamicCommand,
 ): Promise<string> {
 	const INLINE_MARK = "!" + String.fromCharCode(96);
 	const BLOCK_MARK = String.fromCharCode(96, 96, 96) + "!";
 	if (!content.includes(INLINE_MARK) && !content.includes(BLOCK_MARK)) return content;
-	const trusted = isTrustedForDynamicShell(skill);
+	const trusted = isTrustedForDynamicShell(skill, loadedByPi);
 	const expand = (text: string) => (trusted ? text.replace(/\$\{PI_SKILL_DIR\}/g, skill.baseDir).replace(/\$\{PI_WORKSPACE\}/g, workspace) : text);
-	const source = expand(doc.raw);
-	let transformed = expand(content);
-	const replacements: Array<{ match: string; replacement: string }> = [];
-
-	for (const match of transformed.matchAll(DYNAMIC_BLOCK_PATTERN)) {
+	const placeholders: Array<{ start: number; end: number; prefix: string; command: string }> = [];
+	for (const match of content.matchAll(DYNAMIC_BLOCK_PATTERN)) {
 		const command = match[1]?.trim();
-		if (!command || !source.includes(match[0])) continue;
-		replacements.push({ match: match[0], replacement: trusted ? await run(command, skill, workspace) : UNTRUSTED_SHELL_NOTICE });
+		if (command) placeholders.push({ start: match.index, end: match.index + match[0].length, prefix: "", command });
 	}
-	for (const match of transformed.matchAll(DYNAMIC_INLINE_PATTERN)) {
+	for (const match of content.matchAll(DYNAMIC_INLINE_PATTERN)) {
 		const command = match[2]?.trim();
-		if (!command || !source.includes(match[0])) continue;
-		replacements.push({ match: match[0], replacement: (match[1] ?? "") + (trusted ? await run(command, skill, workspace) : UNTRUSTED_SHELL_NOTICE) });
+		if (command) placeholders.push({ start: match.index, end: match.index + match[0].length, prefix: match[1] ?? "", command });
 	}
+	placeholders.sort((left, right) => left.start - right.start);
 
-	for (const { match, replacement } of replacements) {
-		transformed = transformed.replace(match, () => replacement);
+	let transformed = "";
+	let cursor = 0;
+	for (const placeholder of placeholders) {
+		// An inline placeholder inside a block placeholder is part of that block.
+		if (placeholder.start < cursor) continue;
+		if (!doc.raw.includes(content.slice(placeholder.start, placeholder.end))) continue;
+		const output = trusted ? await run(placeholder.command, skill, workspace) : UNTRUSTED_SHELL_NOTICE;
+		transformed += expand(content.slice(cursor, placeholder.start)) + placeholder.prefix + output;
+		cursor = placeholder.end;
 	}
-	return transformed;
+	return transformed + expand(content.slice(cursor));
 }
 
 const UNTRUSTED_SHELL_NOTICE = "[dynamic shell skipped: untrusted skill root]";
@@ -166,13 +179,14 @@ export async function decorateOwnedSpan(
 	skill: SkillRecord,
 	doc: SkillDocument,
 	workspace: string,
+	loadedByPi: boolean,
 	run: DynamicCommandRunner = runDynamicCommand,
 ): Promise<string> {
 	const span = ownedSpan(doc, text);
 	if (!span) return text;
 	let owned = text.slice(span.start, span.end);
 	if (!text.includes(skillContextBlock(skill, workspace))) owned = insertSkillContext(owned, skill, workspace, doc.body);
-	owned = await executeDynamicShell(owned, skill, doc, workspace, run);
+	owned = await executeDynamicShell(owned, skill, doc, workspace, loadedByPi, run);
 	return text.slice(0, span.start) + owned + text.slice(span.end);
 }
 
@@ -238,6 +252,12 @@ export function createSkillDelivery(deps: {
 	applyOverrides: (fields: { model?: string; thinking?: string }, ctx: ExtensionContext) => Promise<void>;
 }) {
 	const { catalog, residency, references, applyOverrides } = deps;
+
+	/** True when the record is one of pi's loaded skills, not just a SKILL.md on disk (findSkillForPath). */
+	function loadedByPi(skill: SkillRecord): boolean {
+		const target = realpathOrResolve(skill.filePath);
+		return catalog.skillList.some((known) => realpathOrResolve(known.filePath) === target);
+	}
 
 	function refDeps(cwd: string): RefDeps {
 		return {
@@ -458,7 +478,7 @@ export function createSkillDelivery(deps: {
 			// Session-scoped deduplication: the body stays in the transcript, so
 			// a skill already in context is never injected a second time.
 			if (residency.hasKnown(candidate.name)) continue;
-			if (!candidatePaths.some((path) => matchesGlobs(path, candidate.globs!))) continue;
+			if (!candidatePaths.some((path) => matchesGlobs(path, candidate.globs!, ctx.cwd))) continue;
 			const doc = skillDocument(candidate.filePath);
 			if (!doc) continue; // unreadable skills are skipped without claims
 			prepends.push(
@@ -608,7 +628,7 @@ export function createSkillDelivery(deps: {
 					if (block.type !== "text") return block;
 					// Only the block whose text the direct skill's file supplied, and in it only that text.
 					if (!skill || !plan.skillDoc || index !== decorateIndex || !event.content.includes(block)) return block;
-					const text = await decorateOwnedSpan(block.text, skill, plan.skillDoc, ctx.cwd);
+					const text = await decorateOwnedSpan(block.text, skill, plan.skillDoc, ctx.cwd, loadedByPi(skill));
 					if (text === block.text) return block;
 					changed = true;
 					return { ...block, text };

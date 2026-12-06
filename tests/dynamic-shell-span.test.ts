@@ -53,7 +53,7 @@ describe("dynamic shell scoped to the skill's own text", () => {
 			const before = "Neighbor says !`echo ADJACENT-SENTINEL` here.\n";
 			const after = "\nTrailing !`echo OWN-SENTINEL` copied by another tool.";
 			const { run, commands } = recorder();
-			const out = await decorateOwnedSpan(before + RAW.trim() + after, skill, doc, root, run);
+			const out = await decorateOwnedSpan(before + RAW.trim() + after, skill, doc, root, true, run);
 			expect(commands).toEqual(["echo OWN-SENTINEL"]);
 			expect(out.startsWith(before)).toBe(true);
 			expect(out.endsWith(after)).toBe(true);
@@ -67,7 +67,7 @@ describe("dynamic shell scoped to the skill's own text", () => {
 			const partial = RAW.split("\n").slice(5, 9).join("\n");
 			const text = "STATUS !`echo STATUS-SENTINEL`\n" + partial + "\nunrelated !`echo TAIL-SENTINEL`";
 			const { run, commands } = recorder();
-			const out = await decorateOwnedSpan(text, skill, doc, root, run);
+			const out = await decorateOwnedSpan(text, skill, doc, root, true, run);
 			expect(commands).toEqual(["echo OWN-SENTINEL"]);
 			expect(out).toContain("STATUS !`echo STATUS-SENTINEL`");
 			expect(out).toContain("unrelated !`echo TAIL-SENTINEL`");
@@ -78,7 +78,7 @@ describe("dynamic shell scoped to the skill's own text", () => {
 		await trusted(async () => {
 			const tampered = RAW.trim().replace("Second distinct instruction of the span skill.", "Second distinct !`echo FOREIGN-SENTINEL` instruction.");
 			const { run, commands } = recorder();
-			const out = await decorateOwnedSpan(tampered, skill, doc, root, run);
+			const out = await decorateOwnedSpan(tampered, skill, doc, root, true, run);
 			expect(commands).toEqual(["echo OWN-SENTINEL"]);
 			expect(out).toContain("!`echo FOREIGN-SENTINEL`");
 		});
@@ -88,7 +88,7 @@ describe("dynamic shell scoped to the skill's own text", () => {
 		await trusted(async () => {
 			const text = "Own value: !`echo OWN-SENTINEL` (inline).\nother output";
 			const { run, commands } = recorder();
-			expect(await decorateOwnedSpan(text, skill, doc, root, run)).toBe(text);
+			expect(await decorateOwnedSpan(text, skill, doc, root, true, run)).toBe(text);
 			expect(commands).toEqual([]);
 		});
 	});

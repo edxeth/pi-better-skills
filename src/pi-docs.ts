@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { ContextWithSystemEvent, ExtensionAPI, SlashCommandInfo } from "@earendil-works/pi-coding-agent";
@@ -132,8 +133,9 @@ export function syncPiDocsSkillFile(agentDir: string, block: string): { path: st
 		return { path, written: false };
 	}
 	mkdirSync(dir, { recursive: true });
-	const tempPath = `${path}.${process.pid}.tmp`;
-	writeFileSync(tempPath, content, "utf8");
+	// A fresh name created exclusively: a file or symlink already there fails the write instead of being followed.
+	const tempPath = `${path}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
+	writeFileSync(tempPath, content, { encoding: "utf8", flag: "wx" });
 	renameSync(tempPath, path);
 	return { path, written: true };
 }

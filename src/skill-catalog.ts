@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import picomatch from "picomatch";
 import { parseFrontmatter, type Skill, type SlashCommandInfo } from "@earendil-works/pi-coding-agent";
 import { neutralizeDynamicPlaceholders } from "./skill-refs";
@@ -175,11 +175,38 @@ export function hasAutoInjectableGlobs(skill: SkillRecord, isManual = (candidate
 	return hasGlobs(skill) && !isManual(skill);
 }
 
-/** Check if a file path matches any of the glob patterns. */
-export function matchesGlobs(filePath: string, globs: string[]): boolean {
+const globMatchers = new Map<string, (path: string) => boolean>();
+
+/**
+ * One compiled matcher per glob list and workspace. A pattern without a `/`
+ * matches the file name in any directory. A pattern with a `/` matches the
+ * path relative to the workspace; one that starts with `**\/` also matches
+ * the absolute path, so it reaches files at any depth outside the workspace.
+ */
+function globMatcher(globs: string[], workspace: string): (path: string) => boolean {
+	const key = JSON.stringify([workspace, globs]);
+	const cached = globMatchers.get(key);
+	if (cached) return cached;
+	const bare = globs.filter((glob) => !glob.includes("/"));
+	const slashed = globs.filter((glob) => glob.includes("/"));
+	const anyDepth = slashed.filter((glob) => glob.startsWith("**/"));
+	const byName = bare.length > 0 ? picomatch(bare, { dot: true, basename: true }) : () => false;
+	const byRelative = slashed.length > 0 ? picomatch(slashed, { dot: true }) : () => false;
+	const byAbsolute = anyDepth.length > 0 ? picomatch(anyDepth, { dot: true }) : () => false;
+	const matcher = (path: string) => {
+		const absolute = resolve(workspace, path);
+		const rel = relative(workspace, absolute);
+		const inWorkspace = rel !== "" && !rel.startsWith("../") && rel !== ".." && !isAbsolute(rel);
+		return byName(absolute) || (inWorkspace && byRelative(rel)) || byAbsolute(absolute);
+	};
+	globMatchers.set(key, matcher);
+	return matcher;
+}
+
+/** Check if a file path (absolute, or relative to the workspace) matches any of the glob patterns. */
+export function matchesGlobs(filePath: string, globs: string[], workspace: string): boolean {
 	if (globs.length === 0) return false;
-	const isMatch = picomatch(globs, { dot: true, matchBase: true });
-	return isMatch(filePath);
+	return globMatcher(globs, workspace)(filePath);
 }
 
 // ---------------------------------------------------------------------------
