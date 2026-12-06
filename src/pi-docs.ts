@@ -96,7 +96,7 @@ function exciseJoinedRange(text: string, start: number, end: number): string {
 
 /** Authored once, deliberately generic: it must not enumerate doc topics that pi may add or remove. */
 export const PI_DOCS_SKILL_DESCRIPTION =
-	"Absolute paths to the installed pi package README, docs/, and examples/ on this machine, plus guidance on which doc to consult for which pi topic. Use for any question or task about pi itself or pi development, including its SDK, extensions, custom tools, themes, skills, TUI, keybindings, models, or pi internals. Read it before implementing pi-related changes.";
+	"Installed pi README, docs/ and examples/ paths. Use for pi questions or tasks (SDK, extensions, custom tools, themes, skills, TUI, keybindings, models, internals) and before changing pi-related code.";
 
 /** The skill body is the captured block verbatim, so it always matches the installed pi's wording. */
 export function renderPiDocsSkillMd(block: string): string {
