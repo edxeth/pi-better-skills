@@ -32,7 +32,9 @@ export { cliSkillPaths, cliSkillsOnly, resultConfirmsSkillBody } from "./skill-c
 
 
 
-const VALID_THINKING = new Set(["off", "minimal", "low", "medium", "high", "xhigh"]);
+// Pi's ModelThinkingLevel values (pi-ai MODEL_THINKING_LEVELS). Pi clamps a
+// level the current model lacks to the nearest one it supports.
+const VALID_THINKING = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
 
 
@@ -612,18 +614,39 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 	// ---------------------------------------------------------------------------
 	// Model/thinking override state
 	// ---------------------------------------------------------------------------
-	// Tracks temporary model/thinking switches from SKILL.md frontmatter.
-	// Originals are captured before the first override and restored on agent_end.
-	// One explicit state flag: the tool_result handler awaits every override
-	// before returning, so agent_end can never restore while an override is
-	// still in flight, and sequential reads never recapture originals.
+	// Tracks temporary model/thinking switches from SKILL.md frontmatter, each
+	// field on its own: the value before this extension's first change in the
+	// run, and the value it set last. agent_end restores a field only when this
+	// extension changed it and it still holds that value, so a choice the user
+	// made during the run stays. Overrides and the restore run one at a time in
+	// call order (overrideChain): parallel tool results cannot capture a
+	// temporary model as the original, and agent_end waits for them.
 
-	let overrideActive = false;
-	let originalModelRef: { provider: string; id: string } | undefined;
-	let originalThinking: string | undefined;
+	type ModelRef = { provider: string; id: string };
+	let modelChange: { original: ModelRef | undefined; applied: ModelRef } | undefined;
+	let thinkingChange: { original: string; applied: string } | undefined;
+	let overrideChain: Promise<void> = Promise.resolve();
 
-	async function applyModelOverride(modelStr: string, ctx: ExtensionContext): Promise<boolean> {
-		if (!modelStr.includes("/")) return false;
+	function serializeOverrides(step: () => Promise<void>): Promise<void> {
+		const next = overrideChain.then(step);
+		overrideChain = next.catch(() => {});
+		return next;
+	}
+
+	const modelRef = (model: { provider: string; id: string } | undefined): ModelRef | undefined =>
+		model ? { provider: model.provider as string, id: model.id } : undefined;
+	const sameModel = (left: ModelRef | undefined, right: ModelRef | undefined) =>
+		left !== undefined && right !== undefined && left.provider === right.provider && left.id === right.id;
+
+	/** Record a thinking level this extension caused: set directly, or moved by its model switch. */
+	function noteThinking(before: string, setDirectly: boolean): void {
+		const now = pi.getThinkingLevel();
+		if (setDirectly || now !== before || thinkingChange) thinkingChange = { original: thinkingChange?.original ?? before, applied: now };
+	}
+
+	/** The model switched to, or undefined when the switch was skipped or failed. */
+	async function applyModelOverride(modelStr: string, ctx: ExtensionContext): Promise<ModelRef | undefined> {
+		if (!modelStr.includes("/")) return undefined;
 
 		const slashIndex = modelStr.indexOf("/");
 		const provider = modelStr.slice(0, slashIndex);
@@ -632,12 +655,12 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 
 		if (!model) {
 			if (ctx.hasUI) ctx.ui.notify(`Skill references unknown model: ${modelStr}`, "warning");
-			return false;
+			return undefined;
 		}
 
 		if (!ctx.modelRegistry.hasConfiguredAuth(model)) {
 			if (ctx.hasUI) ctx.ui.notify(`Skill wants model ${modelStr} but auth is not configured`, "warning");
-			return false;
+			return undefined;
 		}
 
 		// Context window safety: skip if current usage exceeds the target model's window
@@ -650,65 +673,75 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 					"warning",
 				);
 			}
-			return false;
+			return undefined;
 		}
 
-		return await pi.setModel(model as any);
+		let switched: boolean;
+		try {
+			switched = await pi.setModel(model as any);
+		} catch (error) {
+			// Pi's setModel throws when the provider's auth check fails: skipped like missing auth.
+			if (ctx.hasUI) ctx.ui.notify(`Skill wants model ${modelStr} but the switch failed: ${error instanceof Error ? error.message : String(error)}`, "warning");
+			return undefined;
+		}
+		return switched ? modelRef(model) : undefined;
 	}
 
-	async function applySkillOverrides(
-		fields: { model?: string; thinking?: string },
-		ctx: ExtensionContext,
-	): Promise<void> {
+	/**
+	 * Apply one skill's model and thinking level, after every earlier override
+	 * or restore finished. Only skills pi loaded get here (catalogSkillOverrides).
+	 */
+	function applySkillOverrides(fields: { model?: string; thinking?: string }, ctx: ExtensionContext): Promise<void> {
 		const modelStr = fields.model;
 		const thinkingStr = fields.thinking;
-		if (!modelStr && !thinkingStr) return;
-
-		// Capture originals on the first override within the current agent loop
-		if (!overrideActive) {
-			const currentModel = ctx.model;
-			if (currentModel) {
-				originalModelRef = { provider: currentModel.provider as string, id: currentModel.id };
+		if (!modelStr && !thinkingStr) return Promise.resolve();
+		return serializeOverrides(async () => {
+			if (modelStr) {
+				const before = modelRef(ctx.model);
+				const thinkingBefore = pi.getThinkingLevel();
+				const applied = await applyModelOverride(modelStr, ctx);
+				if (applied) {
+					modelChange = { original: modelChange ? modelChange.original : before, applied };
+					// Pi applies the new model's default thinking level on a switch.
+					noteThinking(thinkingBefore, false);
+				}
 			}
-			originalThinking = pi.getThinkingLevel();
-		}
 
-		let applied = false;
-
-		if (modelStr) {
-			const ok = await applyModelOverride(modelStr, ctx);
-			if (ok) applied = true;
-		}
-
-		if (thinkingStr) {
-			if (VALID_THINKING.has(thinkingStr)) {
-				pi.setThinkingLevel(thinkingStr as any);
-				applied = true;
-			} else if (ctx.hasUI) {
-				ctx.ui.notify(`Skill references invalid thinking level: ${thinkingStr}`, "warning");
+			if (thinkingStr) {
+				if (VALID_THINKING.has(thinkingStr)) {
+					const before = pi.getThinkingLevel();
+					pi.setThinkingLevel(thinkingStr as any);
+					noteThinking(before, true);
+				} else if (ctx.hasUI) {
+					ctx.ui.notify(`Skill references invalid thinking level: ${thinkingStr}`, "warning");
+				}
 			}
-		}
-
-		if (applied) overrideActive = true;
+		});
 	}
 
-	async function restoreOriginalState(ctx: ExtensionContext): Promise<void> {
-		if (!overrideActive) return;
-		overrideActive = false;
-
-		if (originalModelRef) {
-			const model = ctx.modelRegistry.find(originalModelRef.provider, originalModelRef.id);
-			if (model) {
-				await pi.setModel(model as any);
+	/** The run's single restore point (agent_end): only fields this extension changed and nobody changed since. */
+	function restoreOriginalState(ctx: ExtensionContext): Promise<void> {
+		return serializeOverrides(async () => {
+			const model = modelChange;
+			const thinking = thinkingChange;
+			modelChange = undefined;
+			thinkingChange = undefined;
+			if (!model && !thinking) return;
+			const thinkingNow = pi.getThinkingLevel();
+			if (model?.original && sameModel(modelRef(ctx.model), model.applied)) {
+				const original = ctx.modelRegistry.find(model.original.provider, model.original.id);
+				if (original) {
+					try {
+						await pi.setModel(original as any);
+					} catch (error) {
+						if (ctx.hasUI) ctx.ui.notify(`Could not restore model ${model.original.provider}/${model.original.id}: ${error instanceof Error ? error.message : String(error)}`, "warning");
+					}
+				}
 			}
-		}
-
-		if (originalThinking) {
-			pi.setThinkingLevel(originalThinking as any);
-		}
-
-		originalModelRef = undefined;
-		originalThinking = undefined;
+			if (thinking && thinkingNow === thinking.applied) pi.setThinkingLevel(thinking.original as any);
+			// A model restore applies that model's default level; keep the level the user chose.
+			else if (pi.getThinkingLevel() !== thinkingNow) pi.setThinkingLevel(thinkingNow as any);
+		});
 	}
 
 	/** Gate for one regex match: may this token span be rewritten at all? */
