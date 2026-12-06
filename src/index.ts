@@ -666,16 +666,27 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		return (start: number, end: number) => isRewritableToken(command, spans, start, end);
 	}
 
-	function rewriteCommand(command: string, cwd: string): string {
+	/**
+	 * The command with skill-relative tokens resolved, and the first token that
+	 * is missing in the directory where it would run.
+	 */
+	function rewriteCommand(command: string, cwd: string): { command: string; missing?: { path: string; dir: string } } {
 		let rewritten = substitutePiPathVars(command, cwd, residency.activeSkill);
+		let missing: { path: string; dir: string } | undefined;
 		// A `cd <dir> && ...` prefix already resolves its relative tokens: judge
 		// them against the directory the command itself enters, not the session
-		// cwd, so correct commands are not blocked (src/command-bases.ts).
+		// cwd, so correct commands are not blocked. Where that directory is
+		// unknown, the token runs as written (src/command-bases.ts).
 		let baseAt = commandBaseLookup(rewritten, cwd);
 		// Quoted or partly quoted shell words, command substitutions inside double
 		// quotes, comments, and heredoc bodies are data, not path invocations:
-		// only plain unquoted tokens are rewritten (src/command-bases.ts).
+		// only plain unquoted tokens in a read or execute position are rewritten
+		// (src/command-bases.ts).
 		let tokenAllowed = rewritableTokenCheck(rewritten);
+		const note = (path: string, dir: string, resolved: string) => {
+			missing ??= { path, dir };
+			return resolved;
+		};
 
 		// Fix sibling-skill references commonly used by composite skills, e.g.
 		// ../exa/scripts/exa.sh from deep-research.
@@ -683,11 +694,12 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		rewritten = rewritten.replace(/(^|[\s"'(=;|&])\.\.\/([a-z0-9-]+)\/([^\s"'`;|&<>)]*)/g, (match, prefix: string, skillName: string, rest: string, offset: number) => {
 			if (!tokenAllowed(offset + prefix.length, offset + match.length)) return match;
 			const originalRelPath = `../${skillName}/${rest}`;
-			if (cwdPathExists(baseAt(offset + prefix.length), originalRelPath)) return match;
+			const base = baseAt(offset + prefix.length);
+			if (base === undefined || cwdPathExists(base, originalRelPath)) return match;
 			const skill = catalog.skills.get(skillName);
 			if (!skill) return match;
-			const candidate = join(skill.baseDir, rest);
-			return existsSync(candidate) ? `${prefix}${maybeQuote(candidate, match)}` : match;
+			const candidate = catalog.resolveRelativeResource(rest, skill);
+			return candidate ? note(originalRelPath, base, `${prefix}${maybeQuote(candidate, match)}`) : match;
 		});
 		if (rewritten !== beforeSiblingPass) {
 			// A changed first pass shifts offsets: rebuild both views.
@@ -701,15 +713,16 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		const relativePathRegex = /(^|[\s\"'(=;|&])((?:\.\/)?[^\s\"'`;|&<>)]*\/[^\s\"'`;|&<>)]*)/g;
 		rewritten = rewritten.replace(relativePathRegex, (match, prefix: string, relPath: string, offset: number) => {
 			if (!tokenAllowed(offset + prefix.length, offset + match.length)) return match;
-			if (cwdPathExists(baseAt(offset + prefix.length), relPath)) return match;
+			const base = baseAt(offset + prefix.length);
+			if (base === undefined || cwdPathExists(base, relPath)) return match;
 			const absolute = catalog.resolveRelativeResource(relPath, residency.activeSkill);
-			if (absolute) return `${prefix}${maybeQuote(absolute, match)}`;
+			if (absolute) return note(relPath, base, `${prefix}${maybeQuote(absolute, match)}`);
 			if (residency.activeSkill) return match;
 			const uniqueSkillResource = catalog.resolveRelativeResource(relPath);
-			return uniqueSkillResource ? `${prefix}${maybeQuote(uniqueSkillResource, match)}` : match;
+			return uniqueSkillResource ? note(relPath, base, `${prefix}${maybeQuote(uniqueSkillResource, match)}`) : match;
 		});
 
-		return rewritten;
+		return { command: rewritten, missing };
 	}
 
 		// ---------------------------------------------------------------------------
@@ -801,6 +814,7 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		firstRead.settle();
 		// Every script of this turn has returned its result by now.
 		nestedCalls = new Map();
+		redirectedReads.clear();
 	});
 
 	// Multi-skill prompts are handled entirely by the extension so both the TUI
@@ -915,6 +929,10 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		return decision;
 	});
 
+	// Top-level reads the guard redirected into a skill folder, by tool call id,
+	// until their result arrives or the turn ends.
+	const redirectedReads = new Map<string, { original: string; resolved: string }>();
+
 	/**
 	 * Path guards for one tool call. Input corrections apply to every call; only
 	 * a top-level read can be a first load, because only its result reaches the model.
@@ -937,11 +955,13 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 			// an unnecessary block/retry for commands like $PI_WORKSPACE/scripts/build.sh.
 			if (/\$\{PI_WORKSPACE\}|\$PI_WORKSPACE\b|\$\{PI_SKILL_DIR\}|\$PI_SKILL_DIR\b/.test(original)) return;
 
-			const rewritten = rewriteCommand(original, ctx.cwd);
+			const { command: rewritten, missing } = rewriteCommand(original, ctx.cwd);
 			if (rewritten !== original) {
+				// Name the missing path, so a model that meant the workspace can tell.
+				const where = missing ? ` ("${missing.path}" does not exist in ${missing.dir}.)` : "";
 				return {
 					block: true,
-					reason: `Blocked unresolved skill-relative resource path. Retry with the resolved command: ${rewritten}`,
+					reason: `Blocked unresolved skill-relative resource path. Retry with the resolved command: ${rewritten}${where}`,
 				};
 			}
 			return;
@@ -955,18 +975,16 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 				};
 			}
 			if (/\$\{PI_WORKSPACE\}|\$PI_WORKSPACE\b|\$\{PI_SKILL_DIR\}|\$PI_SKILL_DIR\b/.test(input.path)) {
-				const resolved = substitutePiPathVars(input.path, ctx.cwd, residency.activeSkill);
-				return {
-					block: true,
-					reason: `Blocked unresolved PI path variable. Retry read with the resolved path: ${resolved}`,
-				};
-			}
-			if (!isAbsolute(input.path) && !cwdPathExists(ctx.cwd, input.path)) {
-				const absolute = catalog.resolveRelativeResource(input.path, residency.activeSkill);
-				if (absolute) input.path = absolute;
-				else if (!residency.activeSkill) {
-					const uniqueSkillResource = catalog.resolveRelativeResource(input.path);
-					if (uniqueSkillResource) input.path = uniqueSkillResource;
+				// The form the system prompt recommends: substitute and let the read run.
+				input.path = substitutePiPathVars(input.path, ctx.cwd, residency.activeSkill);
+			} else if (!isAbsolute(input.path) && !cwdPathExists(ctx.cwd, input.path)) {
+				const original = input.path;
+				const resolved = catalog.resolveRelativeResource(original, residency.activeSkill) ??
+					(residency.activeSkill ? undefined : catalog.resolveRelativeResource(original));
+				if (resolved) {
+					input.path = resolved;
+					// Only a top-level result reaches the model; tool_result adds the note.
+					if (topLevel) redirectedReads.set(event.toolCallId, { original, resolved });
 				}
 			}
 			if (topLevel) firstRead.prepareRead(event as Parameters<typeof firstRead.prepareRead>[0], ctx);
@@ -989,6 +1007,8 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 			return;
 		}
 		const related = takeNestedCalls(event.toolCallId);
+		const redirected = redirectedReads.get(event.toolCallId);
+		redirectedReads.delete(event.toolCallId);
 		// Discovery can complete while the tool ran: result handling must see the skills pi has now.
 		refreshFirstReadIfStale(ctx);
 		if (sessionInitialized) residency.reconcile(ctx);
@@ -1034,8 +1054,11 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		// Every other skill shown whole, for example inside a JSON string, still gets its references.
 		const base = delivered?.content ?? toolEvent.content;
 		const content: any[] = delivery.deliverWholeLoads(toolEvent, base, wholeLoads, plan, ctx);
-		if (!completed && content === base) return delivered;
-		return completed ? { content, details: completed.details } : { content };
+		const result = !completed && content === base ? delivered : completed ? { content, details: completed.details } : { content };
+		if (!redirected) return result;
+		// A read the guard redirected into a skill folder says so, after all other handling.
+		const note = { type: "text" as const, text: `[pi-better-skills: "${redirected.original}" is not in the workspace; this is ${redirected.resolved}]` };
+		return { ...result, content: [...(result?.content ?? event.content), note] };
 	});
 
 	// Restore original model/thinking when the agent finishes processing a user request.

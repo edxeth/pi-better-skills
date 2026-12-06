@@ -57,13 +57,12 @@ it("resolves quoted and relative cd targets", () => {
 	expect(baseFor("echo p && cd a && echo q && cat x", "x")).toBe(dirA);
 });
 
-it("falls back to the enclosing base for unresolvable targets", () => {
-	expect(baseFor("cd $HOME && cat x", "cat")).toBe(root);
-	expect(baseFor("cd ~/skills && cat x", "cat")).toBe(root);
-	expect(baseFor("cd - && cat x", "cat")).toBe(root);
-	expect(baseFor("cd && cat x", "cat")).toBe(root);
-	expect(baseFor("cd missing && cat x", "cat")).toBe(root);
-	expect(baseFor(`cd ${join(root, "a", "nested")}.txt && cat x`, "cat")).toBe(root);
+it("answers unknown after unresolvable or missing targets", () => {
+	expect(baseFor("cd $FOO && cat x", "cat")).toBeUndefined();
+	expect(baseFor("cd ~nobody/skills && cat x", "cat")).toBeUndefined();
+	expect(baseFor("cd - && cat x", "cat")).toBeUndefined();
+	expect(baseFor("cd missing && cat x", "cat")).toBeUndefined();
+	expect(baseFor(`cd ${join(root, "a", "nested")}.txt && cat x`, "cat")).toBeUndefined();
 });
 
 it("restores the base after pipeline and background subshells", () => {
@@ -78,14 +77,15 @@ it("keeps a leading cd past a semicolon but reverts a conditionally joined cd", 
 	expect(baseFor("cd a && cat i; cat x", "cat x")).toBe(dirA);
 	expect(baseFor("true || cd a; cat x", "x")).toBe(root);
 	expect(baseFor("false && cd a; cat x", "x")).toBe(root);
-	expect(baseFor("echo p && cd a && cat i; cat x", "cat x")).toBe(root);
+	// echo may fail before the cd: two possible cwds, so unknown.
+	expect(baseFor("echo p && cd a && cat i; cat x", "cat x")).toBeUndefined();
 });
 
 it("denies the exemption across mixed conditional chains", () => {
 	expect(baseFor("true || cd a && cat x", "x")).toBe(root);
 	expect(baseFor("false && cd a || cat x", "x")).toBe(root);
 	// A cd whose own redirection may fail is not certain either.
-	expect(baseFor(`cd ${dirA} > ${join(root, "missing", "out")} && : || cat x`, "x")).toBe(root);
+	expect(baseFor(`cd ${dirA} > ${join(root, "missing", "out")} && : || cat x`, "x")).toBeUndefined();
 });
 
 it("saves and restores the whole state across nested scopes", () => {
@@ -121,13 +121,15 @@ it("skips heredoc bodies and comments", () => {
 
 it("treats a here-string as a word and a heredoc newline as a boundary", () => {
 	expect(baseFor("cat <<< hello\ncd b\ncat x", "x")).toBe(join(root, "b"));
+	// The redirected cd may fail: dirA or root, so unknown (not dirA).
 	const chained = `cd a && cd ${root} <<'EOF'\nEOF\ncat x`;
-	expect(baseFor(chained, "cat x")).toBe(root);
+	expect(baseFor(chained, "cat x")).toBeUndefined();
 });
 
 it("keeps scanning heredoc header lines and reads spaced delimiters", () => {
+	// cat may fail before the header line's cd: unknown, not dirA.
 	const headerChain = `cd a && cat <<'EOF' && cd ${root}\nEOF\ncat x`;
-	expect(baseFor(headerChain, "cat x")).toBe(root);
+	expect(baseFor(headerChain, "cat x")).toBeUndefined();
 	const spaced = `cd a; cat << EOF\nEOF\ncd ${root}\ncat x`;
 	expect(baseFor(spaced, "cat x")).toBe(root);
 });
@@ -138,29 +140,33 @@ it("resolves compact separators at the token start", () => {
 	expect(baseFor("cd a\nreferences/run.sh", "references/run.sh")).toBe(dirA);
 });
 
-it("maps unproven positions to the session cwd, never to a remembered skill base", () => {
+it("maps unproven positions to unknown, never to a remembered skill base", () => {
 	expect(baseFor(`cd ${dirA}; true && cd ${root}; cat x`, "x")).toBe(root);
-	expect(baseFor(`grep -q z f || cd ${dirA}; cd subdir; cat x`, "x")).toBe(root);
+	expect(baseFor(`grep -q z f || cd ${dirA}; cd subdir; cat x`, "x")).toBeUndefined();
 	// State-cap overflow must not manufacture certainty either.
 	const overflow = `cd ${dirA}; grep -q z f || cd ${dirB}; grep -q z f || cd ${dirNested}; grep -q z f || cd '${dirSpace}'; grep -q z f || cd subdir; grep -q z f || cd ${root}; cat x`;
-	expect(baseFor(overflow, "x")).toBe(root);
+	expect(baseFor(overflow, "x")).toBeUndefined();
 });
 
 it("resolves relative cd targets per possible cwd", () => {
 	// a/subdir and <root>/subdir both exist: after a fork with unknown
 	// outcome, the follow-up cd cannot be proven to land in either one.
-	expect(baseFor(`grep -q z f || cd a; cd subdir; cat x`, "x")).toBe(root);
+	expect(baseFor(`grep -q z f || cd a; cd subdir; cat x`, "x")).toBeUndefined();
 	expect(baseFor("cd a && cd nested && cat x", "x")).toBe(dirNested);
 });
 
-it("fails the chain when a bare cd target is missing", () => {
-	expect(baseFor(`cd ${join(root, "missing")} && cd ${dirA}; cat x`, "x")).toBe(root);
-	expect(baseFor(`cd ${dirA}; cd ${join(root, "missing")} || cd ${root}; cat x`, "x")).toBe(root);
+it("treats a missing cd target as one the command may create", () => {
+	// The missing directory can exist by the time the cd runs: either cwd is possible.
+	expect(baseFor(`cd ${join(root, "missing")} && cd ${dirA}; cat x`, "x")).toBeUndefined();
+	expect(baseFor(`cd ${dirA}; cd ${join(root, "missing")} || cd ${root}; cat x`, "x")).toBeUndefined();
+	// Its || branch runs only where the cd failed, in the old cwd.
+	expect(baseFor(`cd ${dirA}; cd ${join(root, "missing")} || cat x`, "x")).toBe(dirA);
 });
 
 it("pins builtin constants only for complete, unredirected words", () => {
-	expect(baseFor(`true > ${join(root, "missing", "out")} && cd ${dirA}; cat x`, "x")).toBe(root);
-	expect(baseFor(`true"missing" && cd ${dirA}; cat x`, "x")).toBe(root);
+	// Unpinned outcomes leave both cwds possible: unknown, not dirA.
+	expect(baseFor(`true > ${join(root, "missing", "out")} && cd ${dirA}; cat x`, "x")).toBeUndefined();
+	expect(baseFor(`true"missing" && cd ${dirA}; cat x`, "x")).toBeUndefined();
 	expect(baseFor("false || cd b && cat x", "x")).toBe(dirB);
 });
 
@@ -179,7 +185,7 @@ it("clears dead-branch effects and restores command position across scopes", () 
 });
 
 it("keeps heredocs inside their scope and reads operator-bounded delimiters", () => {
-	expect(baseFor(`cd ${dirA}; cat <<EOF $(:\n) && cd ${root}\nEOF\ncat x`, "x")).toBe(root);
+	expect(baseFor(`cd ${dirA}; cat <<EOF $(:\n); cd ${root}\nEOF\ncat x`, "x")).toBe(root);
 	expect(baseFor(`cd ${dirA}; cat <<EOF $(" ")\nEOF\ncat x`, "x")).toBe(dirA);
 	expect(baseFor(`cd ${dirA}; cat <<EOF; cd ${root}\nEOF\ncat x`, "x")).toBe(root);
 });
@@ -210,6 +216,56 @@ it("ignores cd inside words and quoted strings", () => {
 	expect(baseFor("cdbuild a && cat x", "cat")).toBe(root);
 	expect(baseFor('echo "cd a && cat x"', "x")).toBe(root);
 	expect(baseFor("echo 'cd a' && cat x", "cat")).toBe(root);
+});
+
+// Item: cd targets in the home directory resolve like absolute paths (os.homedir()).
+it("resolves home-directory cd targets", () => {
+	const previousHome = process.env.HOME;
+	process.env.HOME = root;
+	try {
+		for (const target of ["~/a", "$HOME/a", "${HOME}/a", '"$HOME/a"', '"$HOME"/a', '"${HOME}/a"']) {
+			expect(baseFor(`cd ${target} && cat x`, "cat x")).toBe(dirA);
+		}
+		expect(baseFor("cd ~ && cat x", "cat x")).toBe(root);
+		expect(baseFor("cd && cd a && cat x", "cat x")).toBe(dirA);
+		// Single quotes keep $HOME literal; ~user is not resolved.
+		expect(baseFor("cd '$HOME/a' && cat x", "cat x")).toBeUndefined();
+		expect(baseFor("cd ~nobody/a && cat x", "cat x")).toBeUndefined();
+		expect(baseFor("cd $HOMEDIR/a && cat x", "cat x")).toBeUndefined();
+	} finally {
+		if (previousHome === undefined) delete process.env.HOME;
+		else process.env.HOME = previousHome;
+	}
+});
+
+// Item: 2>&1, >&2, <&3, &>file, &>>file and >|file are redirections, not background or pipe operators.
+it("reads & and | inside redirections as part of the redirection", () => {
+	for (const redirection of ["2>&1", ">&2", "<&0", "&>out", "&>> out", ">|out", "2>&1 | head"]) {
+		expect(baseFor(`cd a && cat i ${redirection}; cat x`, "cat x")).toBe(dirA);
+	}
+	// A real background operator still restores the foreground directory.
+	expect(baseFor("cd a && cat i & cat x", "cat x")).toBe(root);
+});
+
+// Item: a cd, pushd or popd whose target is not proven makes later positions unknown.
+it("answers unknown after a cd whose target cannot be proven", () => {
+	expect(baseFor('cd "$DIR" && cat x', "cat x")).toBeUndefined();
+	expect(baseFor("cd missing && cat x", "cat x")).toBeUndefined();
+	expect(baseFor("git clone u missing; cd missing && cat x", "cat x")).toBeUndefined();
+	expect(baseFor("cd missing; cat x", "cat x")).toBeUndefined();
+	expect(baseFor("cd - && cat x", "cat x")).toBeUndefined();
+	expect(baseFor("pushd a && cat x", "cat x")).toBe(dirA);
+	expect(baseFor("pushd && cat x", "cat x")).toBeUndefined();
+	expect(baseFor("popd && cat x", "cat x")).toBeUndefined();
+	expect(baseFor("cd $(echo a) && cat x", "cat x")).toBeUndefined();
+	// A substitution in the cd target keeps the scopes balanced.
+	expect(baseFor("(cd $(echo a) && cat i); cat x", "cat x")).toBe(root);
+	// Positions before any cd, a failing cd's || branch, and proven cds stay known.
+	expect(baseFor("cat y; cd missing && cat x", "cat y")).toBe(root);
+	expect(baseFor("cd missing || cat x", "cat x")).toBe(root);
+	expect(baseFor('cd "$DIR" && cd /tmp && cat x', "cat x")).toBe("/tmp");
+	// Ambiguous joins are unknown, not the session cwd.
+	expect(baseFor("echo p && cd a && cat i; cat x", "cat x")).toBeUndefined();
 });
 
 describe("plainWordSpans", () => {
@@ -304,6 +360,24 @@ describe("isRewritableToken", () => {
 		expect(allowed("echo x;a/b", "a/b")).toBe(true);
 		expect(allowed("echo $(cat a/b)", "a/b")).toBe(true);
 		expect(allowed("cat a/b", "a/b")).toBe(true);
+	});
+
+	// Item: only read or execute positions; redirections with & keep the command together.
+	it("requires a read or execute position", () => {
+		expect(allowed("cat x 2>&1 a/b", "a/b")).toBe(true);
+		expect(allowed("cat x >&2 a/b", "a/b")).toBe(true);
+		expect(allowed("cat x &>out a/b", "a/b")).toBe(true);
+		expect(allowed("cat x >|out a/b", "a/b")).toBe(true);
+		expect(allowed("cat < a/b", "a/b")).toBe(true);
+		expect(allowed("echo x > a/b", "a/b")).toBe(false);
+		expect(allowed("echo x &>a/b", "a/b")).toBe(false);
+		expect(allowed("cat <<< a/b", "a/b")).toBe(false);
+		expect(allowed("rm a/b", "a/b")).toBe(false);
+		expect(allowed("sed -i s/x/y/ a/b", "a/b")).toBe(false);
+		expect(allowed("cp a/b c/d", "c/d")).toBe(false);
+		expect(allowed("cp a/b c/d", "a/b")).toBe(true);
+		expect(allowed("env -C dir a/b", "a/b")).toBe(false);
+		expect(allowed("while read l; do a/b; done", "a/b")).toBe(true);
 	});
 
 	it("rejects quoted, partly quoted, escaped, and fragment tokens", () => {

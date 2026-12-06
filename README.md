@@ -57,7 +57,15 @@ Read reference/troubleshooting.md before continuing.
 
 If the relative path does not exist in the workspace, the native `read` and `bash` tools fall back to the skill resource. Existing workspace files and directories take precedence, even when a skill contains the same path. Use `$PI_SKILL_DIR/path` or an absolute skill path to select the bundled resource explicitly. `$PI_SKILL_DIR` is the folder of the active skill. That is the skill that a `/skill:name` prompt invokes, or the skill whose `SKILL.md` the agent read last. After a prompt that invokes several skills, no skill is active until the agent reads a `SKILL.md` file.
 
-Path checks use Pi's workspace directory. They do not interpret directory changes inside shell commands. Custom tools keep their own path semantics.
+A `read` of `$PI_SKILL_DIR/path` or `$PI_WORKSPACE/path` runs with the variable replaced. When a relative `read` path falls back to the skill folder, the result ends with a short note that names the original path and the skill file that was read.
+
+For `bash`, the extension blocks a command only when the evidence is strong, and the block reason contains the corrected command and the path that is missing in the workspace. When in doubt, the command runs unchanged. A path is corrected only when all of these hold:
+
+- It is a plain, unquoted word that is missing in the directory where it runs, and a regular file in the skill. Directories (`tests/`, `examples/`) and paths with a segment that starts with a dot (`.git`, `.pi/skills`) are never corrected.
+- It is a command that runs (`scripts/run.sh`, also after `sudo`, `env`, `NAME=value`, `time`, `nice`, `nohup`, `command`, `exec`, `timeout`, or `xargs`), a file read with `<`, an argument of a reader or interpreter (`cat`, `head`, `sed`, `grep`, `jq`, `bash`, `python3`, `node`, and similar), or a source of `cp`, `install`, or `rsync`. Output redirections (`>`, `>>`, `2>`, `&>`), `sed -i`, `perl -i`, and commands such as `rm`, `mv`, `tee`, `touch`, `mkdir`, `git`, or `find` are never corrected.
+- The directory where it runs is known. The extension follows `cd` and `pushd` into directories that exist, including `~`, `$HOME`, and `${HOME}`. After a `cd` to a variable, a missing directory, `cd -`, or `popd`, and after a `cd` that may or may not have run, the directory is unknown, and later paths are not corrected.
+
+Custom tools keep their own path semantics.
 
 ### Less path babysitting
 

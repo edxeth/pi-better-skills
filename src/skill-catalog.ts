@@ -217,7 +217,18 @@ function cleanRelativePath(relPath: string): string | undefined {
 	if (isAbsolute(relPath) || /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(relPath) || relPath.startsWith("$")) return undefined;
 	const clean = relPath.replace(/^\.\//, "");
 	if (!clean || clean === "." || clean.startsWith("../")) return undefined;
+	// A segment that starts with a dot (.git, .pi, ..) never names a bundled resource.
+	if (clean.split("/").some((segment) => segment.startsWith("."))) return undefined;
 	return clean;
+}
+
+/** Only regular files are skill resources: never a directory such as tests/ or scripts/. */
+function isRegularFile(path: string): boolean {
+	try {
+		return statSync(path).isFile();
+	} catch {
+		return false;
+	}
 }
 
 function isInsideDir(path: string, dir: string): boolean {
@@ -230,7 +241,7 @@ function resolveSkillResource(skill: SkillRecord, relPath: string): string | und
 	const clean = cleanRelativePath(relPath);
 	if (!clean) return undefined;
 	const candidate = resolve(skill.baseDir, clean);
-	return isInsideDir(candidate, skill.baseDir) && existsSync(candidate) ? candidate : undefined;
+	return isInsideDir(candidate, skill.baseDir) && isRegularFile(candidate) ? candidate : undefined;
 }
 
 export function cwdPathExists(cwd: string, relPath: string): boolean {
@@ -313,7 +324,7 @@ export function createSkillCatalog(options: { onCatalogChange?: () => void } = {
 		const matches: string[] = [];
 		for (const skill of skills.values()) {
 			const candidate = resolve(skill.baseDir, clean);
-			if (isInsideDir(candidate, skill.baseDir) && existsSync(candidate)) matches.push(candidate);
+			if (isInsideDir(candidate, skill.baseDir) && isRegularFile(candidate)) matches.push(candidate);
 		}
 		return matches.length === 1 ? matches[0] : undefined;
 	}

@@ -147,6 +147,13 @@ describe("quoted and partly quoted shell words pass through untouched", () => {
 		// The token class swallows `=` (one token `X=references/guide.md`), so
 		// assignment values never resolve and were never blocked: pin that.
 		["assignment-style word", "X=references/guide.md"],
+		// Plain tokens outside a read or execute position (README: the guard
+		// blocks only strong evidence; tests/path-guard.test.ts covers the rule).
+		["unquoted sibling assignment", "X=../fixture/references/guide.md"],
+		["unquoted sibling option value of printf", "printf '%s' --path=../fixture/references/guide.md"],
+		["here-string operand (data, not a file)", "cat <<< references/guide.md"],
+		// A cd into a missing directory leaves the directory unknown.
+		["token after a cd into a missing directory", "cd missing-dir && cat references/guide.md"],
 	])("keeps %s unblocked and byte-identical", async (_name, command) => {
 		const project = await setup();
 		try {
@@ -176,11 +183,7 @@ describe("plain unquoted tokens still resolve and block", () => {
 			`echo \`cat ${join("/SKILLDIR", "references/guide.md")}\``,
 		],
 		["sibling-skill reference", "cat ../fixture/references/guide.md", `cat ${join("/SKILLDIR", "references/guide.md")}`],
-		["unquoted sibling assignment", "X=../fixture/references/guide.md", `X=${join("/SKILLDIR", "references/guide.md")}`],
-		["unquoted sibling option value", "printf '%s' --path=../fixture/references/guide.md", `printf '%s' --path=${join("/SKILLDIR", "references/guide.md")}`],
-		// The here-string operand is plain unquoted word text, so the contract
-		// keeps correcting it (operand-as-data is a separate open question).
-		["here-string operand", "cat <<< references/guide.md", `cat <<< ${join("/SKILLDIR", "references/guide.md")}`],
+		["unquoted sibling option value of a reader", "grep --file=../fixture/references/guide.md x", `grep --file=${join("/SKILLDIR", "references/guide.md")} x`],
 		[
 			"token after a heredoc body",
 			"cat <<'EOF'\nreferences/guide.md\nEOF\ncat references/guide.md",
@@ -195,11 +198,6 @@ describe("plain unquoted tokens still resolve and block", () => {
 			"sibling rewrite shifts offsets before the general pass",
 			`cat ../fixture/references/guide.md "$(cat references/guide.md)"`,
 			`cat ${join("/SKILLDIR", "references/guide.md")} "$(cat references/guide.md)"`,
-		],
-		[
-			"cd into a missing directory keeps the session cwd",
-			`cd ${join("/ROOT", "missing")} && cat references/guide.md`,
-			`cd ${join("/ROOT", "missing")} && cat ${join("/SKILLDIR", "references/guide.md")}`,
 		],
 		[
 			"plain token after an ANSI-C quoted word",
@@ -244,9 +242,11 @@ describe("plain unquoted tokens still resolve and block", () => {
 					.replaceAll(join("/SKILLDIR", ""), join(project.skillDir, ""))
 					.replaceAll(join("/ROOT", ""), project.root);
 			const resolved = substitute(suggestion);
+			// The reason names the first path missing in the workspace.
+			const missing = command.includes("../fixture/") ? "../fixture/references/guide.md" : "references/guide.md";
 			expect(await project.decide(substitute(command))).toEqual({
 				blocked: true,
-				reason: `Blocked unresolved skill-relative resource path. Retry with the resolved command: ${resolved}`,
+				reason: `Blocked unresolved skill-relative resource path. Retry with the resolved command: ${resolved} ("${missing}" does not exist in ${project.root}.)`,
 			});
 		} finally {
 			project.cleanup();
@@ -259,7 +259,7 @@ describe("plain unquoted tokens still resolve and block", () => {
 			const quoted = `'${join(project.skillDir, "references/guide.md").replaceAll("'", `'"'"'`)}'`;
 			expect(await project.decide("cat references/guide.md")).toEqual({
 				blocked: true,
-				reason: `Blocked unresolved skill-relative resource path. Retry with the resolved command: cat ${quoted}`,
+				reason: `Blocked unresolved skill-relative resource path. Retry with the resolved command: cat ${quoted} ("references/guide.md" does not exist in ${project.root}.)`,
 			});
 		} finally {
 			project.cleanup();
