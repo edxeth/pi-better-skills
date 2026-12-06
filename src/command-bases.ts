@@ -642,6 +642,26 @@ const isSpanFrame = (frame: Frame): frame is SpanFrame =>
  * stray closers) marks at most its own remainder.
  */
 export function plainWordSpans(command: string): PlainSpan[] {
+	return scanShellWords(command).spans;
+}
+
+/**
+ * The command without its shell comments: a `#` where a new word may start
+ * (outside quotes and heredoc bodies, also right after `;`) through the line end.
+ */
+export function withoutShellComments(command: string): string {
+	const { comments } = scanShellWords(command);
+	let result = "";
+	let cursor = 0;
+	for (const { start, end } of comments) {
+		result += command.slice(cursor, start);
+		cursor = end;
+	}
+	return result + command.slice(cursor);
+}
+
+function scanShellWords(command: string): { spans: PlainSpan[]; comments: Array<{ start: number; end: number }> } {
+	const comments: Array<{ start: number; end: number }> = [];
 	const words: Array<{ start: number; end: number; word: Word }> = [];
 	let commands = 0;
 	const frames: Frame[] = [{
@@ -899,6 +919,7 @@ export function plainWordSpans(command: string): PlainSpan[] {
 		// A comment starts only where a new word may start; `x\ #` stays a word.
 		if (ch === "#" && sf.word === null && sf.afterSeparator) {
 			const end = command.indexOf("\n", i);
+			comments.push({ start: i, end: end === -1 ? length : end });
 			i = end === -1 ? length : end;
 			continue;
 		}
@@ -1005,7 +1026,7 @@ export function plainWordSpans(command: string): PlainSpan[] {
 	// Decide only after every enclosing word is complete: a late quote suffix
 	// must also protect words inside an earlier substitution.
 	const positions = readOrExecWords(command, words);
-	return words.map(({ start, end, word }) => ({ start, end, eligible: eligibleOf(word), position: positions.has(word) }));
+	return { spans: words.map(({ start, end, word }) => ({ start, end, eligible: eligibleOf(word), position: positions.has(word) })), comments };
 }
 
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*\+?=/;

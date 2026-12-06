@@ -1950,6 +1950,9 @@ describe("load evidence tiers", () => {
 	for (const [label, command] of [
 		["holds the text SKILL.md", "cat notes/rules.md; echo SKILL.md"],
 		["names the skill only in a shell comment", "cat notes/rules.md # SKILL_PATH"],
+		// Review F6: a comment right after ; is still a comment.
+		["names the skill only in a comment after ;", "cat notes/rules.md;# SKILL_PATH"],
+		["names the skill only on a // comment line", "cat notes/rules.md\n  // SKILL_PATH"],
 		["names another skill", "head -n 2 .pi/skills/other-guide/SKILL.md; cat notes/rules.md"],
 	] as const) {
 		it("does not count three shared lines from a call that " + label, async () => {
@@ -1962,6 +1965,23 @@ describe("load evidence tiers", () => {
 
 			expect(shared.content.length).toBe(1);
 			expect(read.args).toEqual({ path });
+		});
+	}
+
+	// Review F6: a # inside quotes starts no comment, and a // inside a line (a URL) is no comment either:
+	// the skill path after them still names the skill.
+	for (const [label, command] of [
+		["a quoted #", `printf ' # not-a-comment\\n'; sed -n '100,102p' ${SKILL_REL}`],
+		["a double-quoted #", `echo "a # b"; sed -n '100,102p' ${SKILL_REL}`],
+		["a URL", `echo see https://example.invalid/x; sed -n '100,102p' ${SKILL_REL}`],
+	] as const) {
+		it("still names the skill after " + label, async () => {
+			const project = await setup({ [SKILL_REL]: longSkill("long-guide", 400) });
+
+			const window = await project.run("bash", { command });
+
+			expect(window.content.length).toBe(2);
+			expect(window.content[1]!.text).toContain(END_MARKER);
 		});
 	}
 

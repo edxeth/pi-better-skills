@@ -4,6 +4,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import picomatch from "picomatch";
 import { parseFrontmatter, type Skill, type SlashCommandInfo } from "@earendil-works/pi-coding-agent";
 import { neutralizeDynamicPlaceholders } from "./skill-refs";
+import { withoutShellComments } from "./command-bases";
 
 /**
  * The skill catalog: immutable SkillDocument records (one parse per file
@@ -47,9 +48,14 @@ export function realpathOrResolve(path: string): string {
 	}
 }
 
-/** A tool input string without its line comments (shell or Python `#`, JavaScript `//`) that start a line or follow whitespace. */
+/**
+ * A tool input string without its comments: a shell or Python `#` comment where the shell
+ * scan sees one (outside quotes, at a word start, also right after `;`), and a line whose
+ * first non-blank characters are `//`. A `//` inside a line (a URL) stays. When in doubt
+ * nothing is stripped: a missed comment is the safer error.
+ */
 export function withoutComments(text: string): string {
-	return text.replace(/(^|\s)(?:#|\/\/)[^\n]*/g, "$1");
+	return withoutShellComments(text).replace(/^[ \t]*\/\/[^\n]*/gm, "");
 }
 
 export function normalizeSkillText(text: string): string {
