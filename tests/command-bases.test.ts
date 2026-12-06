@@ -238,6 +238,35 @@ it("resolves home-directory cd targets", () => {
 	}
 });
 
+// Review F5: the shell resolves cd with its own HOME and CDPATH; when the command changes them, or the
+// environment sets CDPATH for a bare relative target, the guard cannot know the directory.
+it("answers unknown for a cd after the command assigns HOME or CDPATH, or under an inherited CDPATH", () => {
+	const previous = process.env.CDPATH;
+	delete process.env.CDPATH;
+	try {
+		for (const prefix of ["HOME=/elsewhere; ", "export HOME=/elsewhere; ", "export HOME; ", "env HOME=/x true; ", "CDPATH=/elsewhere; ", "export CDPATH=/elsewhere && ", "unset CDPATH; "]) {
+			expect([prefix, baseFor(`${prefix}cd a && cat x`, "cat x")]).toEqual([prefix, undefined]);
+		}
+		expect(baseFor("HOME=/elsewhere; cd ~ && cat x", "cat x")).toBeUndefined();
+		// Controls: no assignment, an assignment after the cd, another variable.
+		expect(baseFor("cd a && cat x", "cat x")).toBe(dirA);
+		expect(baseFor("cd a && HOME=/x; cat x", "cat x")).toBe(dirA);
+		expect(baseFor("MYHOME=/x; cd a && cat x", "cat x")).toBe(dirA);
+		expect(baseFor("echo $HOME; cd a && cat x", "cat x")).toBe(dirA);
+
+		process.env.CDPATH = dirB;
+		expect(baseFor("cd a && cat x", "cat x")).toBeUndefined();
+		expect(baseFor("cd ./a && cat x", "cat x")).toBe(dirA);
+		expect(baseFor("cd a/../a && cat x", "cat x")).toBeUndefined();
+		expect(baseFor(`cd ${dirA} && cat x`, "cat x")).toBe(dirA);
+		expect(baseFor("cd b/../a && cd ../b && cat x", "cat x")).toBeUndefined();
+		expect(baseFor(`cd ${dirA} && cd ../b && cat x`, "cat x")).toBe(dirB);
+	} finally {
+		if (previous === undefined) delete process.env.CDPATH;
+		else process.env.CDPATH = previous;
+	}
+});
+
 // Item: 2>&1, >&2, <&3, &>file, &>>file and >|file are redirections, not background or pipe operators.
 it("reads & and | inside redirections as part of the redirection", () => {
 	for (const redirection of ["2>&1", ">&2", "<&0", "&>out", "&>> out", ">|out", "2>&1 | head"]) {

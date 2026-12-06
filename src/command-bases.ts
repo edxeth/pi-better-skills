@@ -20,7 +20,8 @@ import { isAbsolute, resolve } from "node:path";
  * moves a successful run to the unknown cwd: the command may create the
  * directory first (`git clone ... repo; cd repo`). `~`, `$HOME`, and
  * `${HOME}` at the start of an unquoted or double-quoted target, and a bare
- * `cd`, resolve to the home directory. Redirections (`2>&1`, `>&2`, `<&3`,
+ * `cd`, resolve to the home directory. A `cd` after command text that sets
+ * HOME or CDPATH, or a CDPATH-searched target while CDPATH is set, is unknown. Redirections (`2>&1`, `>&2`, `<&3`,
  * `&>file`, `&>>file`, `>|file`) are not list or pipeline operators. Subshells
  * (`(...)`, `$(...)`, backticks) save the complete enclosing state —
  * including command position and pending heredocs — and start an independent
@@ -63,6 +64,11 @@ const homeDirectory = (): string => process.env.HOME || homedir();
 /** The cwd of a state whose directory is not known statically. */
 const UNKNOWN = "\0unknown";
 const DELIMITER_STOP = /[\s;|&()<>`]/;
+/**
+ * Command text that assigns, exports, or unsets HOME or CDPATH (also through `env`): a later
+ * `cd` resolves with values the guard cannot know. A plain check, not shell evaluation.
+ */
+const SETS_DIR_VARS = /(?:^|[^\w$])(?:HOME|CDPATH)\+?=|\b(?:export|unset|readonly|declare|typeset|local)\b[^\n;&|]*\b(?:HOME|CDPATH)\b/;
 const MAX_TRACKED_CWDS = 5;
 
 function isDirectory(path: string): boolean {
@@ -506,8 +512,12 @@ export function commandBaseLookup(command: string, cwd: string): (offset: number
 				let k = j;
 				while (k < length && /[ \t]/.test(command[k])) k++;
 				const bare = k >= length || /[\n;|&)`#]/.test(command[k]);
+				// An inherited CDPATH applies to a relative target that does not start with ./ or ../.
+				if (process.env.CDPATH && !isAbsolute(arg) && !/^\.\.?(?:\/|$)/.test(arg)) dynamic = true;
 				effect = { arg, bare, dynamic };
 			}
+			// HOME or CDPATH changed earlier in this command: the shell's cd target is unknown.
+			if (SETS_DIR_VARS.test(command.slice(0, i))) effect = { ...effect, dynamic: true };
 			scope.pipelineCd = effect;
 			atCommandStart = false;
 			scope.awaitingOperand = false;

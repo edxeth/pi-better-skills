@@ -197,6 +197,9 @@ describe("bash guard lets correct or doubtful commands run", () => {
 		["here-string operand", "cat <<< references/guide.md"],
 		["sibling assignment", "X=../fixture/references/guide.md"],
 		["sibling option value of printf", "printf '%s' --path=../fixture/references/guide.md"],
+		// Review F5: HOME or CDPATH set by the command makes the cd target unknown.
+		["cd home after HOME=", "HOME=/tmp; cd ~ && cat references/guide.md"],
+		["cd after CDPATH=", "CDPATH=/tmp; cd .git && cat references/guide.md"],
 		// Review F4: a reader's pattern operand is data, not a file.
 		["grep pattern operand", "grep references/guide.md notes.md"],
 		["rg pattern operand", "rg -n references/guide.md notes.md"],
