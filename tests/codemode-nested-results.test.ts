@@ -475,15 +475,16 @@ describe("per-skill provenance of references, decoration and residency", () => {
 		});
 	});
 
-	// F1 (trust boundary), with the shell disabled: nothing can run, and only the direct skill's own placeholder is touched.
+	// F1 (trust boundary): only the direct skill's own placeholder runs (its skill lies in PI_CODING_AGENT_DIR/skills, a trusted root); one beside it stays exact.
 	it("touches only the direct skill's own placeholder, never one in output beside it", async () => {
 		const parent = skill("relay-parent", ["# Unique parent", "First unique parent instruction line.", "Own placeholder !`echo OWN-SENTINEL` here.", "Last unique parent instruction line."]);
 		const neighbor = skill("relay-neighbor", ["# Unique neighbor", "First unique neighbor instruction.", "Neighbor placeholder !`echo ADJACENT-SENTINEL` here.", "Last unique neighbor instruction."]);
 		await run({ "relay-parent": parent, "relay-neighbor": neighbor }, async (built) => {
 			const code = readAs(built, "relay-parent") + "text(a);\nconst b = await tools.bash({command: " + catGlob(built, "relay-neighbor") + "});\ntext(b.output);";
 			const text = (await runScriptBlocks(built, "go", code)).join("\n");
-			expect(text).toContain("Own placeholder [dynamic shell skipped: untrusted skill root] here.");
+			expect(text).toContain("Own placeholder OWN-SENTINEL here.");
 			expect(text).toContain("Neighbor placeholder !`echo ADJACENT-SENTINEL` here.");
+			expect(text).not.toContain("Neighbor placeholder ADJACENT-SENTINEL here.");
 			expect(text.split("<skill_context>").length - 1).toBe(1);
 		});
 	});
