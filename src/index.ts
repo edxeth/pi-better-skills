@@ -291,25 +291,75 @@ type ResolvedInlineSkillMatch = {
 	replacement: InlineSkillReplacement;
 };
 
+/**
+ * The spans of fenced code blocks (``` or ~~~ fences; an unclosed fence runs
+ * to the end) and of inline code spans (a run of backticks up to the next run
+ * of the same length). A `/skill:` token inside them is literal text.
+ */
+function codeSpans(text: string): Array<[number, number]> {
+	const fences: Array<[number, number]> = [];
+	let open: { char: string; length: number; start: number } | undefined;
+	let offset = 0;
+	for (const line of text.split("\n")) {
+		const end = offset + line.length;
+		const marker = line.match(/^ {0,3}(`{3,}|~{3,})/)?.[1];
+		if (open) {
+			if (marker && marker[0] === open.char && marker.length >= open.length && line.trim() === marker) {
+				fences.push([open.start, end]);
+				open = undefined;
+			}
+		} else if (marker) open = { char: marker[0]!, length: marker.length, start: offset };
+		offset = end + 1;
+	}
+	if (open) fences.push([open.start, text.length]);
+	const spans = [...fences];
+	const runs = [...text.matchAll(/`+/g)].filter((run) => !fences.some(([start, end]) => run.index! >= start && run.index! < end));
+	for (let i = 0; i < runs.length; i++) {
+		const close = runs.findIndex((run, j) => j > i && run[0].length === runs[i]![0].length);
+		if (close < 0) continue; // a lone backtick run is text
+		spans.push([runs[i]!.index!, runs[close]!.index! + runs[close]![0].length]);
+		i = close;
+	}
+	return spans;
+}
+
 function findInlineSkillMatches(text: string): InlineSkillMatch[] {
+	const code = codeSpans(text);
 	return [...text.matchAll(INLINE_SKILL_TOKEN)]
 		.map((match) => ({ match, start: match.index ?? 0 }))
-		.filter(({ start }) => start === 0 || /\s/.test(text[start - 1] ?? ""));
+		.filter(({ start }) => start === 0 || /\s/.test(text[start - 1] ?? ""))
+		.filter(({ start }) => !code.some(([from, to]) => start >= from && start < to));
+}
+
+/**
+ * The skill a token names, and the name's length in the token: the whole name,
+ * or else the name without trailing `.`, `-` and `_` characters, which then
+ * stay in the text (`Use /skill:alpha.` ends a sentence).
+ */
+function resolveTokenName(
+	name: string,
+	resolve: (name: string) => InlineSkillRef | undefined,
+): { skill: InlineSkillRef; length: number } | undefined {
+	const whole = resolve(name);
+	if (whole) return { skill: whole, length: name.length };
+	const trimmed = name.replace(/[._-]+$/, "");
+	const skill = trimmed && trimmed !== name ? resolve(trimmed) : undefined;
+	return skill ? { skill, length: trimmed.length } : undefined;
 }
 
 /** Decide whether one resolved token is stripped or rendered as a bare name. */
 function makeInlineSkillReplacement(
 	text: string,
-	match: RegExpMatchArray,
+	tokenLength: number,
 	start: number,
 	name: string,
 ): InlineSkillReplacement {
 	const leading = text.slice(0, start).trim() === "";
-	const restTrimmed = text.slice(start + match[0].length).trimStart();
+	const restTrimmed = text.slice(start + tokenLength).trimStart();
 	const keepBareName = restTrimmed.startsWith("/") && !restTrimmed.startsWith("/skill:");
 	return {
 		start,
-		end: start + match[0].length,
+		end: start + tokenLength,
 		name: leading && !keepBareName ? "" : name,
 	};
 }
@@ -324,8 +374,9 @@ function resolveInlineSkillMatch(
 ): ResolvedInlineSkillMatch | undefined {
 	const { match, start } = candidate;
 	if (start === 0 && !includeLeading) return undefined; // leading skill -> pi core expands ordinary single-skill prompts
-	const skill = resolve(match[1]);
-	if (!skill) return undefined; // unknown skill: leave token verbatim
+	const named = resolveTokenName(match[1]!, resolve);
+	if (!named) return undefined; // unknown skill: leave token verbatim
+	const { skill } = named;
 
 	let body: string;
 	try {
@@ -337,7 +388,7 @@ function resolveInlineSkillMatch(
 	const inner = decorate ? decorate(body, skill) : body;
 	return {
 		display: formatInlineSkillDisplay(skill, inner),
-		replacement: makeInlineSkillReplacement(text, match, start, skill.name),
+		replacement: makeInlineSkillReplacement(text, "/skill:".length + named.length, start, skill.name),
 	};
 }
 
