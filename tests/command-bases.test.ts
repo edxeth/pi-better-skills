@@ -248,6 +248,14 @@ it("answers unknown for a cd after the command assigns HOME or CDPATH, or under 
 			expect([prefix, baseFor(`${prefix}cd a && cat x`, "cat x")]).toEqual([prefix, undefined]);
 		}
 		expect(baseFor("HOME=/elsewhere; cd ~ && cat x", "cat x")).toBeUndefined();
+		// Closure F5: any word HOME or CDPATH (read, declare, local) other than the expansion counts.
+		for (const prefix of ["read HOME <<< /elsewhere; ", "read -r CDPATH < f; ", "declare -x HOME=/x; ", "printf -v HOME /x; "]) {
+			expect([prefix, baseFor(`${prefix}cd ~ && cat x`, "cat x")]).toEqual([prefix, undefined]);
+			expect([prefix, baseFor(`${prefix}cd a && cat x`, "cat x")]).toEqual([prefix, undefined]);
+			// An absolute target does not depend on HOME or CDPATH.
+			expect([prefix, baseFor(`${prefix}cd ${dirA} && cat x`, "cat x")]).toEqual([prefix, dirA]);
+		}
+		expect(baseFor("echo ${HOME}; cd a && cat x", "cat x")).toBe(dirA);
 		// Controls: no assignment, an assignment after the cd, another variable.
 		expect(baseFor("cd a && cat x", "cat x")).toBe(dirA);
 		expect(baseFor("cd a && HOME=/x; cat x", "cat x")).toBe(dirA);
@@ -412,7 +420,7 @@ describe("isRewritableToken", () => {
 	// Review F4: the first positional argument of a pattern reader is its pattern or program, not a file,
 	// unless an option gave the pattern; option values that are not files stay data.
 	it("treats a pattern reader's pattern or program operand as data", () => {
-		for (const program of ["grep", "egrep", "fgrep", "rg", "sed", "awk", "jq", "yq"]) {
+		for (const program of ["grep", "egrep", "fgrep", "rg", "sed", "awk", "jq"]) {
 			expect(allowed(`${program} a/b notes.txt`, "a/b")).toBe(false);
 			expect(allowed(`${program} pat a/b`, "a/b")).toBe(true);
 		}
@@ -450,7 +458,6 @@ describe("isRewritableToken", () => {
 		expect(allowed("python3 a/b.py c/d.md", "c/d.md")).toBe(false);
 		expect(allowed("python3 -u a/b.py", "a/b.py")).toBe(true);
 		expect(allowed("bash -x a/b.sh c/d", "a/b.sh")).toBe(true);
-		expect(allowed("node --require x a/b.js", "a/b.js")).toBe(true);
 		expect(allowed("bun run a/b.ts c/d", "a/b.ts")).toBe(true);
 		expect(allowed("bun run a/b.ts c/d", "c/d")).toBe(false);
 		for (const command of [
@@ -474,7 +481,59 @@ describe("isRewritableToken", () => {
 		]) {
 			expect([command, allowed(command, "a/b")]).toEqual([command, false]);
 		}
-		expect(allowed("php -f a/b.php c/d", "a/b.php")).toBe(true);
+	});
+
+	// Closure F9/F4: each rewritable tool has one table of known options; an option outside it, or any
+	// in-place form, leaves every token of that simple command as written. Removed tools rewrite nothing.
+	it("rewrites nothing in a simple command with an option its tool does not know", () => {
+		for (const command of [
+			"awk --include=inplace '{print}' a/b",
+			"awk -i inplace '{print}' a/b",
+			"sed -i s/x/y/ a/b",
+			"sed -ni p a/b",
+			"sed --in-place=.bak s/x/y/ a/b",
+			"grep --exclude '*.bak' a/b notes.txt",
+			"grep --exclude '*.bak' pat a/b",
+			"grep --color=always -n TODO a/b",
+			"rg --unknown-flag TODO a/b",
+			"jq --args .a a/b",
+			"cp --remove-destination a/b x",
+			"cp -t dir a/b",
+			"python3 -m black a/b",
+			"python3 -X dev a/b",
+			"node --require x a/b",
+			"bash -c x a/b",
+			"bash --norc a/b",
+			"bun --cwd x a/b",
+			"less a/b",
+			"more a/b",
+			"yq . a/b",
+			"install a/b x",
+			"rsync a/b x",
+			"deno run a/b",
+			"php -f a/b",
+		]) {
+			expect([command, allowed(command, "a/b")]).toEqual([command, false]);
+		}
+		for (const command of [
+			"grep -rn TODO a/b",
+			"grep -A 2 -i TODO a/b",
+			"rg -e TODO a/b",
+			"sed -n -e 1p a/b",
+			"awk -F : '{print}' a/b",
+			"jq -r .a a/b",
+			"head -n 5 a/b",
+			"cat --unknown a/b",
+			"cp -rf a/b x",
+			"bash -eux a/b",
+			"bash -o pipefail a/b",
+			"python3 -uB a/b",
+			"node a/b",
+			"bun a/b",
+			"bun run a/b",
+		]) {
+			expect([command, allowed(command, "a/b")]).toEqual([command, true]);
+		}
 	});
 
 	// Extra B: the value of an option that names an output is never rewritten; reader option values that are files still are.

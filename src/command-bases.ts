@@ -20,8 +20,9 @@ import { isAbsolute, resolve } from "node:path";
  * moves a successful run to the unknown cwd: the command may create the
  * directory first (`git clone ... repo; cd repo`). `~`, `$HOME`, and
  * `${HOME}` at the start of an unquoted or double-quoted target, and a bare
- * `cd`, resolve to the home directory. A `cd` after command text that sets
- * HOME or CDPATH, or a CDPATH-searched target while CDPATH is set, is unknown. Redirections (`2>&1`, `>&2`, `<&3`,
+ * `cd`, resolve to the home directory. A home-relative or relative `cd` after
+ * command text that names HOME or CDPATH (other than `$HOME`/`${HOME}`), or a
+ * CDPATH-searched target while CDPATH is set, is unknown. Redirections (`2>&1`, `>&2`, `<&3`,
  * `&>file`, `&>>file`, `>|file`) are not list or pipeline operators. Subshells
  * (`(...)`, `$(...)`, backticks) save the complete enclosing state —
  * including command position and pending heredocs — and start an independent
@@ -65,10 +66,11 @@ const homeDirectory = (): string => process.env.HOME || homedir();
 const UNKNOWN = "\0unknown";
 const DELIMITER_STOP = /[\s;|&()<>`]/;
 /**
- * Command text that assigns, exports, or unsets HOME or CDPATH (also through `env`): a later
- * `cd` resolves with values the guard cannot know. A plain check, not shell evaluation.
+ * The word HOME or CDPATH other than the expansions `$HOME`/`${HOME}` (`HOME=`, `read HOME`,
+ * `export`, `unset`, `declare`, ...): the command may change them, so a later home-relative or
+ * relative `cd` resolves with values the guard cannot know. A plain check, not shell evaluation.
  */
-const SETS_DIR_VARS = /(?:^|[^\w$])(?:HOME|CDPATH)\+?=|\b(?:export|unset|readonly|declare|typeset|local)\b[^\n;&|]*\b(?:HOME|CDPATH)\b/;
+const MENTIONS_DIR_VARS = /(?<![\w$])(?<!\$\{)(?:HOME|CDPATH)(?!\w)/;
 const MAX_TRACKED_CWDS = 5;
 
 function isDirectory(path: string): boolean {
@@ -455,6 +457,7 @@ export function commandBaseLookup(command: string, cwd: string): (offset: number
 			while (j < length && /[ \t]/.test(command[j])) j++;
 			// No argument: `cd` goes home, `pushd` swaps the stack, `popd` pops it.
 			let effect: CdEffect = { arg: homeDirectory(), bare: true, dynamic: dirCommand !== "cd" };
+			let homeRelative = true;
 			if (j < length && !SEPARATOR.test(command[j]) && command[j] !== "#") {
 				let arg = "";
 				// Expansions and globs outside single quotes make the target unknown.
@@ -471,6 +474,7 @@ export function commandBaseLookup(command: string, cwd: string): (offset: number
 				};
 				// A leading ~, $HOME, or ${HOME} (unquoted or double-quoted) is the home directory.
 				const home = /^(?:~|"?\$HOME|"?\$\{HOME\})(?=$|[\/\s;|&)`"])/.exec(command.slice(j));
+				homeRelative = Boolean(home);
 				if (home) {
 					arg = homeDirectory();
 					j += home[0].length;
@@ -516,8 +520,8 @@ export function commandBaseLookup(command: string, cwd: string): (offset: number
 				if (process.env.CDPATH && !isAbsolute(arg) && !/^\.\.?(?:\/|$)/.test(arg)) dynamic = true;
 				effect = { arg, bare, dynamic };
 			}
-			// HOME or CDPATH changed earlier in this command: the shell's cd target is unknown.
-			if (SETS_DIR_VARS.test(command.slice(0, i))) effect = { ...effect, dynamic: true };
+			// HOME or CDPATH named earlier in this command: a home-relative or relative target is unknown.
+			if ((homeRelative || !isAbsolute(effect.arg)) && MENTIONS_DIR_VARS.test(command.slice(0, i))) effect = { ...effect, dynamic: true };
 			scope.pipelineCd = effect;
 			atCommandStart = false;
 			scope.awaitingOperand = false;
@@ -1032,177 +1036,152 @@ function scanShellWords(command: string): { spans: PlainSpan[]; comments: Array<
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*\+?=/;
 /** Reserved words that start a compound command: the next word is a command word. */
 const RESERVED = new Set(["if", "then", "elif", "else", "do", "while", "until", "!", "{"]);
-/** Programs whose arguments name files they read or run (PATTERN_READERS and INTERPRETERS have their own rules). */
-const READERS = new Set([
-	"cat", "head", "tail", "less", "more", "bat", "nl", "wc", "file", "stat", "ls", "diff", "cmp", "source", ".",
-]);
 /**
- * Readers whose first positional argument is a pattern or program (data), unless an option
- * gave it (`pattern`). `values`: options that take a separate value (data unless in `files`);
- * `files`: options whose value is a file the program reads; `pairs`: options that take two
- * values; `dataAfter`: options after which every positional is data (jq --args).
+ * Programs whose every non-option argument is a file they read or run. They cannot write
+ * files, so an option they have that the guard does not know is harmless.
  */
-type PatternReader = { pattern: string[]; values: string[]; files: string[]; pairs?: string[]; dataAfter?: string[] };
-const GREP: PatternReader = {
-	pattern: ["-e", "-f", "--regexp", "--file"],
-	values: ["-e", "-f", "-m", "-A", "-B", "-C", "-d", "-D", "--regexp", "--file", "--max-count", "--after-context", "--before-context", "--context", "--label"],
+const READERS = new Set(["cat", "head", "tail", "bat", "nl", "wc", "file", "stat", "ls", "diff", "cmp", "source", "."]);
+/**
+ * The options the guard knows for a tool whose arguments it may rewrite. `flags` take no
+ * value; `values` take one that is data; `files` take one that is a file the tool reads;
+ * `pattern` options give the pattern or program (so no positional is one); `pairs` take
+ * two data values. Any other option, an in-place form included, leaves every token of the
+ * simple command as written.
+ */
+type OptionTable = { flags: string[]; values?: string[]; files?: string[]; pattern?: string[]; pairs?: string[] };
+const GREP: OptionTable = {
+	flags: [
+		"-i", "-v", "-n", "-l", "-L", "-c", "-o", "-q", "-s", "-r", "-R", "-h", "-H", "-w", "-x", "-E", "-F", "-G", "-P", "-a", "-I",
+		"--ignore-case", "--invert-match", "--line-number", "--files-with-matches", "--files-without-match", "--count",
+		"--only-matching", "--quiet", "--silent", "--no-messages", "--recursive", "--dereference-recursive", "--no-filename",
+		"--with-filename", "--word-regexp", "--line-regexp", "--extended-regexp", "--fixed-strings", "--basic-regexp", "--perl-regexp", "--text",
+	],
+	values: ["-e", "-m", "-A", "-B", "-C", "--regexp", "--max-count", "--after-context", "--before-context", "--context"],
 	files: ["-f", "--file"],
+	pattern: ["-e", "-f", "--regexp", "--file"],
 };
-const PATTERN_READERS: Record<string, PatternReader> = {
+/** Tools whose first positional is the pattern or program unless an option gave it. */
+const PATTERN_TOOLS: Record<string, OptionTable> = {
 	grep: GREP,
 	egrep: GREP,
 	fgrep: GREP,
 	rg: {
-		...GREP,
-		values: [...GREP.values, "-g", "-t", "-T", "-j", "-M", "-r", "--glob", "--iglob", "--type", "--type-not", "--threads", "--max-columns", "--replace", "--type-add"],
+		flags: [
+			"-i", "-v", "-n", "-N", "-l", "-c", "-o", "-q", "-w", "-x", "-F", "-P", "-s", "-S", "-u", "-H", "-I", "-U",
+			"--ignore-case", "--invert-match", "--line-number", "--no-line-number", "--files-with-matches", "--count", "--only-matching",
+			"--quiet", "--word-regexp", "--line-regexp", "--fixed-strings", "--case-sensitive", "--smart-case", "--hidden", "--no-ignore",
+			"--with-filename", "--no-filename", "--multiline", "--follow", "--no-heading", "--heading",
+		],
+		values: ["-e", "-m", "-A", "-B", "-C", "-g", "-t", "-T", "--regexp", "--max-count", "--after-context", "--before-context", "--context", "--glob", "--iglob", "--type", "--type-not"],
+		files: ["-f", "--file"],
+		pattern: ["-e", "-f", "--regexp", "--file"],
 	},
-	sed: { pattern: ["-e", "-f", "--expression", "--file"], values: ["-e", "-f", "-l", "--expression", "--file", "--line-length"], files: ["-f", "--file"] },
-	awk: { pattern: ["-f", "--file"], values: ["-f", "-v", "-F", "--file", "--assign", "--field-separator"], files: ["-f", "--file"] },
+	sed: {
+		flags: ["-n", "-E", "-r", "-s", "-u", "-z", "--quiet", "--silent", "--regexp-extended", "--separate", "--unbuffered", "--null-data", "--posix", "--debug"],
+		values: ["-e", "--expression"],
+		files: ["-f", "--file"],
+		pattern: ["-e", "-f", "--expression", "--file"],
+	},
+	awk: { flags: [], values: ["-F", "-v", "--field-separator", "--assign"], files: ["-f", "--file"], pattern: ["-f", "--file"] },
 	jq: {
-		pattern: ["-f", "--from-file"],
-		values: ["-f", "-L", "--from-file", "--indent"],
+		flags: [
+			"-r", "-j", "-c", "-n", "-e", "-s", "-S", "-C", "-M", "-a", "-R", "--raw-output", "--join-output", "--compact-output",
+			"--null-input", "--exit-status", "--slurp", "--sort-keys", "--color-output", "--monochrome-output", "--ascii-output", "--raw-input", "--tab",
+		],
+		values: ["--indent"],
 		files: ["-f", "--from-file"],
-		pairs: ["--arg", "--argjson", "--slurpfile", "--rawfile"],
-		dataAfter: ["--args", "--jsonargs"],
+		pattern: ["-f", "--from-file"],
+		pairs: ["--arg", "--argjson"],
 	},
-	yq: { pattern: ["--from-file"], values: ["-I", "-p", "-o", "--indent", "--input-format", "--output-format", "--from-file"], files: ["--from-file"] },
 };
+/** cp reads every operand but the last; any option outside these flags rewrites nothing. */
+const CP: OptionTable = { flags: ["-r", "-R", "-a", "-p", "-f", "-v", "-n"] };
 /**
- * Interpreters: only the script operand (the first positional) is an execute position; the
- * script's arguments are data. `program`: options that supply the program (or an in-place
- * edit, or stdin) instead of a script, after which nothing in the command is a position;
- * `values`: options that take a separate value; `script`: options whose value is the script;
- * `subcommands`: a leading positional after which the next positional is the script; `noScript`:
- * leading positionals that run no script file.
+ * Interpreters: only the script operand is an execute position, and only when every word
+ * between the interpreter and the script is one of its harmless leading flags (`flags`, a
+ * cluster of these letters; `pipefail`: `-o pipefail`) or, first, one of its `words`.
+ * Anything else (`-c`, `-e`, `-m`, `-i`, `-p`, an unknown option) rewrites nothing.
  */
-type Interpreter = { program: string[]; values: string[]; script?: string[]; subcommands?: string[]; noScript?: string[] };
-const SHELL: Interpreter = { program: ["-c", "-s"], values: ["-o", "-O", "+o", "+O"] };
-const INTERPRETERS: Record<string, Interpreter> = {
-	bash: SHELL,
-	sh: SHELL,
-	zsh: SHELL,
-	python: { program: ["-c", "-m"], values: ["-W", "-X", "-c", "-m"] },
-	python3: { program: ["-c", "-m"], values: ["-W", "-X", "-c", "-m"] },
-	node: { program: ["-e", "-p", "--eval", "--print"], values: ["-r", "--require", "--import", "--loader", "-C", "--conditions", "--env-file"] },
-	bun: { program: ["-e", "-p", "--eval", "--print"], values: ["-r", "--preload", "--cwd", "--env-file", "--config", "-c"], subcommands: ["run"], noScript: ["x", "test", "install", "add", "remove", "build", "eval"] },
-	deno: { program: ["--eval"], values: ["--config", "-c", "--import-map", "-L", "--log-level"], subcommands: ["run"], noScript: ["eval", "repl", "test", "fmt", "lint", "task", "install", "compile"] },
-	ruby: { program: ["-e", "-n", "-p", "-i"], values: ["-I", "-r", "-C", "-E", "-e"] },
-	perl: { program: ["-e", "-E", "-n", "-p", "-i"], values: ["-I", "-M", "-m", "-e", "-E"] },
-	php: { program: ["-r", "-B", "-R", "-F", "-E"], values: ["-c", "-d", "-z", "-r", "-B", "-R", "-F", "-E", "-f"], script: ["-f"] },
-};
+type Interpreter = { flags?: RegExp; pipefail?: boolean; words?: string[] };
+const SHELL: Interpreter = { flags: /^-[eulx]+$/, pipefail: true };
+const PYTHON: Interpreter = { flags: /^-[uBOEsS]+$/ };
+const INTERPRETERS: Record<string, Interpreter> = { bash: SHELL, sh: SHELL, zsh: SHELL, python: PYTHON, python3: PYTHON, node: {}, bun: { words: ["run"] } };
 /** Builtins that only print or test their arguments: they create no file, so their arguments are not created paths. */
 const PRINTERS = new Set(["echo", "printf", "test", "[", ":", "true", "false"]);
-/** Options whose value names an output: never a position, in either form (`--output=PATH`, `-o PATH`). */
+/** Options whose value names an output: never a position of a reader, in either form (`--output=PATH`, `-o PATH`). */
 const OUTPUT_OPTIONS = new Set(["o", "out", "output", "outfile", "output-file", "log", "log-file", "save", "write", "dest", "destination", "target"]);
 
-/** A short option cluster (`-ne`, `-C3`): each flag, and the attached value of a value-taking one. */
-function shortCluster(word: string, values: readonly string[]): { flags: string[]; valueOption?: string; attached: boolean } {
-	const flags: string[] = [];
-	for (let index = 1; index < word.length; index++) {
-		const flag = "-" + word[index];
-		flags.push(flag);
-		if (values.includes(flag)) return { flags, valueOption: flag, attached: index + 1 < word.length };
-	}
-	return { flags, attached: false };
-}
+type Arg = { text: string; word: Word; start: number };
 
 /**
- * Positions among the arguments of a pattern reader: the first positional is the pattern
- * unless an option gave one; file-valued option values and the remaining positionals are files.
+ * A tool's arguments read by its option table: the positionals, the words of file-valued
+ * options, and whether an option gave the pattern. Undefined when an option is not in the
+ * table: nothing about the command is proven then.
  */
-function patternReaderPositions(spec: PatternReader, args: ReadonlyArray<{ text: string; word: Word }>, positions: Set<Word>): void {
+function scanOptions(table: OptionTable, args: readonly Arg[]): { operands: Word[]; files: Word[]; patternGiven: boolean } | undefined {
+	const valued = (option: string) => Boolean(table.values?.includes(option) || table.files?.includes(option));
+	const operands: Word[] = [];
+	const files: Word[] = [];
 	let patternGiven = false;
 	let optionsEnded = false;
-	let dataOnly = false;
-	const files: Word[] = [];
-	const operands: Word[] = [];
 	for (let index = 0; index < args.length; index++) {
 		const { text, word } = args[index]!;
-		if (!optionsEnded && text === "--") {
+		if (optionsEnded || !text.startsWith("-") || text === "-") {
+			operands.push(word);
+			continue;
+		}
+		if (text === "--") {
 			optionsEnded = true;
 			continue;
 		}
-		if (!optionsEnded && text.startsWith("-") && text.length > 1) {
-			let option: string;
-			let attached: boolean;
-			if (text.startsWith("--")) {
-				option = text.split("=")[0]!;
-				attached = text.includes("=");
-			} else {
-				const cluster = shortCluster(text, spec.values);
-				if (cluster.flags.some((flag) => spec.pattern.includes(flag))) patternGiven = true;
-				option = cluster.valueOption ?? "";
-				attached = cluster.attached;
+		let option = "";
+		let attached = false;
+		if (text.startsWith("--")) {
+			option = text.split("=")[0]!;
+			attached = text.includes("=");
+			if (table.flags.includes(option) && !attached) continue;
+			if (!valued(option) && !table.pairs?.includes(option)) return undefined;
+		} else {
+			// A short cluster (`-rn`, `-C3`): flags, then at most one value-taking option.
+			for (let at = 1; at < text.length; at++) {
+				const flag = "-" + text[at];
+				if (table.flags.includes(flag)) continue;
+				if (!valued(flag)) return undefined;
+				option = flag;
+				attached = at + 1 < text.length;
+				break;
 			}
-			if (spec.pattern.includes(option)) patternGiven = true;
-			if (spec.dataAfter?.includes(option)) dataOnly = true;
-			if (spec.pairs?.includes(option)) {
-				index += 2;
-				continue;
-			}
-			if (!spec.values.includes(option)) continue;
-			if (attached) {
-				// `--file=x` keeps its word; an attached short value (`-fx`) is no plain path token.
-				if (spec.files.includes(option) && text.startsWith("--")) files.push(word);
-				continue;
-			}
-			const value = args[index + 1];
-			if (value && spec.files.includes(option)) files.push(value.word);
-			index++;
+			if (!option) continue;
+		}
+		if (table.pattern?.includes(option)) patternGiven = true;
+		if (table.pairs?.includes(option)) {
+			if (attached) return undefined;
+			index += 2;
 			continue;
 		}
-		operands.push(word);
-		if (dataOnly && operands.length > 1) operands.pop();
+		if (attached) {
+			// `--file=x` keeps its word (the part after = can be rewritten); `-fx` is no plain path token.
+			if (table.files?.includes(option) && text.startsWith("--")) files.push(word);
+			continue;
+		}
+		const value = args[index + 1];
+		if (value && table.files?.includes(option)) files.push(value.word);
+		index++;
 	}
-	for (const word of files) positions.add(word);
-	for (const word of patternGiven ? operands : operands.slice(1)) positions.add(word);
+	return { operands, files, patternGiven };
 }
 
-/**
- * Positions among the arguments of an interpreter: its script operand only. A program given
- * by an option (or an in-place edit) leaves the command without positions.
- */
-function interpreterPositions(spec: Interpreter, args: ReadonlyArray<{ text: string; word: Word }>, positions: Set<Word>): void {
-	let subcommandSeen = false;
-	for (let index = 0; index < args.length; index++) {
-		const { text, word } = args[index]!;
-		if (text === "--") {
-			const next = args[index + 1];
-			if (next) positions.add(next.word);
-			return;
-		}
-		if ((text.startsWith("-") || text.startsWith("+")) && text.length > 1) {
-			let option: string;
-			let attached: boolean;
-			let programGiven: boolean;
-			if (text.startsWith("--")) {
-				option = text.split("=")[0]!;
-				attached = text.includes("=");
-				programGiven = spec.program.includes(option);
-			} else {
-				const cluster = shortCluster(text, spec.values);
-				programGiven = cluster.flags.some((flag) => spec.program.includes(flag)) || spec.program.includes(text.slice(0, 2));
-				option = cluster.valueOption ?? "";
-				attached = cluster.attached;
-			}
-			if (programGiven) return;
-			if (!spec.values.includes(option)) continue;
-			if (!attached) {
-				const value = args[index + 1];
-				if (value && spec.script?.includes(option)) positions.add(value.word);
-				if (spec.script?.includes(option)) return;
-				index++;
-			}
-			continue;
-		}
-		if (!subcommandSeen && spec.noScript?.includes(text)) return;
-		if (!subcommandSeen && spec.subcommands?.includes(text)) {
-			subcommandSeen = true;
-			continue;
-		}
-		positions.add(word);
-		return;
+/** The script operand of an interpreter, when only harmless leading words come before it. */
+function interpreterScript(spec: Interpreter, args: readonly Arg[]): Word | undefined {
+	let index = 0;
+	while (index < args.length) {
+		const text = args[index]!.text;
+		if (spec.flags?.test(text) || (index === 0 && spec.words?.includes(text))) index++;
+		else if (spec.pipefail && text === "-o" && args[index + 1]?.text === "pipefail") index += 2;
+		else break;
 	}
+	const script = args[index];
+	return script && !/^[-+]/.test(script.text) ? script.word : undefined;
 }
 
 /** Whether an option word names an output (OUTPUT_OPTIONS), and whether its value is attached (`--output=x`). */
@@ -1211,8 +1190,48 @@ function outputOption(text: string): { attached: boolean } | undefined {
 	const name = text.replace(/^--?/, "").split("=")[0]!;
 	return OUTPUT_OPTIONS.has(name) ? { attached: text.includes("=") } : undefined;
 }
-/** Programs that read every argument except the last (the destination). */
-const COPIERS = new Set(["cp", "install", "rsync"]);
+
+/**
+ * The read or execute positions among one simple command's arguments, or undefined when
+ * the command has a form the guard does not know (no token of it may be rewritten then).
+ * `created` receives the arguments that may name a file the command creates.
+ */
+function argumentPositions(program: string, args: readonly Arg[], created: Array<{ text: string; start: number }>): Word[] | undefined {
+	const tool = PATTERN_TOOLS[program];
+	if (tool) {
+		const scan = scanOptions(tool, args);
+		if (!scan) return undefined;
+		return [...scan.files, ...(scan.patternGiven ? scan.operands : scan.operands.slice(1))];
+	}
+	if (program === "cp") {
+		const scan = scanOptions(CP, args);
+		if (!scan) return undefined;
+		const destination = args.at(-1);
+		if (destination) created.push(destination);
+		return scan.operands.slice(0, -1);
+	}
+	const interpreter = INTERPRETERS[program];
+	if (interpreter) {
+		const script = interpreterScript(interpreter, args);
+		return script ? [script] : undefined;
+	}
+	if (READERS.has(program)) {
+		const files: Word[] = [];
+		for (let index = 0; index < args.length; index++) {
+			const { text, word } = args[index]!;
+			const output = outputOption(text);
+			if (output) {
+				// The value of an output option is never a position.
+				if (!output.attached) index++;
+				continue;
+			}
+			if (!text.startsWith("-")) files.push(word);
+		}
+		return files;
+	}
+	if (!PRINTERS.has(program)) created.push(...args);
+	return [];
+}
 /**
  * Wrappers that run the command after them: options that take a separate
  * value, options that change the directory or skip the run (stop), leading
@@ -1234,12 +1253,14 @@ const WRAPPERS: Record<string, Wrapper> = {
 /**
  * The words in a read or execute position: a simple command's command word
  * (after leading assignments, reserved words, and the WRAPPERS), every
- * argument of a READERS program, the file operands of a PATTERN_READERS
- * program (none for an in-place edit), the script operand of an INTERPRETERS
- * program, every argument but the last of a COPIERS program, and `<file`
- * targets. Output redirection targets, here-string operands, the values of
- * output options (OUTPUT_OPTIONS), and the arguments of any other program
- * are not positions. A path the command creates before it reads it (an
+ * non-option argument of a READERS program, the file operands of a
+ * PATTERN_TOOLS program, the script operand of an INTERPRETERS program, every
+ * operand but the last of `cp`, and `<file` targets (argumentPositions). A
+ * simple command with an option outside its tool's table, or with words
+ * before an interpreter's script that are not its harmless flags, has no
+ * positions at all. Output redirection targets, here-string operands, the
+ * values of a reader's output options (OUTPUT_OPTIONS), and the arguments of
+ * any other program are not positions. A path the command creates before it reads it (an
  * output redirection target, an argument of another program, a copy's
  * destination, earlier in the text) is not a position at the later read.
  *
@@ -1253,8 +1274,11 @@ function readOrExecWords(command: string, words: Array<{ start: number; end: num
 	// Words that may create the file they name, with their offsets (extra C).
 	const created: Array<{ text: string; start: number }> = [];
 	const byCommand = new Map<number, Array<{ text: string; word: Word; start: number }>>();
+	// `<file` targets by simple command: positions unless that command has an unknown form.
+	const inputs: Word[] = [];
+	const unknownForms = new Set<number>();
 	for (const { start, end, word } of words) {
-		if (word.redirect === "in") positions.add(word);
+		if (word.redirect === "in") inputs.push(word);
 		if (word.redirect === "out") created.push({ text: command.slice(start, end), start });
 		if (word.redirect !== null || word.fd) continue;
 		const argv = byCommand.get(word.cmd) ?? [];
@@ -1294,36 +1318,19 @@ function readOrExecWords(command: string, words: Array<{ start: number; end: num
 			}
 		}
 		if (stopped || k >= argv.length) continue;
-		positions.add(argv[k].word);
 		const program = argv[k].text.slice(argv[k].text.lastIndexOf("/") + 1);
-		// Output option values are never positions (extra B).
-		const args: typeof argv = [];
-		for (let index = k + 1; index < argv.length; index++) {
-			const output = outputOption(argv[index]!.text);
-			if (output) {
-				if (!output.attached) index++;
-				continue;
-			}
-			args.push(argv[index]!);
+		const args = argv.slice(k + 1);
+		const found = argumentPositions(program, args, created);
+		if (!found) {
+			// An unknown form: nothing is rewritten, and any argument may be a file it creates.
+			unknownForms.add(argv[k].word.cmd);
+			created.push(...args);
+			continue;
 		}
-		const pattern = PATTERN_READERS[program];
-		const interpreter = INTERPRETERS[program];
-		if (pattern) {
-			const inPlace = (program === "sed" && args.some(({ text }) => /^-[A-Za-z]*i/.test(text) || text.startsWith("--in-place"))) ||
-				(program === "awk" && args.some(({ text }, index) => /^-i(?:inplace)?$/.test(text) && (text === "-iinplace" || args[index + 1]?.text === "inplace")));
-			if (!inPlace) patternReaderPositions(pattern, args, positions);
-		} else if (interpreter) {
-			interpreterPositions(interpreter, args, positions);
-		} else if (READERS.has(program)) {
-			for (const arg of args) positions.add(arg.word);
-		} else if (COPIERS.has(program)) {
-			for (const arg of args.slice(0, -1)) positions.add(arg.word);
-			const destination = args.at(-1);
-			if (destination) created.push(destination);
-		} else if (!PRINTERS.has(program)) {
-			for (const arg of argv.slice(k + 1)) created.push(arg);
-		}
+		positions.add(argv[k].word);
+		for (const word of found) positions.add(word);
 	}
+	for (const word of inputs) if (!unknownForms.has(word.cmd)) positions.add(word);
 	// Extra C: a later occurrence of a path the command may have created is not rewritten.
 	const pathOf = (text: string) => text.slice(text.lastIndexOf("=") + 1).replace(/^\.\//, "");
 	for (const { start, end, word } of words) {

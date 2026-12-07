@@ -219,6 +219,18 @@ describe("bash guard lets correct or doubtful commands run", () => {
 		["create then read with a redirection", "echo hi > references/guide.md; cat references/guide.md"],
 		["touch then read", "touch scripts/run.sh; cat scripts/run.sh"],
 		["copy then run", "cp notes.md scripts/run.sh && sh ./scripts/run.sh"],
+		// Closure F9/F4: an option outside the tool's table, or an in-place form, rewrites nothing.
+		["awk --include=inplace", "awk --include=inplace '{print}' references/guide.md"],
+		["awk -i inplace with a program", "awk -i inplace '{gsub(/a/,\"b\");print}' references/guide.md"],
+		["sed -i on a reference", "sed -i s/a/b/ references/guide.md"],
+		["sed --in-place=.bak on a reference", "sed --in-place=.bak s/a/b/ references/guide.md"],
+		["grep --exclude with a separate value", "grep --exclude '*.bak' references/guide.md notes.md"],
+		["grep with an unknown option", "grep --color=always -n TODO references/guide.md"],
+		["ruby -pi on a reference", "ruby -pi -e 1 references/guide.md"],
+		["cp with an unknown option", "cp --remove-destination references/guide.md x"],
+		// Closure F5: any write or mention of HOME makes a home-relative cd unknown.
+		["cd home after read HOME", "read HOME <<< /tmp; cd ~ && cat references/guide.md"],
+		["cd home after declare HOME", "declare HOME=/tmp; cd && cat references/guide.md"],
 	])("lets %s run", async (_name, command) => {
 		expect(await decide(command.replaceAll("SKILL", skillDir))).toEqual({ blocked: false });
 	});
@@ -259,6 +271,9 @@ describe("bash guard still blocks strong evidence", () => {
 		// Extra A: the script operand still blocks; its arguments stay as written.
 		["interpreter with script arguments", "python3 scripts/tool.py out/report.md", "scripts/tool.py"],
 		["read before a later create", "cat references/guide.md; touch references/guide.md", "references/guide.md"],
+		// Closure round: the must-block examples kept by the option tables.
+		["head -n", "head -n 5 references/guide.md", "references/guide.md"],
+		["cp to a dot-slash destination", "cp references/guide.md ./out.md", "references/guide.md"],
 	])("blocks %s", async (_name, command, token) => {
 		const resolved = token.startsWith("../fixture/") ? S(token.slice("../fixture/".length)) : S(token.replace(/^\.\//, ""));
 		const expected = command.replace(token, resolved);
