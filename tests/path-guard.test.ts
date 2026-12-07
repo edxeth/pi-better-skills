@@ -231,7 +231,37 @@ describe("bash guard lets correct or doubtful commands run", () => {
 		// Closure F5: any write or mention of HOME makes a home-relative cd unknown.
 		["cd home after read HOME", "read HOME <<< /tmp; cd ~ && cat references/guide.md"],
 		["cd home after declare HOME", "declare HOME=/tmp; cd && cat references/guide.md"],
+		// Whole-line rule: an unknown command word anywhere leaves every token as written.
+		["a substitution run as the command", "$(cat references/guide.md)"],
+		["xargs running a skill script", "ls | xargs -n 1 scripts/run.sh"],
+		["a read before a later create", "cat references/guide.md; touch references/guide.md"],
+		// A test alone asks whether the workspace has the path (release gate G3).
+		["a test of a workspace path", "[ -f references/guide.md ] && echo yes || echo no"],
 	])("lets %s run", async (_name, command) => {
+		expect(await decide(command.replaceAll("SKILL", skillDir))).toEqual({ blocked: false });
+	});
+
+	// Release gate class 1: a reader's output feeds a mutator; class 2: awk writes to or runs
+	// commands on its input; class 3: arguments after a sourced script are data. A suggestion
+	// must never make the command change the skill folder.
+	it.each([
+		["ls into xargs rm", "ls references/guide.md | xargs rm"],
+		["rm of an ls substitution", "rm $(ls scripts/run.sh)"],
+		["chmod of an ls substitution", "chmod 000 $(ls scripts/run.sh)"],
+		["redirection to an ls substitution", "echo x > $(ls references/guide.md)"],
+		["grep -l into xargs rm", "grep -l alpha references/guide.md | xargs rm"],
+		["stat -c %n into xargs rm", "stat -c %n references/guide.md | xargs rm -f"],
+		["wc -l into a mutator", "rm $(wc -l references/guide.md | cut -d' ' -f2)"],
+		["redirection to a variable", "F=$(ls references/guide.md); echo x > $F"],
+		["cp onto an ls substitution", "cp notes.md $(ls references/guide.md)"],
+		["sort -o onto a variable", "F=$(ls references/guide.md); sort -o $F notes.md"],
+		["skill script fed an ls substitution", "scripts/run.sh --wipe $(ls references/guide.md)"],
+		["interpreter script fed an ls substitution", "bash scripts/run.sh --wipe $(ls references/guide.md)"],
+		["workspace script fed by a reader", "ls references/guide.md | ./wipe.sh"],
+		["awk printing to FILENAME", "awk '{print > FILENAME}' references/guide.md"],
+		["awk system on ARGV", "awk 'BEGIN{system(\"rm \" ARGV[1])}' references/guide.md"],
+		["awk with a program file", "awk -f prog.awk references/guide.md"],
+	])("never suggests a command that changes the skill folder: %s", async (_name, command) => {
 		expect(await decide(command.replaceAll("SKILL", skillDir))).toEqual({ blocked: false });
 	});
 });
@@ -252,11 +282,10 @@ describe("bash guard still blocks strong evidence", () => {
 		["sed -n", "sed -n 1,5p references/guide.md", "references/guide.md"],
 		["bash in a pipeline", "bash scripts/run.sh | head", "scripts/run.sh"],
 		["assignment prefix", "X=1 scripts/run.sh", "scripts/run.sh"],
-		["command substitution", "$(cat references/guide.md)", "references/guide.md"],
+		["command substitution under a known command", "printf '%s' $(cat references/guide.md)", "references/guide.md"],
 		["sudo", "sudo scripts/run.sh", "scripts/run.sh"],
 		["env with assignments", "env A=1 B=2 scripts/run.sh", "scripts/run.sh"],
 		["nice -n", "nice -n 5 scripts/run.sh", "scripts/run.sh"],
-		["xargs with options", "ls | xargs -n 1 scripts/run.sh", "scripts/run.sh"],
 		["cp source", "cp references/guide.md out.md", "references/guide.md"],
 		["input redirection", "wc -l < references/guide.md", "references/guide.md"],
 		["after then", "if true; then scripts/run.sh; fi", "scripts/run.sh"],
@@ -270,7 +299,15 @@ describe("bash guard still blocks strong evidence", () => {
 		["grep --file sibling value", "grep --file=../fixture/references/guide.md notes.md", "../fixture/references/guide.md"],
 		// Extra A: the script operand still blocks; its arguments stay as written.
 		["interpreter with script arguments", "python3 scripts/tool.py out/report.md", "scripts/tool.py"],
-		["read before a later create", "cat references/guide.md; touch references/guide.md", "references/guide.md"],
+		// Whole-line rule: known filters, plain output redirections, and test operands keep the block.
+		["skill script into head with 2>&1", "scripts/run.sh a 2>&1 | head -3", "scripts/run.sh"],
+		["skill script to a workspace file", "scripts/run.sh x > out.txt", "scripts/run.sh"],
+		["skill script through filters", "scripts/run.sh q | sort | uniq | cut -c1-80 | head", "scripts/run.sh"],
+		["bash -euo pipefail", "bash -euo pipefail scripts/run.sh", "scripts/run.sh"],
+		["bash -n", "bash -n scripts/run.sh", "scripts/run.sh"],
+		// Release gate class 3: only the sourced script is rewritten; its arguments are data.
+		["source with arguments", "source scripts/run.sh --wipe references/guide.md", "scripts/run.sh"],
+		[". with arguments", ". scripts/run.sh --wipe references/guide.md", "scripts/run.sh"],
 		// Closure round: the must-block examples kept by the option tables.
 		["head -n", "head -n 5 references/guide.md", "references/guide.md"],
 		["cp to a dot-slash destination", "cp references/guide.md ./out.md", "references/guide.md"],
@@ -278,6 +315,20 @@ describe("bash guard still blocks strong evidence", () => {
 		const resolved = token.startsWith("../fixture/") ? S(token.slice("../fixture/".length)) : S(token.replace(/^\.\//, ""));
 		const expected = command.replace(token, resolved);
 		expect(await decide(command)).toEqual(blocked(expected, token, root));
+	});
+
+	it("rewrites both occurrences of a tested and then run skill script", async () => {
+		const run = S("scripts/run.sh");
+		expect(await decide("if [ -f scripts/run.sh ]; then scripts/run.sh; fi")).toEqual(
+			blocked(`if [ -f ${run} ]; then ${run}; fi`, "scripts/run.sh", root),
+		);
+	});
+
+	it("blocks a skill script after a proven cd elsewhere", async () => {
+		const elsewhere = join(home, "elsewhere");
+		expect(await decide("cd ~/elsewhere && scripts/run.sh")).toEqual(
+			blocked(`cd ~/elsewhere && ${S("scripts/run.sh")}`, "scripts/run.sh", elsewhere),
+		);
 	});
 
 	it("blocks after a proven cd and names that directory", async () => {

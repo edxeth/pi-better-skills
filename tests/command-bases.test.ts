@@ -414,13 +414,15 @@ describe("isRewritableToken", () => {
 		expect(allowed("cp a/b c/d", "c/d")).toBe(false);
 		expect(allowed("cp a/b c/d", "a/b")).toBe(true);
 		expect(allowed("env -C dir a/b", "a/b")).toBe(false);
-		expect(allowed("while read l; do a/b; done", "a/b")).toBe(true);
+		expect(allowed("while true; do a/b; done", "a/b")).toBe(true);
+		// `read` is not a known command: the whole line is not understood.
+		expect(allowed("while read l; do a/b; done", "a/b")).toBe(false);
 	});
 
 	// Review F4: the first positional argument of a pattern reader is its pattern or program, not a file,
 	// unless an option gave the pattern; option values that are not files stay data.
 	it("treats a pattern reader's pattern or program operand as data", () => {
-		for (const program of ["grep", "egrep", "fgrep", "rg", "sed", "awk", "jq"]) {
+		for (const program of ["grep", "egrep", "fgrep", "rg", "sed", "jq"]) {
 			expect(allowed(`${program} a/b notes.txt`, "a/b")).toBe(false);
 			expect(allowed(`${program} pat a/b`, "a/b")).toBe(true);
 		}
@@ -441,10 +443,7 @@ describe("isRewritableToken", () => {
 		expect(allowed("grep -f a/b notes.txt", "a/b")).toBe(true);
 		expect(allowed("grep --file=a/b notes.txt", "a/b")).toBe(true);
 		expect(allowed("grep -f pats c/d", "c/d")).toBe(true);
-		expect(allowed("awk -f a/b notes.txt", "a/b")).toBe(true);
-		expect(allowed("awk -f prog c/d", "c/d")).toBe(true);
-		expect(allowed("awk -F : '{print}' a/b", "a/b")).toBe(true);
-		expect(allowed("awk -v x=a/b '{print}' notes", "a/b")).toBe(false);
+		expect(allowed("sed -f a/b notes.txt", "a/b")).toBe(true);
 		expect(allowed("jq -f a/b data.json", "a/b")).toBe(true);
 		expect(allowed("jq --from-file a/b data.json", "a/b")).toBe(true);
 		expect(allowed("jq -r .a a/b", "a/b")).toBe(true);
@@ -520,7 +519,6 @@ describe("isRewritableToken", () => {
 			"grep -A 2 -i TODO a/b",
 			"rg -e TODO a/b",
 			"sed -n -e 1p a/b",
-			"awk -F : '{print}' a/b",
 			"jq -r .a a/b",
 			"head -n 5 a/b",
 			"cat --unknown a/b",
@@ -554,8 +552,8 @@ describe("isRewritableToken", () => {
 		expect(allowed("cp x a/b && bash ./a/b", "./a/b")).toBe(false);
 		expect(allowed("mkdir -p a && printf x > a/b && sh a/b", "a/b")).toBe(false);
 		// A read before the write is still a position, and so is a path another word only mentions as data of a reader.
-		expect(allowed("cat a/b; touch a/b", "a/b")).toBe(false);
-		const command = "cat a/b; touch a/b";
+		expect(allowed("cat a/b; echo x > a/b", "a/b")).toBe(false);
+		const command = "cat a/b; echo x > a/b";
 		expect(isRewritableToken(command, plainWordSpans(command), 4, 7)).toBe(true);
 		expect(allowed("grep a/b notes; cat a/b", "a/b")).toBe(true);
 		// echo and printf only print their arguments: they create nothing.
@@ -575,5 +573,86 @@ describe("isRewritableToken", () => {
 		expect(allowed("cat \\\na/b", "a/b")).toBe(true);
 		// The plain prefix of a partly quoted word is a fragment, not a word.
 		expect(allowed("echo references/'x/y'", "references/")).toBe(false);
+	});
+
+	// Whole-line rule (release gate G1): no token is a position unless every simple command of the
+	// line is known not to write its file operands and every output redirection target is plain.
+	it("rewrites nothing in a command line it does not understand as a whole", () => {
+		for (const command of [
+			"ls a/b | xargs rm",
+			"rm $(ls a/b)",
+			"chmod 000 `ls a/b`",
+			"echo x > $(ls a/b)",
+			"cat a/b > $OUT",
+			"cat a/b > *.txt",
+			"cat a/b; F=x; echo y >> ${F}",
+			"cat <(ls a/b) | xargs rm",
+			"(cat a/b; rm x)",
+			"if true; then cat a/b; else rm x; fi",
+			"echo \"$(rm x)\"; cat a/b",
+			"awk '{print > FILENAME}' a/b",
+			"awk -f prog a/b",
+			"for f in a/b; do cat $f; done",
+			"[[ -f a/b ]] && cat a/b",
+			"cat a/b; touch x",
+			"env -C dir cat a/b",
+			"sudo -i cat a/b",
+			"cp x $(ls a/b)",
+			"sort -o $F x; cat a/b",
+			"uniq x `ls a/b`",
+			"sed -n \"w $F\" a/b",
+			"diff --output=$(ls c/d) a/b x",
+			"bash a/b --wipe $(ls c/d)",
+			"./run.sh $(cat a/b)",
+			"$(cat a/b)",
+			"cp x ./r.sh && ./r.sh; cat a/b",
+			"bash -c x; cat a/b",
+		]) {
+			expect([command, allowed(command, "a/b")]).toEqual([command, false]);
+		}
+	});
+
+	it("keeps rewriting lines made of known commands", () => {
+		for (const command of [
+			"printf '%s' $(cat a/b)",
+			"cat a/b 2>&1 | head -3",
+			"cat a/b > out.txt 2>/dev/null",
+			"cat a/b | sort | uniq | cut -c1-80 | head",
+			"cd /tmp && cat a/b",
+			"if true; then cat a/b; fi",
+			"while true; do cat a/b; done",
+			"{ cat a/b; }",
+			"command -v jq && cat a/b",
+			"X=1 env Y=2 timeout 5 cat a/b",
+			"bash -euo pipefail a/b",
+			"bash -n a/b",
+			"source a/b --wipe c/d",
+			". a/b x",
+			"echo $(date); cat a/b",
+		]) {
+			expect([command, allowed(command, "a/b")]).toEqual([command, true]);
+		}
+		// source and . run only their script operand: later arguments are data.
+		expect(allowed("source a/b --wipe c/d", "c/d")).toBe(false);
+	});
+
+	it("marks script words that must themselves be rewritten", () => {
+		const scripts = (command: string) => plainWordSpans(command).filter((span) => span.script).map((span) => command.slice(span.start, span.end));
+		expect(scripts("a/b x | head")).toEqual(["a/b"]);
+		expect(scripts("python3 tool.py; bash c/d.sh")).toEqual(["tool.py", "c/d.sh"]);
+		expect(scripts("source a/b c/d")).toEqual(["a/b"]);
+		expect(scripts("cat a/b; /usr/bin/cat c/d")).toEqual([]);
+	});
+
+	// A test operand agrees with a read or run of the same path; a test alone asks about the workspace.
+	it("treats a test operand as a position only with a use of the same path", () => {
+		expect(allowed("if [ -f a/b ]; then a/b; fi", "a/b")).toBe(true);
+		const command = "if [ -f a/b ]; then a/b; fi";
+		expect(isRewritableToken(command, plainWordSpans(command), 8, 11)).toBe(true);
+		expect(allowed("[ -f a/b ] && echo yes", "a/b")).toBe(false);
+		expect(allowed("test -r a/b && cat a/b", "a/b")).toBe(true);
+		expect(isRewritableToken("test -r a/b && cat a/b", plainWordSpans("test -r a/b && cat a/b"), 8, 11)).toBe(true);
+		expect(allowed("[ a/b = c ] && cat a/b", "a/b")).toBe(true);
+		expect(isRewritableToken("[ a/b = c ] && cat a/b", plainWordSpans("[ a/b = c ] && cat a/b"), 2, 5)).toBe(false);
 	});
 });

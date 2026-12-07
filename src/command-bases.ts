@@ -573,8 +573,11 @@ export function commandBaseLookup(command: string, cwd: string): (offset: number
 }
 
 /**
- * One complete shell word of a command, with its rewrite eligibility and
- * whether it sits in a read or execute position (see `readOrExecWords`).
+ * One complete shell word of a command, with its rewrite eligibility,
+ * whether it sits in a read or execute position, and whether it is a script
+ * word that must itself be rewritten before any token of the command line
+ * may be (see `readOrExecWords`). In a command line the guard does not
+ * understand as a whole, no word is a position.
  *
  * `eligible` is true only for a fully plain, unquoted word: no quoted piece
  * (including ANSI-C `$'...'` and locale `$"..."`) and no backslash escape in
@@ -584,7 +587,7 @@ export function commandBaseLookup(command: string, cwd: string): (offset: number
  * the substitution's inner words ineligible too, while the substitution
  * itself never suppresses them.
  */
-export type PlainSpan = { start: number; end: number; eligible: boolean; position: boolean };
+export type PlainSpan = { start: number; end: number; eligible: boolean; position: boolean; script: boolean };
 
 /** What a redirection operator makes of the next word. */
 type Redirect = "in" | "out" | "data";
@@ -1029,18 +1032,44 @@ function scanShellWords(command: string): { spans: PlainSpan[]; comments: Array<
 	}
 	// Decide only after every enclosing word is complete: a late quote suffix
 	// must also protect words inside an earlier substitution.
-	const positions = readOrExecWords(command, words);
-	return { spans: words.map(({ start, end, word }) => ({ start, end, eligible: eligibleOf(word), position: positions.has(word) })), comments };
+	const { positions, scripts, understood } = readOrExecWords(command, words);
+	return {
+		spans: words.map(({ start, end, word }) => ({
+			start, end, eligible: eligibleOf(word), position: understood && positions.has(word), script: understood && scripts.has(word),
+		})),
+		comments,
+	};
 }
 
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*\+?=/;
 /** Reserved words that start a compound command: the next word is a command word. */
 const RESERVED = new Set(["if", "then", "elif", "else", "do", "while", "until", "!", "{"]);
+/** Reserved words that close a compound command: a simple command of their own, with no arguments. */
+const CLOSERS = new Set(["fi", "done", "}"]);
 /**
- * Programs whose every non-option argument is a file they read or run. They cannot write
- * files, so an option they have that the guard does not know is harmless.
+ * Programs whose every non-option argument is a file they read. They cannot write files,
+ * so an option they have that the guard does not know is harmless.
  */
-const READERS = new Set(["cat", "head", "tail", "bat", "nl", "wc", "file", "stat", "ls", "diff", "cmp", "source", "."]);
+const READERS = new Set(["cat", "head", "tail", "bat", "nl", "wc", "file", "stat", "ls", "diff", "cmp"]);
+/** `test` and `[`: their file operands are read positions. */
+const TESTS = new Set(["test", "["]);
+/** Operators that make `test` compare strings or numbers: its operands are data then. */
+const TEST_COMPARISONS = /^(?:=|==|!=|-eq|-ne|-lt|-le|-gt|-ge)$/;
+/**
+ * Pure filters and harmless builtins: no argument of theirs is rewritten, and they write no
+ * file operand, so they do not stop the rest of the line from being rewritten.
+ */
+const FILTERS = new Set([
+	"cd", "pushd", "popd", "echo", "printf", "true", "false", ":", "pwd", "sleep", "date", "sort", "uniq", "cut", "tr", "rev",
+	"tac", "column", "fold", "paste", "basename", "dirname", "realpath", "sha256sum", "md5sum", "base64", "xxd", "od",
+	"env", "export", "set", "unset",
+]);
+/** Filters that can write a named output (`sort -o`, `uniq IN OUT`, `xxd IN OUT`): an expanded argument may name a skill file. */
+const WRITING_FILTERS = new Set(["sort", "uniq", "xxd"]);
+/** Text whose value the guard cannot know: an expansion or substitution. */
+const EXPANSION = /[$`]/;
+/** An output redirection target that is not a plain word: an expansion, a glob, or a brace or tilde form. */
+const UNPLAIN_TARGET = /[$`*?[\]{}~]/;
 /**
  * The options the guard knows for a tool whose arguments it may rewrite. `flags` take no
  * value; `values` take one that is data; `files` take one that is a file the tool reads;
@@ -1082,7 +1111,6 @@ const PATTERN_TOOLS: Record<string, OptionTable> = {
 		files: ["-f", "--file"],
 		pattern: ["-e", "-f", "--expression", "--file"],
 	},
-	awk: { flags: [], values: ["-F", "-v", "--field-separator", "--assign"], files: ["-f", "--file"], pattern: ["-f", "--file"] },
 	jq: {
 		flags: [
 			"-r", "-j", "-c", "-n", "-e", "-s", "-S", "-C", "-M", "-a", "-R", "--raw-output", "--join-output", "--compact-output",
@@ -1103,11 +1131,14 @@ const CP: OptionTable = { flags: ["-r", "-R", "-a", "-p", "-f", "-v", "-n"] };
  * Anything else (`-c`, `-e`, `-m`, `-i`, `-p`, an unknown option) rewrites nothing.
  */
 type Interpreter = { flags?: RegExp; pipefail?: boolean; words?: string[] };
-const SHELL: Interpreter = { flags: /^-[eulx]+$/, pipefail: true };
+const SHELL: Interpreter = { flags: /^-[eulxn]+$/, pipefail: true };
 const PYTHON: Interpreter = { flags: /^-[uBOEsS]+$/ };
-const INTERPRETERS: Record<string, Interpreter> = { bash: SHELL, sh: SHELL, zsh: SHELL, python: PYTHON, python3: PYTHON, node: {}, bun: { words: ["run"] } };
-/** Builtins that only print or test their arguments: they create no file, so their arguments are not created paths. */
-const PRINTERS = new Set(["echo", "printf", "test", "[", ":", "true", "false"]);
+/** `source` and `.` run their script operand like an interpreter; later arguments are data. */
+const INTERPRETERS: Record<string, Interpreter> = {
+	bash: SHELL, sh: SHELL, zsh: SHELL, python: PYTHON, python3: PYTHON, node: {}, bun: { words: ["run"] }, source: {}, ".": {},
+};
+/** Builtins that only print their arguments: they create no file, so their arguments are not created paths. */
+const PRINTERS = new Set(["echo", "printf", ":", "true", "false"]);
 /** Options whose value names an output: never a position of a reader, in either form (`--output=PATH`, `-o PATH`). */
 const OUTPUT_OPTIONS = new Set(["o", "out", "output", "outfile", "output-file", "log", "log-file", "save", "write", "dest", "destination", "target"]);
 
@@ -1171,17 +1202,20 @@ function scanOptions(table: OptionTable, args: readonly Arg[]): { operands: Word
 	return { operands, files, patternGiven };
 }
 
-/** The script operand of an interpreter, when only harmless leading words come before it. */
-function interpreterScript(spec: Interpreter, args: readonly Arg[]): Word | undefined {
+/**
+ * The index of an interpreter's script operand, when only harmless leading words come before
+ * it. `-o pipefail` may also close a flag cluster (`-euo pipefail`).
+ */
+function interpreterScript(spec: Interpreter, args: readonly Arg[]): number | undefined {
 	let index = 0;
 	while (index < args.length) {
 		const text = args[index]!.text;
 		if (spec.flags?.test(text) || (index === 0 && spec.words?.includes(text))) index++;
-		else if (spec.pipefail && text === "-o" && args[index + 1]?.text === "pipefail") index += 2;
+		else if (spec.pipefail && /^-[eulxn]*o$/.test(text) && args[index + 1]?.text === "pipefail") index += 2;
 		else break;
 	}
 	const script = args[index];
-	return script && !/^[-+]/.test(script.text) ? script.word : undefined;
+	return script && !/^[-+]/.test(script.text) ? index : undefined;
 }
 
 /** Whether an option word names an output (OUTPUT_OPTIONS), and whether its value is attached (`--output=x`). */
@@ -1192,28 +1226,42 @@ function outputOption(text: string): { attached: boolean } | undefined {
 }
 
 /**
+ * What one simple command's arguments are: its read or execute positions, its script operand,
+ * and the file operands of `test`/`[` (positions only where the line also reads or runs that path).
+ */
+type Reading = { files: Word[]; script?: Word; tested?: Word[] };
+
+/**
  * The read or execute positions among one simple command's arguments, or undefined when
- * the command has a form the guard does not know (no token of it may be rewritten then).
+ * the command has a form the guard does not know, or one that may write a file the line
+ * names through an expansion: then no token of the whole command line may be rewritten.
  * `created` receives the arguments that may name a file the command creates.
  */
-function argumentPositions(program: string, args: readonly Arg[], created: Array<{ text: string; start: number }>): Word[] | undefined {
+function argumentPositions(program: string, args: readonly Arg[], created: Array<{ text: string; start: number }>): Reading | undefined {
 	const tool = PATTERN_TOOLS[program];
 	if (tool) {
+		// A sed script can write (`w FILE`) or run commands (`e`): an expanded one may name a skill file.
+		if (program === "sed" && args.some(({ text }) => EXPANSION.test(text))) return undefined;
 		const scan = scanOptions(tool, args);
 		if (!scan) return undefined;
-		return [...scan.files, ...(scan.patternGiven ? scan.operands : scan.operands.slice(1))];
+		return { files: [...scan.files, ...(scan.patternGiven ? scan.operands : scan.operands.slice(1))] };
 	}
 	if (program === "cp") {
 		const scan = scanOptions(CP, args);
-		if (!scan) return undefined;
 		const destination = args.at(-1);
-		if (destination) created.push(destination);
-		return scan.operands.slice(0, -1);
+		// An expanded destination may name a skill file.
+		if (!scan || !destination || UNPLAIN_TARGET.test(destination.text)) return undefined;
+		created.push(destination);
+		return { files: scan.operands.slice(0, -1) };
 	}
 	const interpreter = INTERPRETERS[program];
 	if (interpreter) {
-		const script = interpreterScript(interpreter, args);
-		return script ? [script] : undefined;
+		const index = interpreterScript(interpreter, args);
+		if (index === undefined) return undefined;
+		// The script may write a file its arguments name; an expanded argument may name a skill file.
+		if (args.slice(index + 1).some(({ text }) => EXPANSION.test(text))) return undefined;
+		const script = args[index]!.word;
+		return { files: [script], script };
 	}
 	if (READERS.has(program)) {
 		const files: Word[] = [];
@@ -1221,16 +1269,27 @@ function argumentPositions(program: string, args: readonly Arg[], created: Array
 			const { text, word } = args[index]!;
 			const output = outputOption(text);
 			if (output) {
-				// The value of an output option is never a position.
+				// The value of an output option is never a position, and an expanded one may name a skill file.
+				const value = output.attached ? text : args[index + 1]?.text ?? "";
+				if (EXPANSION.test(value)) return undefined;
 				if (!output.attached) index++;
 				continue;
 			}
 			if (!text.startsWith("-")) files.push(word);
 		}
-		return files;
+		return { files };
 	}
-	if (!PRINTERS.has(program)) created.push(...args);
-	return [];
+	if (TESTS.has(program)) {
+		if (args.some(({ text }) => TEST_COMPARISONS.test(text))) return { files: [] };
+		return { files: [], tested: args.filter(({ text }) => !text.startsWith("-") && text !== "]" && text !== "!").map(({ word }) => word) };
+	}
+	if (FILTERS.has(program)) {
+		if (WRITING_FILTERS.has(program) && args.some(({ text }) => EXPANSION.test(text))) return undefined;
+		if (!PRINTERS.has(program)) created.push(...args);
+		return { files: [] };
+	}
+	if (CLOSERS.has(program) && args.length === 0) return { files: [] };
+	return undefined;
 }
 /**
  * Wrappers that run the command after them: options that take a separate
@@ -1247,42 +1306,57 @@ const WRAPPERS: Record<string, Wrapper> = {
 	command: { stop: ["-v", "-V"] },
 	exec: { values: ["-a"] },
 	timeout: { values: ["-s", "-k", "--signal", "--kill-after"], positional: 1 },
-	xargs: { values: ["-I", "-n", "-P", "-L", "-d", "-E", "-s", "-a"] },
 };
 
 /**
- * The words in a read or execute position: a simple command's command word
- * (after leading assignments, reserved words, and the WRAPPERS), every
- * non-option argument of a READERS program, the file operands of a
- * PATTERN_TOOLS program, the script operand of an INTERPRETERS program, every
- * operand but the last of `cp`, and `<file` targets (argumentPositions). A
- * simple command with an option outside its tool's table, or with words
- * before an interpreter's script that are not its harmless flags, has no
- * positions at all. Output redirection targets, here-string operands, the
- * values of a reader's output options (OUTPUT_OPTIONS), and the arguments of
- * any other program are not positions. A path the command creates before it reads it (an
- * output redirection target, an argument of another program, a copy's
- * destination, earlier in the text) is not a position at the later read.
+ * The words in a read or execute position, the script words among them, and whether the
+ * whole command line is understood.
  *
- * A simple command is the word run between list, pipeline, and newline
- * operators, `(`/`)`, and substitution bounds; reserved words other than
- * RESERVED (`for`, `case`, `function`, `[[`) are not understood, so the
- * words after them are never positions.
+ * Positions: a simple command's command word (after leading assignments, reserved words,
+ * and the WRAPPERS), every non-option argument of a READERS program, a file operand of
+ * `test`/`[` whose path the line also reads or runs elsewhere, the file operands of a PATTERN_TOOLS program,
+ * the script operand of an INTERPRETERS program (`source` and `.` included), every
+ * operand but the last of `cp`, and `<file` targets (argumentPositions). Output
+ * redirection targets, here-string operands, the values of a reader's output options
+ * (OUTPUT_OPTIONS), and the arguments of any other program are not positions. A path the
+ * command creates before it reads it (an output redirection target, an argument of another
+ * program, a copy's destination, earlier in the text) is not a position at the later read.
+ *
+ * Scripts: a command word that is a relative path, and an interpreter's script operand.
+ * The guard cannot know what such a program writes, so the caller rewrites the line only
+ * when every script word is itself rewritten to a skill file.
+ *
+ * Understood: every simple command in the line, in pipelines, lists, subshells,
+ * substitutions, and compound bodies, is one the guard knows cannot write to its file
+ * operands (argumentPositions), and every output redirection target is a plain word. Any
+ * other command word (`rm`, `xargs`, `awk`, `tee`, `read`, an unknown word),
+ * an option outside a tool's table, a wrapper option that changes the run, or a reserved
+ * word the scan does not follow (`for`, `case`, `function`, `[[`) makes the line not
+ * understood: no token of it is a position then.
+ *
+ * A simple command is the word run between list, pipeline, and newline operators,
+ * `(`/`)`, and substitution bounds.
  */
-function readOrExecWords(command: string, words: Array<{ start: number; end: number; word: Word }>): Set<Word> {
+function readOrExecWords(command: string, words: Array<{ start: number; end: number; word: Word }>): { positions: Set<Word>; scripts: Set<Word>; understood: boolean } {
 	const positions = new Set<Word>();
+	const scripts = new Set<Word>();
+	const notUnderstood = { positions, scripts, understood: false };
 	// Words that may create the file they name, with their offsets (extra C).
 	const created: Array<{ text: string; start: number }> = [];
 	const byCommand = new Map<number, Array<{ text: string; word: Word; start: number }>>();
-	// `<file` targets by simple command: positions unless that command has an unknown form.
 	const inputs: Word[] = [];
-	const unknownForms = new Set<number>();
+	const tested: Word[] = [];
 	for (const { start, end, word } of words) {
+		const text = command.slice(start, end);
 		if (word.redirect === "in") inputs.push(word);
-		if (word.redirect === "out") created.push({ text: command.slice(start, end), start });
+		if (word.redirect === "out") {
+			// A target the guard cannot read statically may name a skill file.
+			if (word.sub || UNPLAIN_TARGET.test(text)) return notUnderstood;
+			created.push({ text, start });
+		}
 		if (word.redirect !== null || word.fd) continue;
 		const argv = byCommand.get(word.cmd) ?? [];
-		argv.push({ text: command.slice(start, end), word, start });
+		argv.push({ text, word, start });
 		byCommand.set(word.cmd, argv);
 	}
 	for (const argv of byCommand.values()) {
@@ -1307,6 +1381,8 @@ function readOrExecWords(command: string, words: Array<{ start: number; end: num
 				else if (word.startsWith("-") && word.length > 1) {
 					const option = word.split("=")[0];
 					if (wrapper.stop?.includes(option)) {
+						// `command -v` only prints; any other stop option changes what runs or where.
+						if (name !== "command") return notUnderstood;
 						stopped = true;
 						break;
 					}
@@ -1318,27 +1394,45 @@ function readOrExecWords(command: string, words: Array<{ start: number; end: num
 			}
 		}
 		if (stopped || k >= argv.length) continue;
-		const program = argv[k].text.slice(argv[k].text.lastIndexOf("/") + 1);
+		const commandWord = argv[k];
 		const args = argv.slice(k + 1);
-		const found = argumentPositions(program, args, created);
-		if (!found) {
-			// An unknown form: nothing is rewritten, and any argument may be a file it creates.
-			unknownForms.add(argv[k].word.cmd);
+		// A command word that is expanded, quoted, or escaped names a program the guard cannot know.
+		if (/[$`'"\\]/.test(commandWord.text)) return notUnderstood;
+		if (commandWord.text.includes("/") && !commandWord.text.startsWith("/")) {
+			// A program run by relative path: understood only as a skill script the caller
+			// rewrites (scripts). It may write what its arguments name, so an expanded one
+			// may name a skill file.
+			if (args.some(({ text }) => EXPANSION.test(text))) return notUnderstood;
+			positions.add(commandWord.word);
+			scripts.add(commandWord.word);
 			created.push(...args);
 			continue;
 		}
-		positions.add(argv[k].word);
-		for (const word of found) positions.add(word);
+		const program = commandWord.text.slice(commandWord.text.lastIndexOf("/") + 1);
+		const found = argumentPositions(program, args, created);
+		if (!found) return notUnderstood;
+		positions.add(commandWord.word);
+		for (const word of found.files) positions.add(word);
+		if (found.script) scripts.add(found.script);
+		if (found.tested) tested.push(...found.tested);
 	}
-	for (const word of inputs) if (!unknownForms.has(word.cmd)) positions.add(word);
-	// Extra C: a later occurrence of a path the command may have created is not rewritten.
+	for (const word of inputs) positions.add(word);
 	const pathOf = (text: string) => text.slice(text.lastIndexOf("=") + 1).replace(/^\.\//, "");
+	// A tested path is rewritten only together with a read or run of the same path, so the
+	// test and the use agree (`if [ -f x/y ]; then x/y; fi`); a test alone asks about the workspace.
+	const used = new Set(words.filter(({ word }) => positions.has(word)).map(({ start, end }) => pathOf(command.slice(start, end))));
+	for (const { start, end, word } of words) if (tested.includes(word) && used.has(pathOf(command.slice(start, end)))) positions.add(word);
+	// Extra C: a later occurrence of a path the command may have created is not rewritten.
 	for (const { start, end, word } of words) {
 		if (!positions.has(word)) continue;
 		const path = pathOf(command.slice(start, end));
-		if (created.some((earlier) => earlier.start < start && pathOf(earlier.text) === path)) positions.delete(word);
+		if (created.some((earlier) => earlier.start < start && pathOf(earlier.text) === path)) {
+			positions.delete(word);
+			// A created script is not the skill's: the caller must not rewrite the line.
+			if (scripts.has(word)) return notUnderstood;
+		}
 	}
-	return positions;
+	return { positions, scripts, understood: true };
 }
 
 /**

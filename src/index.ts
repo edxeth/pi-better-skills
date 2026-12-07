@@ -786,69 +786,78 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		});
 	}
 
-	/** Gate for one regex match: may this token span be rewritten at all? */
-	function rewritableTokenCheck(command: string): (start: number, end: number) => boolean {
-		const spans = plainWordSpans(command);
-		return (start: number, end: number) => isRewritableToken(command, spans, start, end);
-	}
-
 	/**
 	 * The command with skill-relative tokens resolved, and the first token that
 	 * is missing in the directory where it would run.
 	 */
 	function rewriteCommand(command: string, cwd: string): { command: string; missing?: { path: string; dir: string } } {
-		let rewritten = substitutePiPathVars(command, cwd, residency.activeSkill);
-		let missing: { path: string; dir: string } | undefined;
+		const substituted = substitutePiPathVars(command, cwd, residency.activeSkill);
 		// A `cd <dir> && ...` prefix already resolves its relative tokens: judge
 		// them against the directory the command itself enters, not the session
 		// cwd, so correct commands are not blocked. Where that directory is
 		// unknown, the token runs as written (src/command-bases.ts).
-		let baseAt = commandBaseLookup(rewritten, cwd);
+		const baseAt = commandBaseLookup(substituted, cwd);
 		// Quoted or partly quoted shell words, command substitutions inside double
 		// quotes, comments, and heredoc bodies are data, not path invocations:
-		// only plain unquoted tokens in a read or execute position are rewritten
-		// (src/command-bases.ts).
-		let tokenAllowed = rewritableTokenCheck(rewritten);
-		const note = (path: string, dir: string, resolved: string) => {
-			missing ??= { path, dir };
-			return resolved;
+		// only plain unquoted tokens in a read or execute position of a command
+		// line the guard understands as a whole are rewritten (src/command-bases.ts).
+		const spans = plainWordSpans(substituted);
+		const tokenAllowed = (start: number, end: number) => isRewritableToken(substituted, spans, start, end);
+		// Both passes read the same text; each edit replaces one token, by its start offset.
+		type Edit = { end: number; text: string; path: string; dir: string };
+		const edits = new Map<number, Edit>();
+		const order: number[] = [];
+		const record = (start: number, end: number, edit: Omit<Edit, "end">) => {
+			edits.set(start, { ...edit, end });
+			order.push(start);
 		};
 
 		// Fix sibling-skill references commonly used by composite skills, e.g.
 		// ../exa/scripts/exa.sh from deep-research.
-		const beforeSiblingPass = rewritten;
-		rewritten = rewritten.replace(/(^|[\s"'(=;|&])\.\.\/([a-z0-9-]+)\/([^\s"'`;|&<>)]*)/g, (match, prefix: string, skillName: string, rest: string, offset: number) => {
-			if (!tokenAllowed(offset + prefix.length, offset + match.length)) return match;
+		for (const match of substituted.matchAll(/(^|[\s"'(=;|&])\.\.\/([a-z0-9-]+)\/([^\s"'`;|&<>)]*)/g)) {
+			const [token, prefix, skillName, rest] = match as unknown as [string, string, string, string];
+			const start = match.index + prefix.length;
+			const end = match.index + token.length;
+			if (!tokenAllowed(start, end)) continue;
 			const originalRelPath = `../${skillName}/${rest}`;
-			const base = baseAt(offset + prefix.length);
-			if (base === undefined || cwdPathExists(base, originalRelPath)) return match;
+			const base = baseAt(start);
+			if (base === undefined || cwdPathExists(base, originalRelPath)) continue;
 			const skill = catalog.skills.get(skillName);
-			if (!skill) return match;
+			if (!skill) continue;
 			const candidate = catalog.resolveRelativeResource(rest, skill);
-			return candidate ? note(originalRelPath, base, `${prefix}${maybeQuote(candidate, match)}`) : match;
-		});
-		if (rewritten !== beforeSiblingPass) {
-			// A changed first pass shifts offsets: rebuild both views.
-			baseAt = commandBaseLookup(rewritten, cwd);
-			tokenAllowed = rewritableTokenCheck(rewritten);
+			if (candidate) record(start, end, { text: maybeQuote(candidate, token), path: originalRelPath, dir: base });
 		}
 
 		// Resolve missing workspace paths against the active skill root.
 		// Existing workspace paths win collisions, and bare commands
 		// like git/bun/rg are untouched because they contain no slash.
 		const relativePathRegex = /(^|[\s\"'(=;|&])((?:\.\/)?[^\s\"'`;|&<>)]*\/[^\s\"'`;|&<>)]*)/g;
-		rewritten = rewritten.replace(relativePathRegex, (match, prefix: string, relPath: string, offset: number) => {
-			if (!tokenAllowed(offset + prefix.length, offset + match.length)) return match;
-			const base = baseAt(offset + prefix.length);
-			if (base === undefined || cwdPathExists(base, relPath)) return match;
-			const absolute = catalog.resolveRelativeResource(relPath, residency.activeSkill);
-			if (absolute) return note(relPath, base, `${prefix}${maybeQuote(absolute, match)}`);
-			if (residency.activeSkill) return match;
-			const uniqueSkillResource = catalog.resolveRelativeResource(relPath);
-			return uniqueSkillResource ? note(relPath, base, `${prefix}${maybeQuote(uniqueSkillResource, match)}`) : match;
-		});
+		for (const match of substituted.matchAll(relativePathRegex)) {
+			const [token, prefix, relPath] = match as unknown as [string, string, string];
+			const start = match.index + prefix.length;
+			const end = match.index + token.length;
+			if (edits.has(start) || !tokenAllowed(start, end)) continue;
+			const base = baseAt(start);
+			if (base === undefined || cwdPathExists(base, relPath)) continue;
+			const resolved = catalog.resolveRelativeResource(relPath, residency.activeSkill) ??
+				(residency.activeSkill ? undefined : catalog.resolveRelativeResource(relPath));
+			if (resolved) record(start, end, { text: maybeQuote(resolved, token), path: relPath, dir: base });
+		}
 
-		return { command: rewritten, missing };
+		// A program run by path, or an interpreter's script, may write what the line names:
+		// only a skill script that is itself rewritten is understood. Otherwise the line runs as written.
+		if (spans.some((span) => span.script && edits.get(span.start)?.end !== span.end)) return { command: substituted };
+
+		let rewritten = "";
+		let cursor = 0;
+		for (const start of [...edits.keys()].sort((a, b) => a - b)) {
+			const edit = edits.get(start)!;
+			rewritten += substituted.slice(cursor, start) + edit.text;
+			cursor = edit.end;
+		}
+		rewritten += substituted.slice(cursor);
+		const first = order.length > 0 ? edits.get(order[0]!)! : undefined;
+		return { command: rewritten, missing: first && { path: first.path, dir: first.dir } };
 	}
 
 		// ---------------------------------------------------------------------------
