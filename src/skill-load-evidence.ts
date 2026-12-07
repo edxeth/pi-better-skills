@@ -43,7 +43,7 @@ type LineIndex = { lines: string[]; positions: Map<string, number[]>; bodyStart:
  * `withFrontmatter`: one run covers the whole file, frontmatter included, so
  * the output names the skill by its own `name:` line.
  */
-export type LoadEvidence = { lines: number; complete: boolean; head: boolean; strong: boolean; plain: boolean; withFrontmatter: boolean };
+type LoadEvidence = { lines: number; complete: boolean; head: boolean; strong: boolean; plain: boolean; withFrontmatter: boolean };
 
 const indexCache = new WeakMap<SkillDocument, LineIndex>();
 
@@ -81,7 +81,7 @@ function outputLineKeys(line: string): string[] {
 type Run = { length: number; chars: number; start: number };
 
 /** Output lines as match keys; blank lines dropped. Split once, then test every skill. */
-export type OutputLines = string[][];
+type OutputLines = string[][];
 
 function outputLines(text: string): OutputLines {
 	return text
@@ -252,9 +252,7 @@ function longestRun(index: LineIndex, output: OutputLines): { best: Run | undefi
 				if (current.has(position)) continue;
 				const before = previous.get(position - 1);
 				const chars = index.lines[position]!.length;
-				const run = before
-					? { length: before.length + 1, chars: before.chars + chars, start: before.start }
-					: { length: 1, chars, start: position };
+				const run = before ? { length: before.length + 1, chars: before.chars + chars, start: before.start } : { length: 1, chars, start: position };
 				current.set(position, run);
 				if (longer(run, best)) best = run;
 				if ((run.start === 0 || run.start === index.bodyStart) && isLong(run)) head = true;

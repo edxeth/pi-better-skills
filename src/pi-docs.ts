@@ -58,7 +58,6 @@ function findPiDocsBulletRunEnd(lines: readonly string[]): number | undefined {
  * drift degrades to stock pi rather than a mangled prompt.
  */
 export function stripPiDocsBlock(systemPrompt: string): { prompt: string; block: string } | undefined {
-
 	const flatStart = systemPrompt.indexOf(FLAT_BLOCK_START_ANCHOR);
 	const sectionStart = systemPrompt.indexOf(DOCS_SECTION_START_ANCHOR);
 	if (flatStart < 0 && sectionStart < 0) return undefined;
@@ -95,7 +94,7 @@ function exciseJoinedRange(text: string, start: number, end: number): string {
 }
 
 /** Authored once, deliberately generic: it must not enumerate doc topics that pi may add or remove. */
-export const PI_DOCS_SKILL_DESCRIPTION =
+const PI_DOCS_SKILL_DESCRIPTION =
 	"Installed pi README, docs/ and examples/ paths. Use for pi questions or tasks (SDK, extensions, custom tools, themes, skills, TUI, keybindings, models, internals) and before changing pi-related code.";
 
 /** The skill body is the captured block verbatim, so it always matches the installed pi's wording. */
@@ -160,7 +159,7 @@ export function piDocsFeatureEnabled(env: Record<string, string | undefined> = p
 }
 
 /** Same flag pi core uses; extension skillPaths bypass it, so we honor it ourselves. */
-export function hasNoSkillsFlag(argv: readonly string[] = process.argv): boolean {
+function hasNoSkillsFlag(argv: readonly string[] = process.argv): boolean {
 	for (const arg of argv) {
 		if (arg === "--") return false;
 		if (arg === "--no-skills" || arg === "-ns") return true;
@@ -187,10 +186,7 @@ function capturePiDocsBlock(systemPrompt: string, argv: readonly string[]): stri
  * feature is off, --no-skills is set, the anchors drift, or the skill file
  * cannot be written. `argv` is injectable for tests.
  */
-export type DiscoverPiDocsSkill = (
-	systemPrompt: string,
-	argv?: readonly string[],
-) => { skillPaths: string[] } | undefined;
+type DiscoverPiDocsSkill = (systemPrompt: string, argv?: readonly string[]) => { skillPaths: string[] } | undefined;
 
 // ---------------------------------------------------------------------------
 // Per-request strip (context_with_system)
@@ -205,7 +201,7 @@ export type DiscoverPiDocsSkill = (
 // persisted.
 
 /** System message content of a request clone, from pi's public ContextWithSystemEvent. */
-export type PiDocsRequestMessages = ContextWithSystemEvent["messages"];
+type PiDocsRequestMessages = ContextWithSystemEvent["messages"];
 
 /** The slice of pi.getCommands() the loaded check needs (public SlashCommandInfo shape). */
 type LoadedCommand = Pick<SlashCommandInfo, "name" | "source" | "sourceInfo">;
@@ -259,11 +255,7 @@ function stripCapturedPiDocsBlock(systemPrompt: string, block: string): string |
  * rebuilding the message when a change fires. Returns undefined when the
  * message holds no exact captured block (fail open on drift or foreign docs).
  */
-function stripPiDocsFromSystemMessage(
-	message: PiDocsRequestMessages[number],
-	block: string,
-	initial: boolean,
-): PiDocsRequestMessages[number] | undefined {
+function stripPiDocsFromSystemMessage(message: PiDocsRequestMessages[number], block: string, initial: boolean): PiDocsRequestMessages[number] | undefined {
 	if (message.role !== "system") return undefined;
 	let next = message;
 	const section = `${DOCS_SECTION_OPEN}${block}${DOCS_SECTION_CLOSE}`;
@@ -284,10 +276,7 @@ function stripPiDocsFromSystemMessage(
  * Returns undefined (callers keep the original messages) when no system
  * message changed, so unaffected requests ship their original message list.
  */
-export function stripPiDocsFromRequestMessages(
-	messages: PiDocsRequestMessages,
-	block: string,
-): PiDocsRequestMessages | undefined {
+export function stripPiDocsFromRequestMessages(messages: PiDocsRequestMessages, block: string): PiDocsRequestMessages | undefined {
 	let changed = false;
 	const stripped = messages.map((message, index) => {
 		if (message.role !== "system") return message;

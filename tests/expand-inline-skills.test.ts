@@ -192,17 +192,10 @@ describe("extractInlineSkillDisplays visible prompt cleanup", () => {
 describe("extractInlineSkillDisplays bare-name substitution", () => {
 	it("replaces a mid-text token with the bare skill name so the sentence stays whole", () => {
 		const extract = harness(["improve-codebase-architecture", "grill-with-docs"]);
-		const result = extract(
-			"using the /skill:improve-codebase-architecture along with /skill:grill-with-docs let's improve",
-		);
+		const result = extract("using the /skill:improve-codebase-architecture along with /skill:grill-with-docs let's improve");
 
-		expect(result!.text).toBe(
-			"using the improve-codebase-architecture along with grill-with-docs let's improve",
-		);
-		expect(result!.skills.map((skill) => skill.name)).toEqual([
-			"improve-codebase-architecture",
-			"grill-with-docs",
-		]);
+		expect(result!.text).toBe("using the improve-codebase-architecture along with grill-with-docs let's improve");
+		expect(result!.skills.map((skill) => skill.name)).toEqual(["improve-codebase-architecture", "grill-with-docs"]);
 	});
 
 	it("leaves no whitespace gap for a single mid-text reference", () => {
@@ -335,10 +328,7 @@ describe("planInlineSkillDelivery (the streaming-regression seam)", () => {
 			undefined,
 			{ includeLeading: true },
 		)!;
-		const batch = [
-			result.skills[0],
-			{ ...result.skills[0], name: "child", block: "<skill name=\"child\">\nCHILD\n</skill>" },
-		];
+		const batch = [result.skills[0], { ...result.skills[0], name: "child", block: '<skill name="child">\nCHILD\n</skill>' }];
 		const plan = planInlineSkillDelivery({ text: result.text, skills: batch }, false);
 
 		expect(plan.messages).toEqual([batch[0]]);
@@ -347,8 +337,8 @@ describe("planInlineSkillDelivery (the streaming-regression seam)", () => {
 
 	it("streaming takes precedence over the empty-prompt fallback", () => {
 		const skills = [
-			{ ...ref("first"), content: "FIRST", block: "<skill name=\"first\">\nFIRST\n</skill>" },
-			{ ...ref("last"), content: "LAST", block: "<skill name=\"last\">\nLAST\n</skill>" },
+			{ ...ref("first"), content: "FIRST", block: '<skill name="first">\nFIRST\n</skill>' },
+			{ ...ref("last"), content: "LAST", block: '<skill name="last">\nLAST\n</skill>' },
 		];
 
 		const plan = planInlineSkillDelivery({ text: "", skills }, true);

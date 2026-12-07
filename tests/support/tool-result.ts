@@ -10,12 +10,7 @@ type TextBlock = { type: "text"; text: string };
  * return the delivered text. Call it after the test has set
  * PI_CODING_AGENT_DIR and any switches it needs.
  */
-export async function deliverOneToolResult(
-	root: string,
-	toolName: string,
-	input: Record<string, unknown>,
-	text = "tool output",
-): Promise<string> {
+export async function deliverOneToolResult(root: string, toolName: string, input: Record<string, unknown>, text = "tool output"): Promise<string> {
 	const handlers = new Map<string, Handler[]>();
 	const ctx = { cwd: root, isProjectTrusted: () => true, hasUI: false, sessionManager: SessionManager.inMemory(root) };
 	const commands = await loadSkillCommands(root);

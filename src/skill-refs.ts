@@ -9,7 +9,7 @@
  * is an explicit author choice. Body text is never rewritten.
  */
 
-export const SKILL_REF_PATTERN = /`\/(?:skill:)?([A-Za-z0-9][A-Za-z0-9._-]*)`/g;
+const SKILL_REF_PATTERN = /`\/(?:skill:)?([A-Za-z0-9][A-Za-z0-9._-]*)`/g;
 export const DYNAMIC_BLOCK_PATTERN = /```!\s*\n?([\s\S]*?)\n?```/g;
 export const DYNAMIC_INLINE_PATTERN = /(^|\s)!`([^`]+)`/gm;
 
@@ -19,7 +19,7 @@ export type SkillRefRecord = {
 	baseDir: string;
 };
 
-export type ExpandedSkillRef = {
+type ExpandedSkillRef = {
 	skill: SkillRefRecord;
 	/** Referenced skill body (frontmatter stripped, placeholders neutralized, decorated). */
 	decoratedBody: string;
@@ -37,7 +37,7 @@ export type RefDeps = {
 };
 
 /** One reference index entry: what pi's own skill list shows for a skill. */
-export type ReferenceIndexEntry = { name: string; description: string; filePath: string };
+type ReferenceIndexEntry = { name: string; description: string; filePath: string };
 
 const REFERENCE_INDEX_INTRO = "This skill names these skills. Their text is not loaded.";
 
@@ -65,11 +65,7 @@ export function hasResolvableReference(body: string, resolve: (name: string) => 
  * in first-mention order, never the root itself. Direct references only: the
  * index never follows a referenced skill into its own body.
  */
-export function directSkillReferences<T extends { name: string }>(
-	rootName: string,
-	body: string,
-	resolve: (name: string) => T | undefined,
-): T[] {
+export function directSkillReferences<T extends { name: string }>(rootName: string, body: string, resolve: (name: string) => T | undefined): T[] {
 	const refs: T[] = [];
 	const seen = new Set<string>([rootName]);
 	for (const match of body.matchAll(SKILL_REF_PATTERN)) {
@@ -82,12 +78,7 @@ export function directSkillReferences<T extends { name: string }>(
 }
 
 function escapeXml(value: string): string {
-	return value
-		.replace(/&/g, "&amp;")
-		.replace(/</g, "&lt;")
-		.replace(/>/g, "&gt;")
-		.replace(/"/g, "&quot;")
-		.replace(/'/g, "&apos;");
+	return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
 }
 
 /**

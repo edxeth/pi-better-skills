@@ -20,7 +20,11 @@ type Handler = (event: unknown, ctx: unknown) => unknown;
 
 const ORIGINAL: ModelRef = { provider: "zai", id: "glm-original" };
 
-function skillFile(name: string, fields: string, body = `Body of the ${name} skill: follow these rules carefully, one after the other, until the task is done.`): string {
+function skillFile(
+	name: string,
+	fields: string,
+	body = `Body of the ${name} skill: follow these rules carefully, one after the other, until the task is done.`,
+): string {
 	return `---\nname: ${name}\ndescription: ${name} fixture\n${fields}---\n\n${body}\n`;
 }
 
@@ -100,7 +104,14 @@ async function setup(files: Record<string, string>, options: Options = {}) {
 		emit,
 		/** A successful tool result: the model read or printed this output. */
 		result: (toolName: string, input: Record<string, unknown>, text: string) =>
-			emit("tool_result", { type: "tool_result", toolCallId: `call-${++nextId}`, toolName, input, content: [{ type: "text", text }] as TextBlock[], isError: false }),
+			emit("tool_result", {
+				type: "tool_result",
+				toolCallId: `call-${++nextId}`,
+				toolName,
+				input,
+				content: [{ type: "text", text }] as TextBlock[],
+				isError: false,
+			}),
 		cleanup: () => {
 			if (previousHome === undefined) delete process.env.HOME;
 			else process.env.HOME = previousHome;
@@ -191,7 +202,11 @@ describe("only a skill pi loaded may switch the model", () => {
 	});
 
 	it("takes no values from a partial head of a loaded skill that stays partial", async () => {
-		const text = skillFile("alpha", OVERRIDES, Array.from({ length: 12 }, (_, i) => `Rule ${i + 1}: keep the alpha workflow exact and verify each step.`).join("\n"));
+		const text = skillFile(
+			"alpha",
+			OVERRIDES,
+			Array.from({ length: 12 }, (_, i) => `Rule ${i + 1}: keep the alpha workflow exact and verify each step.`).join("\n"),
+		);
 		const p = await setup({ [ALPHA]: text });
 		try {
 			await withEnv("PI_BETTER_SKILLS_PARTIAL_SKILL_READS", "1", async () => {
@@ -205,7 +220,11 @@ describe("only a skill pi loaded may switch the model", () => {
 	});
 
 	it("applies the loaded skill's values when a partial first load gets completed", async () => {
-		const text = skillFile("alpha", OVERRIDES, Array.from({ length: 12 }, (_, i) => `Rule ${i + 1}: keep the alpha workflow exact and verify each step.`).join("\n"));
+		const text = skillFile(
+			"alpha",
+			OVERRIDES,
+			Array.from({ length: 12 }, (_, i) => `Rule ${i + 1}: keep the alpha workflow exact and verify each step.`).join("\n"),
+		);
 		const p = await setup({ [ALPHA]: text });
 		try {
 			await p.result("bash", { command: `head -n 9 ${ALPHA}` }, text.split("\n").slice(0, 9).join("\n"));

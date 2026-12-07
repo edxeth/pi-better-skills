@@ -68,12 +68,7 @@ function slashTokenAtCursor(line: string, col: number, allowLineStart = false): 
 	};
 }
 
-function computeSkillAutocompleteHit(
-	lines: string[],
-	ci: number,
-	col: number,
-	getSkills: () => SkillAutocompleteSkill[],
-): SkillAutocompleteHit | null {
+function computeSkillAutocompleteHit(lines: string[], ci: number, col: number, getSkills: () => SkillAutocompleteSkill[]): SkillAutocompleteHit | null {
 	const line = lines[ci] ?? "";
 	if (col !== line.length) return null;
 	const hit = slashTokenAtCursor(line, col, ci !== 0);
@@ -169,11 +164,7 @@ class SkillGhostEditor extends CustomEditor {
 		if (!shown) return result;
 		const first = shown[0];
 		const rest = shown.slice(1);
-		result[cursorLineIdx] =
-			line.slice(0, blockIdx) +
-			format.cell(first) +
-			(rest ? `${GHOST_STYLE}${rest}${RESET}` : "") +
-			" ".repeat(trailing - rest.length);
+		result[cursorLineIdx] = line.slice(0, blockIdx) + format.cell(first) + (rest ? `${GHOST_STYLE}${rest}${RESET}` : "") + " ".repeat(trailing - rest.length);
 		return result;
 	}
 
@@ -182,10 +173,7 @@ class SkillGhostEditor extends CustomEditor {
 	}
 
 	handleInput(data: string): void {
-		if (
-			(this.kb.matches(data, "tui.input.tab") || this.kb.matches(data, "tui.editor.cursorRight")) &&
-			!this.isShowingAutocomplete()
-		) {
+		if ((this.kb.matches(data, "tui.input.tab") || this.kb.matches(data, "tui.editor.cursorRight")) && !this.isShowingAutocomplete()) {
 			const hit = this.currentHit();
 			if (hit) {
 				this.acceptHit(hit);
@@ -221,11 +209,7 @@ class SkillGhostEditor extends CustomEditor {
  * alone. `refreshSkills` brings that cache up to date and runs only when the
  * popup request finds a skill slash token, so ordinary typing costs nothing.
  */
-export function setupSkillAutocomplete(
-	ctx: ExtensionContext,
-	getSkills: () => SkillAutocompleteSkill[],
-	refreshSkills: () => void,
-): void {
+export function setupSkillAutocomplete(ctx: ExtensionContext, getSkills: () => SkillAutocompleteSkill[], refreshSkills: () => void): void {
 	ctx.ui.addAutocompleteProvider((current): AutocompleteProvider => ({
 		async getSuggestions(lines, cursorLine, cursorCol, options): Promise<AutocompleteSuggestions | null> {
 			const currentLine = lines[cursorLine] ?? "";
@@ -260,7 +244,6 @@ export function setupSkillAutocomplete(
 		return;
 	}
 	ctx.ui.setEditorComponent(
-		(tui: TUI, theme: EditorTheme, keybindings: KeybindingsManager): EditorComponent =>
-			new SkillGhostEditor(tui, theme, keybindings, getSkills),
+		(tui: TUI, theme: EditorTheme, keybindings: KeybindingsManager): EditorComponent => new SkillGhostEditor(tui, theme, keybindings, getSkills),
 	);
 }

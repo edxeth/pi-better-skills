@@ -62,7 +62,7 @@ export function normalizeSkillText(text: string): string {
 	return text.replace(/\s+/g, " ").trim();
 }
 
-export type TextBearingContent = { type: string; text?: string };
+type TextBearingContent = { type: string; text?: string };
 
 export function contentText(content: string | readonly TextBearingContent[]): string {
 	if (typeof content === "string") return content;
@@ -358,7 +358,6 @@ export function createSkillCatalog(options: { onCatalogChange?: () => void } = {
 		}
 		return found;
 	}
-
 
 	/** A skill-resource path, resolved against one preferred skill or the one skill that owns it. */
 	function resolveRelativeResource(relPath: string, preferredSkill?: SkillRecord): string | undefined {

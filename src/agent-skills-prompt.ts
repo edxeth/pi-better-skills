@@ -92,10 +92,12 @@ export function restoreInitialSystemPosition(messages: RequestMessages): Request
 	const index = messages.findIndex((message) => message.role === "system");
 	if (index <= 0) return undefined;
 	const prefix = messages.slice(0, index);
-	if (!prefix.every((message) =>
-		message.role === "custom" && message.customType === "skill" &&
-		Array.isArray((message.details as { skills?: unknown } | undefined)?.skills),
-	)) return undefined;
+	if (
+		!prefix.every(
+			(message) => message.role === "custom" && message.customType === "skill" && Array.isArray((message.details as { skills?: unknown } | undefined)?.skills),
+		)
+	)
+		return undefined;
 	return [messages[index]!, ...prefix, ...messages.slice(index + 1)];
 }
 

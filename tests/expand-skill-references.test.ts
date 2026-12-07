@@ -3,12 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stripFrontmatter } from "@earendil-works/pi-coding-agent";
-import {
-	collectSkillReferences,
-	hasResolvableReference,
-	type RefDeps,
-	type SkillRefRecord,
-} from "../src/skill-refs";
+import { collectSkillReferences, hasResolvableReference, type RefDeps, type SkillRefRecord } from "../src/skill-refs";
 import { commitRefExpansion, type InlineSkillDisplay } from "../src/index";
 
 /**
@@ -21,12 +16,7 @@ function record(name: string): SkillRefRecord {
 	return { name, filePath: `/skills/${name}/SKILL.md`, baseDir: `/skills/${name}` };
 }
 
-function deps(
-	known: string[],
-	bodies: Record<string, string> = {},
-	injected: Set<string> = new Set(),
-	unreadable: string[] = [],
-): RefDeps {
+function deps(known: string[], bodies: Record<string, string> = {}, injected: Set<string> = new Set(), unreadable: string[] = []): RefDeps {
 	const set = new Set(known);
 	return {
 		resolve: (name) => (set.has(name) ? record(name) : undefined),
@@ -48,11 +38,7 @@ function display(name: string, content: string): InlineSkillDisplay {
 
 describe("collectSkillReferences", () => {
 	it("collects the referenced body; the token stays as written", () => {
-		const refs = collectSkillReferences(
-			"parent",
-			"Run a `/grilling` session now.",
-			deps(["grilling"], { grilling: "# grilling body" }),
-		);
+		const refs = collectSkillReferences("parent", "Run a `/grilling` session now.", deps(["grilling"], { grilling: "# grilling body" }));
 		expect(refs).toHaveLength(1);
 		expect(refs[0]?.skill.name).toBe("grilling");
 		expect(refs[0]?.decoratedBody).toBe('<ctx dir="/skills/grilling"># grilling body</ctx>');
@@ -80,22 +66,14 @@ describe("collectSkillReferences", () => {
 	});
 
 	it("expands transitively in pre-order", () => {
-		const refs = collectSkillReferences(
-			"a",
-			"See `/b`.",
-			deps(["a", "b", "c"], { a: "See `/b`.", b: "Then `/c`.", c: "# c body" }),
-		);
+		const refs = collectSkillReferences("a", "See `/b`.", deps(["a", "b", "c"], { a: "See `/b`.", b: "Then `/c`.", c: "# c body" }));
 		expect(refs.map((ref) => ref.skill.name)).toEqual(["b", "c"]);
 		// b's own reference stays as written inside its injected body
 		expect(refs[0]?.decoratedBody).toContain("Then `/c`.");
 	});
 
 	it("handles cycles without duplicating skills", () => {
-		const refs = collectSkillReferences(
-			"a",
-			"See `/b`.",
-			deps(["a", "b"], { a: "See `/b`.", b: "Back to `/a`." }),
-		);
+		const refs = collectSkillReferences("a", "See `/b`.", deps(["a", "b"], { a: "See `/b`.", b: "Back to `/a`." }));
 		expect(refs.map((ref) => ref.skill.name)).toEqual(["b"]);
 		// the cyclic token stays in b's injected body without re-injecting a
 		expect(refs[0]?.decoratedBody).toContain("Back to `/a`.");
@@ -123,11 +101,7 @@ describe("collectSkillReferences", () => {
 
 	it("does not traverse into already-injected skills' references", () => {
 		const injected = new Set(["b"]);
-		const refs = collectSkillReferences(
-			"parent",
-			"Run `/b`.",
-			deps(["b", "c"], { b: "See `/c`.", c: "# c" }, injected),
-		);
+		const refs = collectSkillReferences("parent", "Run `/b`.", deps(["b", "c"], { b: "See `/c`.", c: "# c" }, injected));
 		expect(refs).toHaveLength(0);
 	});
 
@@ -163,7 +137,7 @@ describe("collectSkillReferences", () => {
 
 describe("hasResolvableReference", () => {
 	it("detects resolvable references only", () => {
-	const d = deps(["grilling"]);
+		const d = deps(["grilling"]);
 		expect(hasResolvableReference("Run `/grilling`.", d.resolve)).toBe(true);
 		expect(hasResolvableReference("Run `/skill:grilling`.", d.resolve)).toBe(true);
 		expect(hasResolvableReference("Run `/nope`.", d.resolve)).toBe(false);
@@ -202,11 +176,7 @@ describe("commitRefExpansion", () => {
 	it("injects a shared reference once when two parents in one prompt both name it", () => {
 		const injected = new Set<string>();
 		const d = deps(["shared"], { shared: "# shared" });
-		const out = commitRefExpansion(
-			[display("parent-a", "Start with `/shared`."), display("parent-b", "End with `/shared`.")],
-			d,
-			injected,
-		);
+		const out = commitRefExpansion([display("parent-a", "Start with `/shared`."), display("parent-b", "End with `/shared`.")], d, injected);
 
 		// Both parents' bodies stay byte-identical...
 		expect(out.find((skill) => skill.name === "parent-a")?.content).toBe("Start with `/shared`.");

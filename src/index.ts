@@ -5,13 +5,7 @@ import { isAbsolute } from "node:path";
 import { registerAgentSkillsPayloadReassertion, registerAgentSkillsPrompt } from "./agent-skills-prompt";
 import { commandBaseLookup, isRewritableToken, plainWordSpans } from "./command-bases";
 import { registerPiDocsRequestStrip } from "./pi-docs";
-import {
-	readReferenceSettings,
-	referenceInjectionEnabled,
-	settingsFilePath,
-	type ReferenceSettings,
-	type SettingsProblem,
-} from "./reference-settings";
+import { readReferenceSettings, referenceInjectionEnabled, settingsFilePath, type ReferenceSettings, type SettingsProblem } from "./reference-settings";
 import { createSkillCatalog, cwdPathExists, realpathOrResolve, skillDocument, substitutePiPathVars, type SkillRecord } from "./skill-catalog";
 import { createSkillResidency } from "./skill-residency";
 import {
@@ -30,13 +24,9 @@ import { registerSkillApi, type SkillDeliveryOutcome } from "./skill-events";
 
 export { cliSkillPaths, cliSkillsOnly, resultConfirmsSkillBody } from "./skill-catalog";
 
-
-
 // Pi's ModelThinkingLevel values (pi-ai MODEL_THINKING_LEVELS). Pi clamps a
 // level the current model lacks to the nearest one it supports.
 const VALID_THINKING = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
-
-
 
 // ---------------------------------------------------------------------------
 // Multi-skill invocation
@@ -149,9 +139,7 @@ function splitsLosslessly(text: string, skills: InlineSkillDisplay[], prompt: st
 		parsed !== undefined &&
 		parsed.prompt === prompt &&
 		parsed.skills.length === skills.length &&
-		parsed.skills.every(
-			(row, index) => row.name === skills[index]!.name && row.filePath === skills[index]!.filePath && row.content === skills[index]!.content,
-		)
+		parsed.skills.every((row, index) => row.name === skills[index]!.name && row.filePath === skills[index]!.filePath && row.content === skills[index]!.content)
 	);
 }
 
@@ -351,10 +339,7 @@ function findInlineSkillMatches(text: string): InlineSkillMatch[] {
  * or else the name without trailing `.`, `-` and `_` characters, which then
  * stay in the text (`Use /skill:alpha.` ends a sentence).
  */
-function resolveTokenName(
-	name: string,
-	resolve: (name: string) => InlineSkillRef | undefined,
-): { skill: InlineSkillRef; length: number } | undefined {
+function resolveTokenName(name: string, resolve: (name: string) => InlineSkillRef | undefined): { skill: InlineSkillRef; length: number } | undefined {
 	const whole = resolve(name);
 	if (whole) return { skill: whole, length: name.length };
 	const trimmed = name.replace(/[._-]+$/, "");
@@ -363,12 +348,7 @@ function resolveTokenName(
 }
 
 /** Decide whether one resolved token is stripped or rendered as a bare name. */
-function makeInlineSkillReplacement(
-	text: string,
-	tokenLength: number,
-	start: number,
-	name: string,
-): InlineSkillReplacement {
+function makeInlineSkillReplacement(text: string, tokenLength: number, start: number, name: string): InlineSkillReplacement {
 	const leading = text.slice(0, start).trim() === "";
 	const restTrimmed = text.slice(start + tokenLength).trimStart();
 	const keepBareName = restTrimmed.startsWith("/") && !restTrimmed.startsWith("/skill:");
@@ -473,7 +453,7 @@ function maybeQuote(path: string, original: string): string {
 }
 
 export default function skillRelativePaths(pi: ExtensionAPI) {
-		// Catalog, residency, and delivery instances. The catalog change hook
+	// Catalog, residency, and delivery instances. The catalog change hook
 	// invalidates residency's reconciliation fast path; it is late-bound so
 	// both instances can be created here.
 	const catalog = createSkillCatalog({
@@ -625,8 +605,6 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		deliverRequestedSkills,
 	);
 
-		
-
 	// ---------------------------------------------------------------------------
 	// Model/thinking override state
 	// ---------------------------------------------------------------------------
@@ -694,10 +672,7 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		const usage = ctx.getContextUsage();
 		if (currentModel && usage?.tokens != null && usage.tokens > model.contextWindow) {
 			if (ctx.hasUI) {
-				ctx.ui.notify(
-					`Skill wants model ${modelStr} but context (${usage.tokens} tokens) exceeds its window (${model.contextWindow}). Skipping.`,
-					"warning",
-				);
+				ctx.ui.notify(`Skill wants model ${modelStr} but context (${usage.tokens} tokens) exceeds its window (${model.contextWindow}). Skipping.`, "warning");
 			}
 			return undefined;
 		}
@@ -776,7 +751,11 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 					try {
 						await pi.setModel(original as any);
 					} catch (error) {
-						if (ctx.hasUI) ctx.ui.notify(`Could not restore model ${model.original.provider}/${model.original.id}: ${error instanceof Error ? error.message : String(error)}`, "warning");
+						if (ctx.hasUI)
+							ctx.ui.notify(
+								`Could not restore model ${model.original.provider}/${model.original.id}: ${error instanceof Error ? error.message : String(error)}`,
+								"warning",
+							);
 					}
 				}
 			}
@@ -831,7 +810,7 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		// Resolve missing workspace paths against the active skill root.
 		// Existing workspace paths win collisions, and bare commands
 		// like git/bun/rg are untouched because they contain no slash.
-		const relativePathRegex = /(^|[\s\"'(=;|&])((?:\.\/)?[^\s\"'`;|&<>)]*\/[^\s\"'`;|&<>)]*)/g;
+		const relativePathRegex = /(^|[\s"'(=;|&])((?:\.\/)?[^\s"'`;|&<>)]*\/[^\s"'`;|&<>)]*)/g;
 		for (const match of substituted.matchAll(relativePathRegex)) {
 			const [token, prefix, relPath] = match as unknown as [string, string, string];
 			const start = match.index + prefix.length;
@@ -839,8 +818,8 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 			if (edits.has(start) || !tokenAllowed(start, end)) continue;
 			const base = baseAt(start);
 			if (base === undefined || cwdPathExists(base, relPath)) continue;
-			const resolved = catalog.resolveRelativeResource(relPath, residency.activeSkill) ??
-				(residency.activeSkill ? undefined : catalog.resolveRelativeResource(relPath));
+			const resolved =
+				catalog.resolveRelativeResource(relPath, residency.activeSkill) ?? (residency.activeSkill ? undefined : catalog.resolveRelativeResource(relPath));
 			if (resolved) record(start, end, { text: maybeQuote(resolved, token), path: relPath, dir: base });
 		}
 
@@ -860,7 +839,7 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		return { command: rewritten, missing: first && { path: first.path, dir: first.dir } };
 	}
 
-		// ---------------------------------------------------------------------------
+	// ---------------------------------------------------------------------------
 	// Event handlers
 	// ---------------------------------------------------------------------------
 
@@ -942,7 +921,6 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		firstRead.clear();
 	});
 
-
 	pi.on("agent_start", async () => {
 		turnFlushed = false;
 		catalog.expireFileChecks();
@@ -999,8 +977,7 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 			// when a SKILL.md is read, so relative-path resolution applies to these
 			// multi-skill invocations too (core's own leading-skill block lacks it).
 			// The reference index follows the body inside the same block.
-			(body, skill) =>
-				withReferenceIndex(insertSkillContext(body, skill, ctx.cwd), injectReferences ? "" : delivery.referenceIndex(skill.name, body)),
+			(body, skill) => withReferenceIndex(insertSkillContext(body, skill, ctx.cwd), injectReferences ? "" : delivery.referenceIndex(skill.name, body)),
 			{ includeLeading: true },
 		);
 		if (!result) return;
@@ -1029,8 +1006,7 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 			// Keep core's layout without letting its expansion bypass the guidance.
 			// Only injected referenced bodies need rows of their own.
 			const parent = result.skills[0];
-			const injectsBodies =
-				injectReferences && references.expands(parent.name) && hasResolvableReference(parent.content, (name) => catalog.skills.get(name));
+			const injectsBodies = injectReferences && references.expands(parent.name) && hasResolvableReference(parent.content, (name) => catalog.skills.get(name));
 			if (!injectsBodies) {
 				return { action: "transform" as const, text: queueUserText(inlineSkillsIntoText(result.text, result.skills)) };
 			}
@@ -1046,11 +1022,7 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		// unless the split would not parse back losslessly; then Pi's own display stays.
 		const splitText = SPLIT_PROMPT_PREFIX + plan.text;
 		const split =
-			splitPrompts &&
-			Boolean(event.streamingBehavior) &&
-			messages.length === 0 &&
-			batch.length > 1 &&
-			splitsLosslessly(splitText, batch, result.text);
+			splitPrompts && Boolean(event.streamingBehavior) && messages.length === 0 && batch.length > 1 && splitsLosslessly(splitText, batch, result.text);
 		const text = split ? splitText : plan.text;
 		const options = event.streamingBehavior ? { deliverAs: event.streamingBehavior } : undefined;
 		for (const skill of messages) {
@@ -1159,8 +1131,8 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 				input.path = substitutePiPathVars(input.path, ctx.cwd, residency.activeSkill);
 			} else if (!isAbsolute(input.path) && !cwdPathExists(ctx.cwd, input.path)) {
 				const original = input.path;
-				const resolved = catalog.resolveRelativeResource(original, residency.activeSkill) ??
-					(residency.activeSkill ? undefined : catalog.resolveRelativeResource(original));
+				const resolved =
+					catalog.resolveRelativeResource(original, residency.activeSkill) ?? (residency.activeSkill ? undefined : catalog.resolveRelativeResource(original));
 				if (resolved) {
 					input.path = resolved;
 					// Only a top-level result reaches the model; tool_result adds the note.
@@ -1203,12 +1175,14 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		// A call that names several SKILL.md files (a script that reads several) gets nothing added.
 		const severalNamed = firstRead.namesSeveralSkills(event.toolName, event.input as Record<string, unknown>, related, ctx.cwd);
 		// A first SKILL.md load becomes complete before delivery decorates it.
-		const { completion: completed, laterLoad, firstLoads = [], wholeLoads = [], escaped = [], completed: completedSkill } = firstRead.completeResult(
-			event as unknown as DeliveryEvent,
-			ctx,
-			related,
-			severalNamed,
-		);
+		const {
+			completion: completed,
+			laterLoad,
+			firstLoads = [],
+			wholeLoads = [],
+			escaped = [],
+			completed: completedSkill,
+		} = firstRead.completeResult(event as unknown as DeliveryEvent, ctx, related, severalNamed);
 		// A later load stays native, but it still names the skill in use.
 		if (laterLoad) residency.activeSkill = laterLoad;
 		const toolEvent = { ...event, content: completed?.content ?? event.content } as unknown as DeliveryEvent;
@@ -1227,9 +1201,7 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		// Skills this result shows whole are in context before any of its references expand.
 		delivery.reserveShownWhole(toolEvent, wholeLoads);
 		const wholeKeys = new Set(wholeLoads.map((skill) => realpathOrResolve(skill.filePath)));
-		const plan = delivery.buildDeliveryPlan(toolEvent, ctx, notDirect, related, severalNamed, (skill) =>
-			wholeKeys.has(realpathOrResolve(skill.filePath)),
-		);
+		const plan = delivery.buildDeliveryPlan(toolEvent, ctx, notDirect, related, severalNamed, (skill) => wholeKeys.has(realpathOrResolve(skill.filePath)));
 		const delivered = plan ? await delivery.applyDeliveryPlan(toolEvent, plan, ctx) : undefined;
 		// Every other skill shown whole, for example inside a JSON string, still gets its references.
 		const base = delivered?.content ?? toolEvent.content;
@@ -1237,7 +1209,10 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		const result = !completed && content === base ? delivered : completed ? { content, details: completed.details } : { content };
 		// A read the guard redirected into a skill folder says so, after all other handling.
 		// The history rebuild takes the skill from this note (skill-first-read.ts redirectTarget).
-		const note = redirected && { type: "text" as const, text: `[pi-better-skills: "${redirected.original}" is not in the workspace; this is ${redirected.resolved}]` };
+		const note = redirected && {
+			type: "text" as const,
+			text: `[pi-better-skills: "${redirected.original}" is not in the workspace; this is ${redirected.resolved}]`,
+		};
 		const final = note ? { ...result, content: [...(result?.content ?? event.content), note] } : result;
 		// The turn-end check keeps this result's loads only while the persisted result holds this text.
 		firstRead.noteDelivered(event.toolCallId, final?.content ?? event.content);

@@ -136,7 +136,7 @@ describe("quoted and partly quoted shell words pass through untouched", () => {
 		["quoted piece before an assignment-style token", `printf '%s' 'p'=../fixture/references/guide.md`],
 		["ANSI-C quoted literal", `printf '%s' $'it\\'s references/guide.md'`],
 		["nested double quotes inside a substitution", `printf '%s' "$(printf '%s' "say references/guide.md")"`],
-		["nested quotes inside a parameter expansion", "unset GUARD_UNSET; printf '%s' \"\${GUARD_UNSET:-\"say references/guide.md\"}\""],
+		["nested quotes inside a parameter expansion", 'unset GUARD_UNSET; printf \'%s\' "\${GUARD_UNSET:-"say references/guide.md"}"'],
 		["quoted substitution in a parameter default", "unset GUARD_UNSET; printf '%s' ${GUARD_UNSET:-\"$(printf '%s' references/guide.md)\"}"],
 		["quoted parameter piece before a substitution", "printf '%s' ${GUARD_UNSET:-'prefix'}$(printf '%s' references/guide.md)"],
 		["partly quoted word containing a substitution", `printf '%s' ''$(printf '%s' references/guide.md)`],
@@ -167,21 +167,9 @@ describe("quoted and partly quoted shell words pass through untouched", () => {
 describe("plain unquoted tokens still resolve and block", () => {
 	it.each([
 		["bare token", "cat references/guide.md", `cat ${join("/SKILLDIR", "references/guide.md")}`],
-		[
-			"token beside a quoted word",
-			`echo "ready" && cat references/guide.md`,
-			`echo "ready" && cat ${join("/SKILLDIR", "references/guide.md")}`,
-		],
-		[
-			"token inside an unquoted command substitution",
-			"echo $(cat references/guide.md)",
-			`echo $(cat ${join("/SKILLDIR", "references/guide.md")})`,
-		],
-		[
-			"token inside unquoted backticks",
-			"echo `cat references/guide.md`",
-			`echo \`cat ${join("/SKILLDIR", "references/guide.md")}\``,
-		],
+		["token beside a quoted word", `echo "ready" && cat references/guide.md`, `echo "ready" && cat ${join("/SKILLDIR", "references/guide.md")}`],
+		["token inside an unquoted command substitution", "echo $(cat references/guide.md)", `echo $(cat ${join("/SKILLDIR", "references/guide.md")})`],
+		["token inside unquoted backticks", "echo `cat references/guide.md`", `echo \`cat ${join("/SKILLDIR", "references/guide.md")}\``],
 		["sibling-skill reference", "cat ../fixture/references/guide.md", `cat ${join("/SKILLDIR", "references/guide.md")}`],
 		["unquoted sibling option value of a reader", "grep --file=../fixture/references/guide.md x", `grep --file=${join("/SKILLDIR", "references/guide.md")} x`],
 		[
@@ -209,16 +197,8 @@ describe("plain unquoted tokens still resolve and block", () => {
 			`printf "%s" "$(printf '%s' '"')"; cat references/guide.md`,
 			`printf "%s" "$(printf '%s' '"')"; cat ${join("/SKILLDIR", "references/guide.md")}`,
 		],
-		[
-			"line-continued bare token",
-			"cat \\\nreferences/guide.md",
-			`cat \\\n${join("/SKILLDIR", "references/guide.md")}`,
-		],
-		[
-			"line-continued sibling token",
-			"cat \\\n../fixture/references/guide.md",
-			`cat \\\n${join("/SKILLDIR", "references/guide.md")}`,
-		],
+		["line-continued bare token", "cat \\\nreferences/guide.md", `cat \\\n${join("/SKILLDIR", "references/guide.md")}`],
+		["line-continued sibling token", "cat \\\n../fixture/references/guide.md", `cat \\\n${join("/SKILLDIR", "references/guide.md")}`],
 		[
 			"escaped-space hash is word content, later token still corrected",
 			`printf '%s' x\\ # data; cat references/guide.md`,
@@ -237,10 +217,7 @@ describe("plain unquoted tokens still resolve and block", () => {
 	])("blocks %s with the resolved suggestion", async (_name, command, suggestion) => {
 		const project = await setup();
 		try {
-			const substitute = (text: string) =>
-				text
-					.replaceAll(join("/SKILLDIR", ""), join(project.skillDir, ""))
-					.replaceAll(join("/ROOT", ""), project.root);
+			const substitute = (text: string) => text.replaceAll(join("/SKILLDIR", ""), join(project.skillDir, "")).replaceAll(join("/ROOT", ""), project.root);
 			const resolved = substitute(suggestion);
 			// The reason names the first path missing in the workspace.
 			const missing = command.includes("../fixture/") ? "../fixture/references/guide.md" : "references/guide.md";

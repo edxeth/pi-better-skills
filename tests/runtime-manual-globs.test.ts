@@ -78,7 +78,11 @@ async function start(order: "override-first" | "override-last", map: Map<string,
 	writeFile(join(skillDir, "manual-authored", "SKILL.md"), MANUAL_SKILL);
 	writeFile(join(cwd, "src", "a.auto"), "auto file");
 	writeFile(join(cwd, "src", "b.manual"), "manual file");
-	const previousEnv = { HOME: process.env.HOME, PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR, PI_BETTER_SKILLS_NO_PI_DOCS: process.env.PI_BETTER_SKILLS_NO_PI_DOCS };
+	const previousEnv = {
+		HOME: process.env.HOME,
+		PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
+		PI_BETTER_SKILLS_NO_PI_DOCS: process.env.PI_BETTER_SKILLS_NO_PI_DOCS,
+	};
 	process.env.HOME = join(root, "home");
 	process.env.PI_CODING_AGENT_DIR = agentDir;
 	process.env.PI_BETTER_SKILLS_NO_PI_DOCS = "1";
@@ -156,14 +160,28 @@ describe("glob auto-injection follows the run's effective Manual flag (real pi s
 
 	// Pi's options are mutable: a handler may also assign a new skills list.
 	it.each(orders)("follows a run-time choice made by replacing the skills list (%s)", async (order) => {
-		const fixture = await start(order, new Map([["auto-authored", true], ["manual-authored", false]]), { edit: "replace-list" });
+		const fixture = await start(
+			order,
+			new Map([
+				["auto-authored", true],
+				["manual-authored", false],
+			]),
+			{ edit: "replace-list" },
+		);
 		expect(await readInRun(fixture, "src/a.auto")).not.toContain(AUTO_BODY);
 		expect(await readInRun(fixture, "src/b.manual")).toContain(MANUAL_BODY);
 	});
 
 	// The run's options decide even when the prompt shows no skills section to read the flags from.
 	it.each(orders)("follows the run-time choice with a toolset whose prompt lists no skills (%s)", async (order) => {
-		const fixture = await start(order, new Map([["auto-authored", true], ["manual-authored", false]]), { viewOnly: true });
+		const fixture = await start(
+			order,
+			new Map([
+				["auto-authored", true],
+				["manual-authored", false],
+			]),
+			{ viewOnly: true },
+		);
 		expect(await readInRun(fixture, "src/a.auto", false, "view")).not.toContain(AUTO_BODY);
 		expect(await readInRun(fixture, "src/b.manual", false, "view")).toContain(MANUAL_BODY);
 	});
@@ -260,7 +278,11 @@ it.each([
 		});
 	};
 	const fixture = await start("override-last", new Map([[skill, manual]]), { viewOnly: true, followup });
-	fixture.faux.setResponses([() => fauxAssistantMessage("first"), () => fauxAssistantMessage([fauxToolCall("view", { path })]), () => fauxAssistantMessage("done")]);
+	fixture.faux.setResponses([
+		() => fauxAssistantMessage("first"),
+		() => fauxAssistantMessage([fauxToolCall("view", { path })]),
+		() => fauxAssistantMessage("done"),
+	]);
 	await fixture.session.prompt("start");
 	const result = fixture.session.messages.find((message) => message.role === "toolResult");
 	if (!result || result.role !== "toolResult" || result.isError) throw new Error("continuation did not read " + path);

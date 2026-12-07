@@ -126,9 +126,7 @@ function makeFakePi(cwd: string, commands: SlashCommandInfo[]) {
 			if (event === "message_end") {
 				let currentMessage = (payload as { message: PersistedMessage }).message;
 				for (const handler of handlers.get(event) ?? []) {
-					const result = (await handler({ ...(payload as object), message: currentMessage }, ctx)) as
-						| { message?: PersistedMessage }
-						| undefined;
+					const result = (await handler({ ...(payload as object), message: currentMessage }, ctx)) as { message?: PersistedMessage } | undefined;
 					if (result?.message) currentMessage = result.message;
 				}
 				sessionManager.appendMessage(currentMessage);
@@ -389,15 +387,11 @@ describe("defect 2: the body-bearing block receives the direct-read context", ()
 		const project = await setupProject({ ".pi/skills/override-skill/SKILL.md": OVERRIDE_SKILL });
 		try {
 			const skillPath = join(project.root, ".pi/skills/override-skill/SKILL.md");
-			const event = toolResult(
-				"mcp__exec__run",
-				{ cmd: `cat ${skillPath}` },
-				[
-					{ type: "text", text: "Script completed" },
-					{ type: "text", text: "Notebook example foo/bar available" },
-					{ type: "text", text: OVERRIDE_SKILL },
-				],
-			);
+			const event = toolResult("mcp__exec__run", { cmd: `cat ${skillPath}` }, [
+				{ type: "text", text: "Script completed" },
+				{ type: "text", text: "Notebook example foo/bar available" },
+				{ type: "text", text: OVERRIDE_SKILL },
+			]);
 			const blocks = deliveredBlocks(await project.emit("tool_result", event));
 
 			expect(blocks[0]!.text).toBe("Script completed");
@@ -415,11 +409,7 @@ describe("defect 2: the body-bearing block receives the direct-read context", ()
 		const project = await setupProject({ ".pi/skills/override-skill/SKILL.md": OVERRIDE_SKILL });
 		try {
 			const skillPath = join(project.root, ".pi/skills/override-skill/SKILL.md");
-			const event = toolResult(
-				"bash",
-				{ command: `echo STATUS:loading && cat ${skillPath}` },
-				[{ type: "text", text: `STATUS:loading\n${OVERRIDE_SKILL}` }],
-			);
+			const event = toolResult("bash", { command: `echo STATUS:loading && cat ${skillPath}` }, [{ type: "text", text: `STATUS:loading\n${OVERRIDE_SKILL}` }]);
 			const blocks = deliveredBlocks(await project.emit("tool_result", event));
 			const text = blocks[0]!.text;
 
@@ -442,10 +432,7 @@ describe("defect 1: --no-skills stops non-CLI skills", () => {
 	});
 
 	it("does not enrich a project skill read under --no-skills", async () => {
-		const project = await setupProject(
-			{ ".pi/skills/override-skill/SKILL.md": OVERRIDE_SKILL },
-			{ argv: ["pi", "--no-skills"] },
-		);
+		const project = await setupProject({ ".pi/skills/override-skill/SKILL.md": OVERRIDE_SKILL }, { argv: ["pi", "--no-skills"] });
 		try {
 			const skillPath = join(project.root, ".pi/skills/override-skill/SKILL.md");
 			const blocks = deliveredBlocks(await project.emit("tool_result", readSkillEvent(skillPath)));

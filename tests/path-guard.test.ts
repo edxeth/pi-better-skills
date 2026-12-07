@@ -61,7 +61,8 @@ beforeAll(async () => {
 		["docs/adr/0001.md", "adr\n"],
 		[".git/config", "[core]\n"],
 		[".pi/settings.json", "{}\n"],
-	]) writeFile(S(path), content);
+	])
+		writeFile(S(path), content);
 	chmodSync(S("scripts/run.sh"), 0o755);
 	mkdirSync(join(root, ".git"));
 	writeFile(join(root, "notes.md"), "WORKSPACE_NOTES\n");
@@ -135,7 +136,12 @@ async function result(
 ) {
 	// SAFETY: the extension's tool_result handler returns a partial result or undefined.
 	return (await emit("tool_result", {
-		type: "tool_result", toolCallId, toolName, input, content, isError: extra.isError ?? false,
+		type: "tool_result",
+		toolCallId,
+		toolName,
+		input,
+		content,
+		isError: extra.isError ?? false,
 		...(extra.parentToolCallId ? { parentToolCallId: extra.parentToolCallId } : {}),
 	})) as { content?: Block[]; details?: unknown } | undefined;
 }
@@ -269,8 +275,7 @@ describe("bash guard lets correct or doubtful commands run", () => {
 // Item 5 and 6: read or execute positions still block with the same corrected command,
 // and the reason names the path missing in the workspace.
 describe("bash guard still blocks strong evidence", () => {
-	const blocked = (command: string, token: string, dir: string) =>
-		({ blocked: true, reason: `${PREFIX}${command} ("${token}" does not exist in ${dir}.)` });
+	const blocked = (command: string, token: string, dir: string) => ({ blocked: true, reason: `${PREFIX}${command} ("${token}" does not exist in ${dir}.)` });
 
 	it.each([
 		["command word with argument", "scripts/run.sh arg", "scripts/run.sh"],
@@ -319,16 +324,12 @@ describe("bash guard still blocks strong evidence", () => {
 
 	it("rewrites both occurrences of a tested and then run skill script", async () => {
 		const run = S("scripts/run.sh");
-		expect(await decide("if [ -f scripts/run.sh ]; then scripts/run.sh; fi")).toEqual(
-			blocked(`if [ -f ${run} ]; then ${run}; fi`, "scripts/run.sh", root),
-		);
+		expect(await decide("if [ -f scripts/run.sh ]; then scripts/run.sh; fi")).toEqual(blocked(`if [ -f ${run} ]; then ${run}; fi`, "scripts/run.sh", root));
 	});
 
 	it("blocks a skill script after a proven cd elsewhere", async () => {
 		const elsewhere = join(home, "elsewhere");
-		expect(await decide("cd ~/elsewhere && scripts/run.sh")).toEqual(
-			blocked(`cd ~/elsewhere && ${S("scripts/run.sh")}`, "scripts/run.sh", elsewhere),
-		);
+		expect(await decide("cd ~/elsewhere && scripts/run.sh")).toEqual(blocked(`cd ~/elsewhere && ${S("scripts/run.sh")}`, "scripts/run.sh", elsewhere));
 	});
 
 	it("blocks after a proven cd and names that directory", async () => {
@@ -393,4 +394,3 @@ describe("read guard", () => {
 		expect(await result(failed.toolCallId, "read", failed.input, [{ type: "text", text: "EACCES" }], { isError: true })).toBeUndefined();
 	});
 });
-

@@ -3,7 +3,13 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-	createAgentSession, createBashTool, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type AgentSession,
+	createAgentSession,
+	createBashTool,
+	DefaultResourceLoader,
+	ModelRuntime,
+	SessionManager,
+	SettingsManager,
+	type AgentSession,
 } from "@earendil-works/pi-coding-agent";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, getCurrentSystemPrompt, type TranscriptContext } from "@earendil-works/pi-ai";
 import registerExtension from "../src/index";
@@ -21,7 +27,10 @@ const SHELL_RULE = "Do not run dynamic shell placeholders yourself";
 const AGENT_SKILLS_TAG = "<agent_skills>";
 
 function addCollidingResources(cwd: string, skillDir: string): void {
-	for (const [dir, marker] of [[cwd, "WORKSPACE_ONLY\n"], [skillDir, "SKILL_ONLY\n"]]) {
+	for (const [dir, marker] of [
+		[cwd, "WORKSPACE_ONLY\n"],
+		[skillDir, "SKILL_ONLY\n"],
+	]) {
 		mkdirSync(join(dir, "docs"), { recursive: true });
 		writeFileSync(join(dir, "docs/guide.md"), marker);
 		writeFileSync(join(dir, "guide.md"), marker);
@@ -67,20 +76,48 @@ async function fixture(body = BODY) {
 		const runtime = await ModelRuntime.create({ authPath: join(agentDir, "auth.json"), modelsPath: null, refreshOnCreate: false, allowModelNetwork: false });
 		runtime.registerNativeProvider(faux.provider);
 		const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false }, cacheWarming: "off" });
-		const loader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, noExtensions: true, noContextFiles: true, noPromptTemplates: true, noThemes: true, skillsOverride: result => ({ ...result, skills: result.skills.filter(skill => skill.filePath.startsWith(agentDir + "/")) }), extensionFactories: [registerExtension] });
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager,
+			noExtensions: true,
+			noContextFiles: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			skillsOverride: (result) => ({ ...result, skills: result.skills.filter((skill) => skill.filePath.startsWith(agentDir + "/")) }),
+			extensionFactories: [registerExtension],
+		});
 		await loader.reload();
 		const manager = SessionManager.inMemory(cwd);
-		const { session: activeSession } = await createAgentSession({ cwd, agentDir, settingsManager, resourceLoader: loader, sessionManager: manager, modelRuntime: runtime, model: faux.getModel(), thinkingLevel: "off", tools: ["read", "bash", "shell_cell"], customTools: [{ ...createBashTool(cwd), name: "shell_cell" }] });
+		const { session: activeSession } = await createAgentSession({
+			cwd,
+			agentDir,
+			settingsManager,
+			resourceLoader: loader,
+			sessionManager: manager,
+			modelRuntime: runtime,
+			model: faux.getModel(),
+			thinkingLevel: "off",
+			tools: ["read", "bash", "shell_cell"],
+			customTools: [{ ...createBashTool(cwd), name: "shell_cell" }],
+		});
 		session = activeSession;
 		const errors: unknown[] = [];
-		await activeSession.bindExtensions({ onError: error => errors.push(error) });
+		await activeSession.bindExtensions({ onError: (error) => errors.push(error) });
 		const requests: TranscriptContext[] = [];
 		const reply = (context: TranscriptContext) => {
 			requests.push(structuredClone(context));
 			return fauxAssistantMessage("OK");
 		};
 		return {
-			session: activeSession, manager, faux, requests, reply, cwd, skillDir, skillPath,
+			session: activeSession,
+			manager,
+			faux,
+			requests,
+			reply,
+			cwd,
+			skillDir,
+			skillPath,
 			cleanup() {
 				try {
 					expect(readFileSync(skillPath, "utf8")).toBe(original);
@@ -91,41 +128,51 @@ async function fixture(body = BODY) {
 			},
 		};
 	} catch (error) {
-		try { cleanup(); } finally { throw error; }
+		try {
+			cleanup();
+		} finally {
+			throw error;
+		}
 	}
 }
 
 function textOf(message: { content: unknown }): string {
 	if (typeof message.content === "string") return message.content;
 	if (!Array.isArray(message.content)) return "";
-	return message.content.filter(block => block.type === "text").map(block => block.text).join("\n");
+	return message.content
+		.filter((block) => block.type === "text")
+		.map((block) => block.text)
+		.join("\n");
 }
 
-it.each(["loaded", "not loaded"].flatMap(skill =>
-	["docs/guide.md", "./docs/guide.md", "guide.md"].map(path => ({ skill, path })),
-))("reads workspace $path when a colliding skill is $skill", async ({ skill, path }) => {
-	const built = await fixture();
-	try {
-		addCollidingResources(built.cwd, built.skillDir);
-		built.faux.setResponses([
-			...(skill === "loaded" ? [() => fauxAssistantMessage([fauxToolCall("read", { path: built.skillPath })])] : []),
-			() => fauxAssistantMessage([fauxToolCall("read", { path })]),
-			built.reply,
-		]);
-		await built.session.prompt("Read the skill, then read the workspace guide.");
-		const results = built.session.messages.filter(message => message.role === "toolResult");
-		expect(results).toHaveLength(skill === "loaded" ? 2 : 1);
-		const result = results[results.length - 1];
-		expect(result.isError).toBe(false);
-		expect(textOf(result)).toBe("WORKSPACE_ONLY\n");
-	} finally {
-		built.cleanup();
-	}
-});
+it.each(["loaded", "not loaded"].flatMap((skill) => ["docs/guide.md", "./docs/guide.md", "guide.md"].map((path) => ({ skill, path }))))(
+	"reads workspace $path when a colliding skill is $skill",
+	async ({ skill, path }) => {
+		const built = await fixture();
+		try {
+			addCollidingResources(built.cwd, built.skillDir);
+			built.faux.setResponses([
+				...(skill === "loaded" ? [() => fauxAssistantMessage([fauxToolCall("read", { path: built.skillPath })])] : []),
+				() => fauxAssistantMessage([fauxToolCall("read", { path })]),
+				built.reply,
+			]);
+			await built.session.prompt("Read the skill, then read the workspace guide.");
+			const results = built.session.messages.filter((message) => message.role === "toolResult");
+			expect(results).toHaveLength(skill === "loaded" ? 2 : 1);
+			const result = results[results.length - 1];
+			expect(result.isError).toBe(false);
+			expect(textOf(result)).toBe("WORKSPACE_ONLY\n");
+		} finally {
+			built.cleanup();
+		}
+	},
+);
 
-it.each(["loaded", "not loaded"].flatMap(skill =>
-	["ls ./docs ./docs/internals", "grep WORKSPACE docs/guide.md", 'cat "./docs/guide.md"'].map(command => ({ skill, command })),
-))("keeps workspace paths in $command when a colliding skill is $skill", async ({ skill, command }) => {
+it.each(
+	["loaded", "not loaded"].flatMap((skill) =>
+		["ls ./docs ./docs/internals", "grep WORKSPACE docs/guide.md", 'cat "./docs/guide.md"'].map((command) => ({ skill, command })),
+	),
+)("keeps workspace paths in $command when a colliding skill is $skill", async ({ skill, command }) => {
 	const built = await fixture();
 	try {
 		addCollidingResources(built.cwd, built.skillDir);
@@ -135,7 +182,7 @@ it.each(["loaded", "not loaded"].flatMap(skill =>
 			built.reply,
 		]);
 		await built.session.prompt("Read the skill, then inspect workspace directories.");
-		const results = built.session.messages.filter(message => message.role === "toolResult");
+		const results = built.session.messages.filter((message) => message.role === "toolResult");
 		expect(results).toHaveLength(skill === "loaded" ? 2 : 1);
 		const result = results[results.length - 1];
 		expect(result.isError).toBe(false);
@@ -145,7 +192,7 @@ it.each(["loaded", "not loaded"].flatMap(skill =>
 	}
 });
 
-it.each(["loaded", "not loaded"])("resolves missing workspace resources when the skill is %s", async skill => {
+it.each(["loaded", "not loaded"])("resolves missing workspace resources when the skill is %s", async (skill) => {
 	const built = await fixture();
 	try {
 		built.faux.setResponses([
@@ -155,15 +202,19 @@ it.each(["loaded", "not loaded"])("resolves missing workspace resources when the
 			built.reply,
 		]);
 		await built.session.prompt("Read a resource absent from the workspace, then try it through bash.");
-		const results = built.session.messages.filter(message => message.role === "toolResult");
+		const results = built.session.messages.filter((message) => message.role === "toolResult");
 		expect(results).toHaveLength(skill === "loaded" ? 3 : 2);
 		const read = results[results.length - 2];
 		const bash = results[results.length - 1];
 		expect(read.isError).toBe(false);
 		// The redirected read says where it read from.
-		expect(textOf(read)).toBe(`REFERENCE_OK\n\n[pi-better-skills: "references/guide.md" is not in the workspace; this is ${join(built.skillDir, "references/guide.md")}]`);
+		expect(textOf(read)).toBe(
+			`REFERENCE_OK\n\n[pi-better-skills: "references/guide.md" is not in the workspace; this is ${join(built.skillDir, "references/guide.md")}]`,
+		);
 		expect(bash.isError).toBe(true);
-		expect(textOf(bash)).toBe(`Blocked unresolved skill-relative resource path. Retry with the resolved command: cat ${join(built.skillDir, "references/guide.md")} ("references/guide.md" does not exist in ${built.cwd}.)`);
+		expect(textOf(bash)).toBe(
+			`Blocked unresolved skill-relative resource path. Retry with the resolved command: cat ${join(built.skillDir, "references/guide.md")} ("references/guide.md" does not exist in ${built.cwd}.)`,
+		);
 	} finally {
 		built.cleanup();
 	}
@@ -179,7 +230,7 @@ it("passes a quoted literal through untouched and still blocks the bare skill pa
 			built.reply,
 		]);
 		await built.session.prompt("Echo a literal into a file, read it back, then cat the skill reference.");
-		const results = built.session.messages.filter(message => message.role === "toolResult");
+		const results = built.session.messages.filter((message) => message.role === "toolResult");
 		expect(results).toHaveLength(3);
 		// The quoted token is data: the command runs verbatim and the file
 		// carries the exact literal, with no skill path substituted inside quotes.
@@ -188,7 +239,9 @@ it("passes a quoted literal through untouched and still blocks the bare skill pa
 		expect(textOf(results[1])).toBe("sed -n 1p references/guide.md");
 		// The bare unquoted token still resolves against the skill and blocks.
 		expect(results[2].isError).toBe(true);
-		expect(textOf(results[2])).toBe(`Blocked unresolved skill-relative resource path. Retry with the resolved command: cat ${join(built.skillDir, "references/guide.md")} ("references/guide.md" does not exist in ${built.cwd}.)`);
+		expect(textOf(results[2])).toBe(
+			`Blocked unresolved skill-relative resource path. Retry with the resolved command: cat ${join(built.skillDir, "references/guide.md")} ("references/guide.md" does not exist in ${built.cwd}.)`,
+		);
 	} finally {
 		built.cleanup();
 	}
@@ -205,7 +258,7 @@ it("keeps commands that cd into the skill root before relative use", async () =>
 			built.reply,
 		]);
 		await built.session.prompt("Read the skill, then use its reference from several directories.");
-		const results = built.session.messages.filter(message => message.role === "toolResult");
+		const results = built.session.messages.filter((message) => message.role === "toolResult");
 		expect(results).toHaveLength(4);
 		// cd into the skill root makes the relative path resolvable as written.
 		expect(results[1].isError).toBe(false);
@@ -233,7 +286,7 @@ it("never suggests a skill path for a write, even when its cd is skipped or back
 			built.reply,
 		]);
 		await built.session.prompt("Read the skill, then write its reference from uncertain directories.");
-		const results = built.session.messages.filter(message => message.role === "toolResult");
+		const results = built.session.messages.filter((message) => message.role === "toolResult");
 		expect(results).toHaveLength(4);
 		// An output redirection target is never rewritten into the skill folder
 		// (README: block only in read or execute positions). Both writes run in
@@ -266,14 +319,16 @@ it("runs a compact separator directly followed by a skill script", async () => {
 			built.reply,
 		]);
 		await built.session.prompt("Read the skill, then use its script and reference.");
-		const results = built.session.messages.filter(message => message.role === "toolResult");
+		const results = built.session.messages.filter((message) => message.role === "toolResult");
 		expect(results).toHaveLength(3);
 		// The token directly after the separator is judged at its own offset.
 		expect(results[1].isError).toBe(false);
 		expect(textOf(results[1])).toBe("SKILL_OK\n");
 		// A cd the || branch may skip cannot vouch for the reference.
 		expect(results[2].isError).toBe(true);
-		expect(textOf(results[2])).toBe(`Blocked unresolved skill-relative resource path. Retry with the resolved command: true || cd ${built.skillDir} && cat ${join(built.skillDir, "references/guide.md")} ("references/guide.md" does not exist in ${built.cwd}.)`);
+		expect(textOf(results[2])).toBe(
+			`Blocked unresolved skill-relative resource path. Retry with the resolved command: true || cd ${built.skillDir} && cat ${join(built.skillDir, "references/guide.md")} ("references/guide.md" does not exist in ${built.cwd}.)`,
+		);
 	} finally {
 		built.cleanup();
 	}
@@ -292,12 +347,12 @@ it("keeps explicit workspace and skill paths unambiguous despite collisions", as
 				fauxToolCall("bash", { command: 'cat "$PI_SKILL_DIR/docs/guide.md"' }),
 				fauxToolCall("read", { path: "$PI_WORKSPACE/docs/guide.md" }),
 				fauxToolCall("read", { path: "$PI_SKILL_DIR/docs/guide.md" }),
-			].map(call => () => fauxAssistantMessage([call])),
+			].map((call) => () => fauxAssistantMessage([call])),
 			built.reply,
 		]);
 		await built.session.prompt("Read both explicit locations through native tools.");
-		const results = built.session.messages.filter(message => message.role === "toolResult").slice(1);
-		expect(results.map(result => ({ isError: result.isError, text: textOf(result) }))).toEqual([
+		const results = built.session.messages.filter((message) => message.role === "toolResult").slice(1);
+		expect(results.map((result) => ({ isError: result.isError, text: textOf(result) }))).toEqual([
 			{ isError: false, text: "WORKSPACE_ONLY\n" },
 			{ isError: false, text: "SKILL_ONLY\n" },
 			{ isError: false, text: "WORKSPACE_ONLY\n" },
@@ -322,7 +377,7 @@ it("recognizes a skill loaded by a custom tool without changing that tool's work
 			built.reply,
 		]);
 		await built.session.prompt("Load the skill through the custom shell, then read the workspace guide with both tools.");
-		const results = built.session.messages.filter(message => message.role === "toolResult");
+		const results = built.session.messages.filter((message) => message.role === "toolResult");
 		expect(results).toHaveLength(3);
 		expect(textOf(results[0])).toContain(`<skill_dir>${built.skillDir}</skill_dir>`);
 		for (const result of results.slice(1)) {
@@ -362,7 +417,7 @@ it("saves directory context with a read skill, without changing its source file"
 			built.reply,
 		]);
 		await built.session.prompt("Read the fixture skill.");
-		const result = built.session.messages.find(message => message.role === "toolResult");
+		const result = built.session.messages.find((message) => message.role === "toolResult");
 		expect(result).toBeDefined();
 		if (!result) throw new Error("Skill read produced no tool result");
 		expectDirsOnlyBody(textOf(result), built);
@@ -377,12 +432,12 @@ it("keeps dirs-only bodies and a byte-stable system block through idle helper an
 	const built = await fixture();
 	try {
 		built.faux.setResponses([
-			context => {
+			(context) => {
 				built.requests.push(structuredClone(context));
 				return fauxAssistantMessage([fauxToolCall("read", { path: built.skillPath })]);
 			},
 			built.reply,
-			context => {
+			(context) => {
 				built.requests.push(structuredClone(context));
 				return fauxAssistantMessage([fauxToolCall("bash", { command: "printf helper-tool-ok" })]);
 			},
@@ -393,13 +448,13 @@ it("keeps dirs-only bodies and a byte-stable system block through idle helper an
 		await built.session.sendCustomMessage({ customType: "helper", content: "Helper finished.", display: false }, { triggerTurn: true, deliverAs: "steer" });
 		await built.session.prompt("Continue using the same skill.");
 		expect(built.requests).toHaveLength(5);
-		const prompts = built.requests.map(request => getCurrentSystemPrompt(request.messages));
+		const prompts = built.requests.map((request) => getCurrentSystemPrompt(request.messages));
 		// One identical system prompt across normal, tool, idle, and next-user
 		// requests, always carrying the general block.
 		expect(new Set(prompts).size).toBe(1);
 		expectSystemBlock(prompts[0]);
 		for (const request of built.requests.slice(1)) {
-			const bodies = request.messages.map(textOf).filter(text => text.includes(BODY));
+			const bodies = request.messages.map(textOf).filter((text) => text.includes(BODY));
 			expect(bodies).toHaveLength(1);
 			expectDirsOnlyBody(bodies[0], built);
 		}
@@ -408,12 +463,12 @@ it("keeps dirs-only bodies and a byte-stable system block through idle helper an
 	}
 });
 
-it.each(["/skill:fixture", "/skill:fixture Keep this request."])("delivers dirs-only context on a single skill command: %s", async prompt => {
+it.each(["/skill:fixture", "/skill:fixture Keep this request."])("delivers dirs-only context on a single skill command: %s", async (prompt) => {
 	const built = await fixture();
 	try {
 		built.faux.setResponses([built.reply]);
 		await built.session.prompt(prompt);
-		const bodies = built.session.messages.map(textOf).filter(text => text.includes(BODY));
+		const bodies = built.session.messages.map(textOf).filter((text) => text.includes(BODY));
 		expect(bodies).toHaveLength(1);
 		expectDirsOnlyBody(bodies[0], built);
 		if (prompt.includes("Keep this request.")) expect(bodies[0]).toContain("Keep this request.");
@@ -438,19 +493,17 @@ it("marks unevaluated command placeholders as skipped in a skill command", async
 	}
 });
 
-it.each(["read", "command"])("keeps authored context examples without skipping guidance on %s", async route => {
+it.each(["read", "command"])("keeps authored context examples without skipping guidance on %s", async (route) => {
 	const authored = `${BODY}\n\nExample: <skill_context>authored example</skill_context>.`;
 	const built = await fixture(authored);
 	try {
-		built.faux.setResponses(route === "read"
-			? [() => fauxAssistantMessage([fauxToolCall("read", { path: built.skillPath })]), built.reply]
-			: [built.reply]);
+		built.faux.setResponses(route === "read" ? [() => fauxAssistantMessage([fauxToolCall("read", { path: built.skillPath })]), built.reply] : [built.reply]);
 		await built.session.prompt(route === "read" ? "Read the fixture skill." : "/skill:fixture");
 		const text = built.requests[0].messages.map(textOf).join("\n");
 		// The authored example stays verbatim and does not suppress our block:
 		// the message carrying it still gains the dirs-only <skill_context>.
 		expect(text).toContain(authored);
-		const bodyMessage = built.requests[0].messages.map(textOf).find(text => text.includes(BODY));
+		const bodyMessage = built.requests[0].messages.map(textOf).find((text) => text.includes(BODY));
 		expect(bodyMessage).toBeDefined();
 		expectDirsOnlyBody(bodyMessage!, built);
 		expectSystemBlock(getCurrentSystemPrompt(built.requests[0].messages));

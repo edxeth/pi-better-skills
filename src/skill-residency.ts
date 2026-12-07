@@ -18,7 +18,7 @@ export type SkillResidency = ReturnType<typeof createSkillResidency>;
 type SessionContextMessage = ReturnType<typeof buildSessionContext>["messages"][number];
 
 /** Where a delivered skill body can start: a generated <skill_context> directory or a <skill name location> wrapper. */
-export type DeliveryAnchor =
+type DeliveryAnchor =
 	| { kind: "directory"; directory: string; start: number; end: number }
 	| { kind: "wrapper"; name: string; location: string; start: number; end: number };
 
@@ -61,7 +61,7 @@ function residencyMessage(message: SessionContextMessage, cache: ResidencyMessag
 }
 
 /** The delivery anchors of one normalized message text, in order. */
-export function deliveryAnchors(text: string): DeliveryAnchor[] {
+function deliveryAnchors(text: string): DeliveryAnchor[] {
 	const anchors: DeliveryAnchor[] = [];
 	for (const match of text.matchAll(/<skill_context> <skill_dir>([^<]+)<\/skill_dir>|<skill\b([^>]*)>/g)) {
 		if (match.index === undefined) continue;
@@ -159,7 +159,9 @@ export function createSkillResidency(catalog: SkillCatalog) {
 	/** Start a reconciliation: the cache holds only while every catalog skill and parsed file is unchanged. */
 	function syncWholeBodyCache(): void {
 		const docs = [...catalog.skills.values()].map((skill): [SkillRecord, SkillDocument | undefined] => [skill, skillDocument(skill.filePath)]);
-		const same = wholeBodyCache?.docs.length === docs.length && docs.every(([skill, doc], index) => wholeBodyCache!.docs[index]![0] === skill && wholeBodyCache!.docs[index]![1] === doc);
+		const same =
+			wholeBodyCache?.docs.length === docs.length &&
+			docs.every(([skill, doc], index) => wholeBodyCache!.docs[index]![0] === skill && wholeBodyCache!.docs[index]![1] === doc);
 		if (!same) wholeBodyCache = { docs, byText: new Map() };
 	}
 	function wholeBodiesShown(raw: string): string[] {
@@ -204,7 +206,10 @@ export function createSkillResidency(catalog: SkillCatalog) {
 	/** Record skills a tool result shows whole, so its persisted result credits them (see `shownWholeByToolCall`). */
 	function recordShownWhole(toolCallId: string, shown: ReadonlyArray<{ name: string; doc: SkillDocument }>): void {
 		if (shown.length === 0) return;
-		shownWholeByToolCall.set(toolCallId, shown.map(({ name, doc }) => ({ name, filePath: doc.filePath, bodySnapshot: doc.body })));
+		shownWholeByToolCall.set(
+			toolCallId,
+			shown.map(({ name, doc }) => ({ name, filePath: doc.filePath, bodySnapshot: doc.body })),
+		);
 	}
 
 	/** Record what delivery actually produced for one complete skill result. */
@@ -254,11 +259,7 @@ export function createSkillResidency(catalog: SkillCatalog) {
 	function reconcile(ctx: ExtensionContext, resetTransient = false): void {
 		const sessionId = ctx.sessionManager.getSessionId();
 		const leafId = ctx.sessionManager.getLeafId();
-		const unchanged =
-			!resetTransient &&
-			reconciledSessionId === sessionId &&
-			reconciledLeafId === leafId &&
-			reconciledSkills === catalog.skills;
+		const unchanged = !resetTransient && reconciledSessionId === sessionId && reconciledLeafId === leafId && reconciledSkills === catalog.skills;
 		if (unchanged) return;
 
 		if (resetTransient) {

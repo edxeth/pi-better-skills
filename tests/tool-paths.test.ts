@@ -4,9 +4,7 @@ import { extractPathCandidates } from "../src/tool-paths";
 
 describe("extractPathCandidates (structured keys)", () => {
 	it("resolves a relative path key against the base dir", () => {
-		expect(extractPathCandidates({ path: "src/components/Button.widget" }, "/repo")).toEqual([
-			resolve("/repo/src/components/Button.widget"),
-		]);
+		expect(extractPathCandidates({ path: "src/components/Button.widget" }, "/repo")).toEqual([resolve("/repo/src/components/Button.widget")]);
 	});
 
 	it("keeps absolute paths and dedupes repeated candidates", () => {
@@ -19,44 +17,27 @@ describe("extractPathCandidates (structured keys)", () => {
 
 	it("reads every entry of a list-valued path key", () => {
 		// MCP read_multiple_files and friends pass a list, not a single string.
-		expect(extractPathCandidates({ paths: ["src/App.tsx", "src/Other.tsx"] }, "/repo")).toEqual([
-			resolve("/repo/src/App.tsx"),
-			resolve("/repo/src/Other.tsx"),
-		]);
-		expect(extractPathCandidates({ files: ["a.css"], file_paths: ["b.css"] }, "/repo")).toEqual([
-			resolve("/repo/a.css"),
-			resolve("/repo/b.css"),
-		]);
+		expect(extractPathCandidates({ paths: ["src/App.tsx", "src/Other.tsx"] }, "/repo")).toEqual([resolve("/repo/src/App.tsx"), resolve("/repo/src/Other.tsx")]);
+		expect(extractPathCandidates({ files: ["a.css"], file_paths: ["b.css"] }, "/repo")).toEqual([resolve("/repo/a.css"), resolve("/repo/b.css")]);
 	});
 
 	it("resolves a list-valued path key against a workdir base key", () => {
-		expect(extractPathCandidates({ workdir: "src", paths: ["App.tsx"] }, "/repo")).toEqual([
-			resolve("/repo/src"),
-			resolve("/repo/src/App.tsx"),
-		]);
+		expect(extractPathCandidates({ workdir: "src", paths: ["App.tsx"] }, "/repo")).toEqual([resolve("/repo/src"), resolve("/repo/src/App.tsx")]);
 	});
 
 	it("skips non-string entries inside a list-valued path key", () => {
-		expect(extractPathCandidates({ paths: [7, null, "src/App.tsx", { path: "nested.tsx" }] }, "/repo")).toEqual([
-			resolve("/repo/src/App.tsx"),
-		]);
+		expect(extractPathCandidates({ paths: [7, null, "src/App.tsx", { path: "nested.tsx" }] }, "/repo")).toEqual([resolve("/repo/src/App.tsx")]);
 	});
 
 	it("scans path-looking strings in arbitrary lists without trusting bare words", () => {
-		expect(extractPathCandidates({ args: ["src/App.tsx", "Dockerfile"] }, "/repo")).toEqual([
-			resolve("/repo/src/App.tsx"),
-		]);
+		expect(extractPathCandidates({ args: ["src/App.tsx", "Dockerfile"] }, "/repo")).toEqual([resolve("/repo/src/App.tsx")]);
 	});
 });
 
 describe("extractPathCandidates (free-form strings)", () => {
 	it("preserves v1.3.2 path mentions in arbitrary command strings", () => {
-		expect(extractPathCandidates({ command: "cat src/components/Button.widget" }, "/repo")).toEqual([
-			resolve("/repo/src/components/Button.widget"),
-		]);
-		expect(extractPathCandidates({ cmd: "ls -la src/App.tsx" }, "/repo")).toEqual([
-			resolve("/repo/src/App.tsx"),
-		]);
+		expect(extractPathCandidates({ command: "cat src/components/Button.widget" }, "/repo")).toEqual([resolve("/repo/src/components/Button.widget")]);
+		expect(extractPathCandidates({ cmd: "ls -la src/App.tsx" }, "/repo")).toEqual([resolve("/repo/src/App.tsx")]);
 	});
 
 	it("still resolves a structured path key against a workdir in the same record", () => {
@@ -71,10 +52,7 @@ describe("extractPathCandidates (free-form strings)", () => {
 	});
 
 	it("does not re-emit a relative workdir as its own child path", () => {
-		expect(extractPathCandidates({ workdir: "src", path: "helper.ts" }, "/repo")).toEqual([
-			resolve("/repo/src"),
-			resolve("/repo/src/helper.ts"),
-		]);
+		expect(extractPathCandidates({ workdir: "src", path: "helper.ts" }, "/repo")).toEqual([resolve("/repo/src"), resolve("/repo/src/helper.ts")]);
 	});
 });
 
@@ -95,15 +73,11 @@ describe("extractPathCandidates (nesting and budgets)", () => {
 	});
 
 	it("includes candidates at the maximum nested-record depth", () => {
-		expect(extractPathCandidates({ level1: { level2: { path: "files/depth-two.ts" } } }, "/repo")).toEqual([
-			resolve("/repo/files/depth-two.ts"),
-		]);
+		expect(extractPathCandidates({ level1: { level2: { path: "files/depth-two.ts" } } }, "/repo")).toEqual([resolve("/repo/files/depth-two.ts")]);
 	});
 
 	it("enforces the candidate budget", () => {
-		const input = Object.fromEntries(
-			Array.from({ length: 20 }, (_, index) => [`nested${index}`, { path: `files/${index}.ts` }]),
-		);
+		const input = Object.fromEntries(Array.from({ length: 20 }, (_, index) => [`nested${index}`, { path: `files/${index}.ts` }]));
 		expect(extractPathCandidates(input, "/repo")).toHaveLength(16);
 	});
 });
@@ -158,9 +132,7 @@ describe("extractPathCandidates (notebook and bounded compatibility)", () => {
 
 describe("extractPathCandidates (candidate admission)", () => {
 	it("does not let notebook syntax displace later legacy path mentions", () => {
-		const input = Object.fromEntries(Array.from({ length: 8 }, (_, index) => [
-			"code" + index, 'Deno.readTextFile("quoted/' + index + '.ts")',
-		]));
+		const input = Object.fromEntries(Array.from({ length: 8 }, (_, index) => ["code" + index, 'Deno.readTextFile("quoted/' + index + '.ts")']));
 		input.cmd = "cat legacy/target.ts";
 		expect(extractPathCandidates(input, "/repo")).toEqual([
 			...Array.from({ length: 8 }, (_, index) => resolve("/repo/quoted/" + index + ".ts")),
@@ -184,9 +156,7 @@ describe("extractPathCandidates (candidate admission)", () => {
 describe("extractPathCandidates (quoted literals and command values)", () => {
 	it("keeps relative quoted paths with spaces intact", () => {
 		for (const path of ["my app/Button.tsx", "my file.ts"]) {
-			expect(extractPathCandidates({ code: 'Deno.readTextFile("' + path + '")' }, "/repo")).toEqual([
-				resolve("/repo", path),
-			]);
+			expect(extractPathCandidates({ code: 'Deno.readTextFile("' + path + '")' }, "/repo")).toEqual([resolve("/repo", path)]);
 		}
 	});
 

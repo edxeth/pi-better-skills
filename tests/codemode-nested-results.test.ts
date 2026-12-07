@@ -3,7 +3,13 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
-	createAgentSession, createCodemodeExtension, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type AgentSession,
+	createAgentSession,
+	createCodemodeExtension,
+	DefaultResourceLoader,
+	ModelRuntime,
+	SessionManager,
+	SettingsManager,
+	type AgentSession,
 	type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxProviderHandle } from "@earendil-works/pi-ai";
@@ -73,21 +79,36 @@ async function fixture(skills: Record<string, string> = {}, options: FixtureOpti
 		runtime.registerNativeProvider(faux.provider);
 		const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false }, cacheWarming: "off" });
 		const loader = new DefaultResourceLoader({
-			cwd, agentDir, settingsManager, noExtensions: true, noContextFiles: true, noPromptTemplates: true, noThemes: true,
+			cwd,
+			agentDir,
+			settingsManager,
+			noExtensions: true,
+			noContextFiles: true,
+			noPromptTemplates: true,
+			noThemes: true,
 			skillsOverride: (result) => ({ ...result, skills: result.skills.filter((skill) => skill.filePath.startsWith(agentDir + "/")) }),
 			// The user's setting: read and bash are reachable only from scripts.
 			extensionFactories: [createCodemodeExtension({ mode: "only" }), registerExtension, ...(options.extensions ?? [])],
 		});
 		await loader.reload();
 		const { session: created } = await createAgentSession({
-			cwd, agentDir, settingsManager, resourceLoader: loader, sessionManager: SessionManager.inMemory(cwd),
-			modelRuntime: runtime, model: faux.getModel(), thinkingLevel: "off", tools: ["codemode", "read", "bash"],
+			cwd,
+			agentDir,
+			settingsManager,
+			resourceLoader: loader,
+			sessionManager: SessionManager.inMemory(cwd),
+			modelRuntime: runtime,
+			model: faux.getModel(),
+			thinkingLevel: "off",
+			tools: ["codemode", "read", "bash"],
 		});
 		session = created;
 		const errors: unknown[] = [];
 		await created.bindExtensions({ onError: (error) => errors.push(error) });
 		return {
-			session: created, faux, skillPath,
+			session: created,
+			faux,
+			skillPath,
 			cleanup() {
 				try {
 					expect(errors).toEqual([]);
@@ -97,7 +118,11 @@ async function fixture(skills: Record<string, string> = {}, options: FixtureOpti
 			},
 		};
 	} catch (error) {
-		try { cleanup(); } finally { throw error; }
+		try {
+			cleanup();
+		} finally {
+			throw error;
+		}
 	}
 }
 
@@ -115,10 +140,7 @@ function codemodeResultText(session: AgentSession): string {
 }
 
 async function runScriptBlocks(built: Fixture, prompt: string, code: string): Promise<string[]> {
-	built.faux.setResponses([
-		() => fauxAssistantMessage([fauxToolCall("codemode", { code })]),
-		() => fauxAssistantMessage("done"),
-	]);
+	built.faux.setResponses([() => fauxAssistantMessage([fauxToolCall("codemode", { code })]), () => fauxAssistantMessage("done")]);
 	await built.session.prompt(prompt);
 	return codemodeResultBlocks(built.session);
 }
@@ -196,7 +218,16 @@ describe("skills named by a skill a codemode script returns as escaped text", ()
 		"RELAY-CHILD-BODY: short sentences. Then apply `/relay-grandchild`.",
 		"",
 	].join("\n");
-	const GRANDCHILD = ["---", "name: relay-grandchild", "description: Manual style pass", "disable-model-invocation: true", "---", "", "RELAY-GRANDCHILD-BODY", ""].join("\n");
+	const GRANDCHILD = [
+		"---",
+		"name: relay-grandchild",
+		"description: Manual style pass",
+		"disable-model-invocation: true",
+		"---",
+		"",
+		"RELAY-GRANDCHILD-BODY",
+		"",
+	].join("\n");
 	const skills = { "relay-parent": PARENT, "relay-child": CHILD, "relay-grandchild": GRANDCHILD };
 	const parentPath = (built: Fixture) => join(dirname(built.skillPath), "..", "relay-parent", "SKILL.md");
 	const read = (built: Fixture) => "const a = await tools.read({path: " + JSON.stringify(parentPath(built)) + "});\n";
@@ -244,7 +275,9 @@ describe("skills named by a skill a codemode script returns as escaped text", ()
 				const first = (await runScriptBlocks(built, "Fix the docs.", read(built) + scripts[0]![1])).join("\n");
 				expect(countOf(first, "RELAY-CHILD-BODY")).toBe(1);
 				const otherPath = join(dirname(parentPath(built)), "..", "relay-other", "SKILL.md");
-				const second = (await runScriptBlocks(built, "And the other docs.", "const a = await tools.read({path: " + JSON.stringify(otherPath) + "});\nreturn [a];")).join("\n");
+				const second = (
+					await runScriptBlocks(built, "And the other docs.", "const a = await tools.read({path: " + JSON.stringify(otherPath) + "});\nreturn [a];")
+				).join("\n");
 				expect(second).toContain(JSON.stringify(other));
 				expect(second).not.toContain("RELAY-CHILD-BODY");
 			} finally {
@@ -308,7 +341,8 @@ describe("references of every skill a codemode result shows whole", () => {
 	const skill = (name: string, lines: string[], description = "Guide " + name) =>
 		["---", "name: " + name, "description: " + description, "---", "", ...lines, ""].join("\n");
 	const pathOf = (built: Fixture, name: string) => join(dirname(built.skillPath), "..", name, "SKILL.md");
-	const readAs = (built: Fixture, variable: string, name: string) => "const " + variable + " = await tools.read({path: " + JSON.stringify(pathOf(built, name)) + "});\n";
+	const readAs = (built: Fixture, variable: string, name: string) =>
+		"const " + variable + " = await tools.read({path: " + JSON.stringify(pathOf(built, name)) + "});\n";
 	const longOpening = (extra: string) => skill("relay-parent", ["A".repeat(100), "Use `/relay-child`.", extra, "Last distinct line for the parent body."]);
 	const PARENT = skill("relay-parent", ["# Parent", "Use `/relay-child`.", "More guidance for the parent skill.", "Last guidance for the parent skill."]);
 	const OTHER = skill("relay-other", ["# Other", "Use `/other-child`.", "Other skill unique first line.", "Other skill unique second line."]);
@@ -375,7 +409,9 @@ describe("references of every skill a codemode result shows whole", () => {
 	it("injects the chain of each whole skill a command prints without naming either file", async () => {
 		await inject({ "relay-parent": PARENT, "relay-other": OTHER, "relay-child": CHILD, "other-child": OTHER_CHILD }, async (built) => {
 			const command = "cat " + dirname(pathOf(built, "relay-parent")) + "/SKILL.m? " + dirname(pathOf(built, "relay-other")) + "/SKILL.m?";
-			const text = (await runScriptBlocks(built, "go", "const r = await tools.bash({command: " + JSON.stringify(command) + "});\nreturn [r.output];")).join("\n");
+			const text = (await runScriptBlocks(built, "go", "const r = await tools.bash({command: " + JSON.stringify(command) + "});\nreturn [r.output];")).join(
+				"\n",
+			);
 			expect(text).toContain("CHILD PRIVATE BODY");
 			expect(text).toContain("OTHER CHILD BODY");
 		});
@@ -394,7 +430,9 @@ describe("references of every skill a codemode result shows whole", () => {
 		const twin = (name: string) => skill(name, ["# Twin", "Use `/relay-child`.", "Twin guidance first line.", "Twin guidance second line."]);
 		await inject({ "twin-a": twin("twin-a"), "twin-b": twin("twin-b"), "relay-child": CHILD }, async (built) => {
 			const command = "tail -n +6 " + dirname(pathOf(built, "twin-a")) + "/SKILL.m?";
-			const text = (await runScriptBlocks(built, "go", "const r = await tools.bash({command: " + JSON.stringify(command) + "});\nreturn [r.output];")).join("\n");
+			const text = (await runScriptBlocks(built, "go", "const r = await tools.bash({command: " + JSON.stringify(command) + "});\nreturn [r.output];")).join(
+				"\n",
+			);
 			expect(text).toContain("Twin guidance second line.");
 			expect(text).not.toContain("CHILD PRIVATE BODY");
 		});
@@ -402,7 +440,11 @@ describe("references of every skill a codemode result shows whole", () => {
 
 	// F5: references come from the body, not from the frontmatter.
 	it("injects nothing for a reference that only the frontmatter holds", async () => {
-		const parent = skill("relay-parent", ["# Parent", "Unique parent first instruction.", "Unique parent second instruction."], '"Metadata example `/relay-child`"');
+		const parent = skill(
+			"relay-parent",
+			["# Parent", "Unique parent first instruction.", "Unique parent second instruction."],
+			'"Metadata example `/relay-child`"',
+		);
 		await inject({ "relay-parent": parent, "relay-child": CHILD }, async (built) => {
 			const text = (await runScriptBlocks(built, "go", readAs(built, "a", "relay-parent") + "return [a];")).join("\n");
 			expect(text).not.toContain("CHILD PRIVATE BODY");
@@ -438,9 +480,15 @@ describe("per-skill provenance of references, decoration and residency", () => {
 	const CHILD = "---\nname: relay-child\ndescription: Child guide\ndisable-model-invocation: true\n---\nCHILD PRIVATE BODY\n";
 	const skill = (name: string, lines: string[]) => ["---", "name: " + name, "description: Guide " + name, "---", "", ...lines, ""].join("\n");
 	const pathOf = (built: Fixture, name: string) => join(dirname(built.skillPath), "..", name, "SKILL.md");
-	const readAs = (built: Fixture, name: string, variable = "a") => "const " + variable + " = await tools.read({path: " + JSON.stringify(pathOf(built, name)) + "});\n";
+	const readAs = (built: Fixture, name: string, variable = "a") =>
+		"const " + variable + " = await tools.read({path: " + JSON.stringify(pathOf(built, name)) + "});\n";
 	const catGlob = (built: Fixture, name: string) => JSON.stringify("cat " + dirname(pathOf(built, name)) + "/SKILL.m?");
-	const PARENT = skill("relay-parent", ["# Unique parent", "First unique parent instruction line.", "Use `/relay-child`.", "Last unique parent instruction line."]);
+	const PARENT = skill("relay-parent", [
+		"# Unique parent",
+		"First unique parent instruction line.",
+		"Use `/relay-child`.",
+		"Last unique parent instruction line.",
+	]);
 	const NAMES_PARENT = skill("relay-other", ["# Unique other", "First unique other instruction.", "See `/relay-parent`.", "Last unique other instruction."]);
 	const MIXED = skill("relay-parent", [
 		"# Parent title",
@@ -477,10 +525,21 @@ describe("per-skill provenance of references, decoration and residency", () => {
 
 	// F1 (trust boundary): only the direct skill's own placeholder runs (its skill lies in PI_CODING_AGENT_DIR/skills, a trusted root); one beside it stays exact.
 	it("touches only the direct skill's own placeholder, never one in output beside it", async () => {
-		const parent = skill("relay-parent", ["# Unique parent", "First unique parent instruction line.", "Own placeholder !`echo OWN-SENTINEL` here.", "Last unique parent instruction line."]);
-		const neighbor = skill("relay-neighbor", ["# Unique neighbor", "First unique neighbor instruction.", "Neighbor placeholder !`echo ADJACENT-SENTINEL` here.", "Last unique neighbor instruction."]);
+		const parent = skill("relay-parent", [
+			"# Unique parent",
+			"First unique parent instruction line.",
+			"Own placeholder !`echo OWN-SENTINEL` here.",
+			"Last unique parent instruction line.",
+		]);
+		const neighbor = skill("relay-neighbor", [
+			"# Unique neighbor",
+			"First unique neighbor instruction.",
+			"Neighbor placeholder !`echo ADJACENT-SENTINEL` here.",
+			"Last unique neighbor instruction.",
+		]);
 		await run({ "relay-parent": parent, "relay-neighbor": neighbor }, async (built) => {
-			const code = readAs(built, "relay-parent") + "text(a);\nconst b = await tools.bash({command: " + catGlob(built, "relay-neighbor") + "});\ntext(b.output);";
+			const code =
+				readAs(built, "relay-parent") + "text(a);\nconst b = await tools.bash({command: " + catGlob(built, "relay-neighbor") + "});\ntext(b.output);";
 			const text = (await runScriptBlocks(built, "go", code)).join("\n");
 			expect(text).toContain("Own placeholder OWN-SENTINEL here.");
 			expect(text).toContain("Neighbor placeholder !`echo ADJACENT-SENTINEL` here.");
@@ -491,12 +550,23 @@ describe("per-skill provenance of references, decoration and residency", () => {
 
 	// F5: the direct skill's references come from its own body, not from an excluded sibling printed beside it.
 	it("does not inject a child that only an excluded sibling beside the direct skill names", async () => {
-		const plain = skill("relay-parent", ["# Unique parent", "First unique parent instruction line.", "Second unique parent instruction line.", "Third unique parent instruction line."]);
-		const excluded = skill("relay-excluded", ["# Unique excluded", "First unique excluded instruction.", "Use `/relay-child`.", "Last unique excluded instruction."]);
+		const plain = skill("relay-parent", [
+			"# Unique parent",
+			"First unique parent instruction line.",
+			"Second unique parent instruction line.",
+			"Third unique parent instruction line.",
+		]);
+		const excluded = skill("relay-excluded", [
+			"# Unique excluded",
+			"First unique excluded instruction.",
+			"Use `/relay-child`.",
+			"Last unique excluded instruction.",
+		]);
 		await run(
 			{ "relay-parent": plain, "relay-excluded": excluded, "relay-child": CHILD },
 			async (built) => {
-				const code = readAs(built, "relay-parent") + "text(a);\nconst b = await tools.bash({command: " + catGlob(built, "relay-excluded") + "});\nreturn [b.output];";
+				const code =
+					readAs(built, "relay-parent") + "text(a);\nconst b = await tools.bash({command: " + catGlob(built, "relay-excluded") + "});\nreturn [b.output];";
 				expect((await runScriptBlocks(built, "go", code)).join("\n")).not.toContain("CHILD PRIVATE BODY");
 			},
 			{ exclude: ["relay-excluded"] },
@@ -505,9 +575,15 @@ describe("per-skill provenance of references, decoration and residency", () => {
 
 	// F4: a skill the same result shows whole is reserved before the direct skill's references expand.
 	it("does not inject a child that the same result already shows whole beside its direct parent", async () => {
-		const child = skill("relay-child", ["# Unique child", "First unique child instruction line.", "Second unique child instruction line.", "Third unique child instruction line."]);
+		const child = skill("relay-child", [
+			"# Unique child",
+			"First unique child instruction line.",
+			"Second unique child instruction line.",
+			"Third unique child instruction line.",
+		]);
 		await run({ "relay-parent": PARENT, "relay-child": child }, async (built) => {
-			const code = readAs(built, "relay-parent") + "text(a);\nconst b = await tools.bash({command: " + catGlob(built, "relay-child") + "});\nreturn [b.output];";
+			const code =
+				readAs(built, "relay-parent") + "text(a);\nconst b = await tools.bash({command: " + catGlob(built, "relay-child") + "});\nreturn [b.output];";
 			expect((await runScriptBlocks(built, "go", code)).join("\n")).not.toContain('<skill name="relay-child"');
 		});
 	});
@@ -542,7 +618,11 @@ describe("per-skill provenance of references, decoration and residency", () => {
 
 	// F2: whole files that name themselves by their frontmatter are separate loads even when one body is inside the other.
 	const COMMON = ["# Common short guide", "Use `/relay-child`.", "Unique shared body instruction line."];
-	const CONTAINED = { "relay-parent": skill("relay-parent", COMMON), "relay-other": skill("relay-other", [...COMMON, "Additional other instruction."]), "relay-child": CHILD };
+	const CONTAINED = {
+		"relay-parent": skill("relay-parent", COMMON),
+		"relay-other": skill("relay-other", [...COMMON, "Additional other instruction."]),
+		"relay-child": CHILD,
+	};
 	it("lists the references of two whole files when one body is contained in the other", async () => {
 		await run(
 			CONTAINED,
@@ -571,13 +651,20 @@ describe("per-skill provenance of references, decoration and residency", () => {
 		const short = skill("relay-parent", ["# relay-parent a unique short guide", "Use `/relay-child` in the context of this guide."]);
 		await run({ "relay-parent": short, "relay-child": CHILD }, async (built) => {
 			const command = JSON.stringify("tail -n +6 " + dirname(pathOf(built, "relay-parent")) + "/SKILL.m?");
-			expect((await runScriptBlocks(built, "go", "const a = await tools.bash({command: " + command + "});\nreturn [a.output];")).join("\n")).toContain("CHILD PRIVATE BODY");
+			expect((await runScriptBlocks(built, "go", "const a = await tools.bash({command: " + command + "});\nreturn [a.output];")).join("\n")).toContain(
+				"CHILD PRIVATE BODY",
+			);
 		});
 	});
 
 	// F7: a whole skill with nothing to add leaves the tool result unreplaced, structured output included.
 	it("keeps a top-level tool's structured output when a skill it shows adds nothing", async () => {
-		const plain = skill("relay-parent", ["# Unique parent", "First unique parent instruction line.", "Second unique parent instruction line.", "Third unique parent instruction line."]);
+		const plain = skill("relay-parent", [
+			"# Unique parent",
+			"First unique parent instruction line.",
+			"Second unique parent instruction line.",
+			"Third unique parent instruction line.",
+		]);
 		await run({ "relay-parent": plain }, async (built) => {
 			const json = join(dirname(dirname(built.skillPath)), "..", "out.json");
 			writeFileSync(json, JSON.stringify(plain));
@@ -642,7 +729,10 @@ describe("escaped partial and short loads", () => {
 		await withFixture({ "dyn-skill": DYN }, { PI_TRUST_PROJECT_SKILL_SHELL: "1", [INJECT_REFERENCES_ENV]: "0" }, async (built) => {
 			let thinking = "";
 			const path = pathOf(built, "dyn-skill");
-			const code = "const a = await tools.read({path: " + JSON.stringify(path) + ", limit: 9});\nconst b = await tools.bash({command: \"echo status\"});\nreturn [a, b.output];";
+			const code =
+				"const a = await tools.read({path: " +
+				JSON.stringify(path) +
+				', limit: 9});\nconst b = await tools.bash({command: "echo status"});\nreturn [a, b.output];';
 			built.faux.setResponses([
 				() => fauxAssistantMessage([fauxToolCall("codemode", { code })]),
 				() => {
@@ -679,9 +769,18 @@ describe("escaped partial and short loads", () => {
 	// F2: a short whole body the call names stays in context after its result persists.
 	it("does not inject a short escaped skill again in the same session", async () => {
 		const short = skill("short-parent", ["# Short", "Use it."]);
-		const namer = skill("namer", ["# Namer unique heading", "Namer first unique instruction line.", "See `/short-parent` for the rule.", "Namer last unique instruction line."]);
+		const namer = skill("namer", [
+			"# Namer unique heading",
+			"Namer first unique instruction line.",
+			"See `/short-parent` for the rule.",
+			"Namer last unique instruction line.",
+		]);
 		await withFixture({ "short-parent": short, namer }, { [INJECT_REFERENCES_ENV]: "1" }, async (built) => {
-			await runScriptBlocks(built, "go", "const a = await tools.read({path: " + JSON.stringify(pathOf(built, "short-parent")) + '});\nreturn [a.split("\\n").slice(5).join("\\n")];');
+			await runScriptBlocks(
+				built,
+				"go",
+				"const a = await tools.read({path: " + JSON.stringify(pathOf(built, "short-parent")) + '});\nreturn [a.split("\\n").slice(5).join("\\n")];',
+			);
 			const second = await runScriptBlocks(built, "again", "const a = await tools.read({path: " + JSON.stringify(pathOf(built, "namer")) + "});\nreturn [a];");
 			expect(second.join("\n")).not.toContain('<skill name="short-parent"');
 		});
@@ -692,7 +791,10 @@ describe("escaped partial and short loads", () => {
 		const one = skill("one-line", ["Always apply the `/relay-child` checklist before you answer."]);
 		const child = skill("relay-child", ["CHILD PRIVATE BODY"]);
 		await withFixture({ "one-line": one, "relay-child": child }, { [INJECT_REFERENCES_ENV]: "1" }, async (built) => {
-			const code = "const a = await tools.read({path: " + JSON.stringify(pathOf(built, "one-line")) + '});\nconst b = await tools.bash({command: "echo status"});\nreturn [a, b.output];';
+			const code =
+				"const a = await tools.read({path: " +
+				JSON.stringify(pathOf(built, "one-line")) +
+				'});\nconst b = await tools.bash({command: "echo status"});\nreturn [a, b.output];';
 			const blocks = await runScriptBlocks(built, "go", code);
 			expect(blocks.find((block) => block.startsWith("["))).toBe(JSON.stringify([one, "status\n"]));
 			expect(blocks.join("\n")).toContain("CHILD PRIVATE BODY");

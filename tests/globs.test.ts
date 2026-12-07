@@ -96,10 +96,7 @@ describe("skillDocument glob extraction", () => {
 		try {
 			const skillPath = join(dir, "brace", "SKILL.md");
 			mkdirSync(join(dir, "brace"), { recursive: true });
-			writeFileSync(
-				skillPath,
-				["---", "name: brace", "description: Brace globs", 'globs: ["**/*.{ts,tsx}"]', "---", "", "Body.", ""].join("\n"),
-			);
+			writeFileSync(skillPath, ["---", "name: brace", "description: Brace globs", 'globs: ["**/*.{ts,tsx}"]', "---", "", "Body.", ""].join("\n"));
 			const doc = skillDocument(skillPath);
 			expect(doc?.globs).toEqual(["**/*.{ts,tsx}"]);
 			expect(matchesGlobs(join(dir, "src/components/Button.tsx"), doc?.globs ?? [], dir)).toBe(true);
@@ -116,13 +113,10 @@ describe("skillDocument glob extraction", () => {
 			const singlePath = join(dir, "single", "SKILL.md");
 			mkdirSync(join(dir, "list"), { recursive: true });
 			mkdirSync(join(dir, "single"), { recursive: true });
-			writeFileSync(
-				listPath,
-				["---", "name: list", "description: List globs", "globs:", '  - "**/*.tsx"', '  - "src/**"', "---", "", "Body.", ""].join("\n"),
-			);
+			writeFileSync(listPath, ["---", "name: list", "description: List globs", "globs:", '  - "**/*.tsx"', '  - "src/**"', "---", "", "Body.", ""].join("\n"));
 			writeFileSync(
 				singlePath,
-				["---", "name: single", "description: Single glob", "globs: \"*.ts\"", "disable-model-invocation: true", "---", "", "Body.", ""].join("\n"),
+				["---", "name: single", "description: Single glob", 'globs: "*.ts"', "disable-model-invocation: true", "---", "", "Body.", ""].join("\n"),
 			);
 			expect(skillDocument(listPath)?.globs).toEqual(["**/*.tsx", "src/**"]);
 			const single = skillDocument(singlePath);

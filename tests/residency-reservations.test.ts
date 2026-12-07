@@ -15,15 +15,12 @@ import { createSkillResidency } from "../src/skill-residency";
  * covers every interleaving of repeated stores, two results, and releases.
  */
 
-type Op =
-	| { kind: "store"; id: string; names: string[] }
-	| { kind: "release"; id: string }
-	| { kind: "releaseAll" };
+type Op = { kind: "store"; id: string; names: string[] } | { kind: "release"; id: string } | { kind: "releaseAll" };
 
 const IDS = ["call-a", "call-b"];
 const NAMES = ["x", "y", "z"];
 const OPS: Op[] = [
-	...IDS.flatMap((id) => [[ "x"], ["y"], ["x", "z"]].map((names): Op => ({ kind: "store", id, names }))),
+	...IDS.flatMap((id) => [["x"], ["y"], ["x", "z"]].map((names): Op => ({ kind: "store", id, names }))),
 	...IDS.map((id): Op => ({ kind: "release", id })),
 	{ kind: "releaseAll" },
 ];

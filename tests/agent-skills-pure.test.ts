@@ -93,7 +93,14 @@ describe("injectAgentSkillsSection (pure, request clone)", () => {
 });
 
 describe("initial system position after idle skill delivery", () => {
-	const row: RequestMessages[number] = { role: "custom", customType: "skill", content: "Skill body", display: true, details: { skills: [{ name: "fixture" }] }, timestamp: 1 };
+	const row: RequestMessages[number] = {
+		role: "custom",
+		customType: "skill",
+		content: "Skill body",
+		display: true,
+		details: { skills: [{ name: "fixture" }] },
+		timestamp: 1,
+	};
 	const initial: RequestMessages[number] = { role: "system", content: "Original", sections: { cwd: "/original" }, timestamp: 2 };
 	const update: RequestMessages[number] = { role: "system", content: "", sections: { cwd: "/moved" }, timestamp: 4 };
 	it("moves only the initial system message, preserves later deltas, and is idempotent", () => {
@@ -108,7 +115,9 @@ describe("initial system position after idle skill delivery", () => {
 	});
 	it("leaves missing heads, conversation prefixes and foreign rows untouched", () => {
 		for (const messages of [
-			[], [row], [initial, row],
+			[],
+			[row],
+			[initial, row],
 			[{ role: "user", content: "Earlier conversation", timestamp: 0 }, row, initial],
 			[{ role: "custom", customType: "note", content: "Foreign", display: true, timestamp: 0 }, initial],
 			[{ role: "custom", customType: "skill", content: "Foreign skill", display: true, timestamp: 0 }, initial],

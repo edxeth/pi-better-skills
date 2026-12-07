@@ -3,8 +3,13 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
-	createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager,
-	type AgentSession, type ExtensionAPI,
+	createAgentSession,
+	DefaultResourceLoader,
+	ModelRuntime,
+	SessionManager,
+	SettingsManager,
+	type AgentSession,
+	type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxProviderHandle, type TranscriptContext } from "@earendil-works/pi-ai";
 import extension from "../src/index";
@@ -36,7 +41,9 @@ type Harness = {
 
 function deferred() {
 	let resolve!: () => void;
-	const promise = new Promise<void>((done) => { resolve = done; });
+	const promise = new Promise<void>((done) => {
+		resolve = done;
+	});
 	return { promise, resolve };
 }
 
@@ -89,7 +96,10 @@ async function startSession(options: { queueMode?: "one-at-a-time" | "all"; temp
 		const released = deferred();
 		const testTools = (pi: ExtensionAPI) => {
 			pi.registerTool({
-				name: "hold", label: "hold", description: "Wait until the test releases it.", parameters: { type: "object", properties: {} } as never,
+				name: "hold",
+				label: "hold",
+				description: "Wait until the test releases it.",
+				parameters: { type: "object", properties: {} } as never,
 				execute: async () => {
 					holding.resolve();
 					await released.promise;
@@ -97,23 +107,45 @@ async function startSession(options: { queueMode?: "one-at-a-time" | "all"; temp
 				},
 			});
 		};
-		const faux = fauxProvider({ models: [{ id: BASE, reasoning: true }, { id: TARGET, reasoning: true }] });
+		const faux = fauxProvider({
+			models: [
+				{ id: BASE, reasoning: true },
+				{ id: TARGET, reasoning: true },
+			],
+		});
 		const runtime = await ModelRuntime.create({ authPath: join(agentDir, "auth.json"), modelsPath: null, refreshOnCreate: false, allowModelNetwork: false });
 		runtime.registerNativeProvider(faux.provider);
 		const queueMode = options.queueMode ?? "one-at-a-time";
 		const settingsManager = SettingsManager.inMemory({
 			...(options.defaultThinkingLevel ? { defaultThinkingLevel: options.defaultThinkingLevel } : {}),
-			compaction: { enabled: false }, retry: { enabled: false }, cacheWarming: "off", steeringMode: queueMode, followUpMode: queueMode,
+			compaction: { enabled: false },
+			retry: { enabled: false },
+			cacheWarming: "off",
+			steeringMode: queueMode,
+			followUpMode: queueMode,
 		});
 		settingsManager.setProjectTrusted(true);
 		const loader = new DefaultResourceLoader({
-			cwd, agentDir, settingsManager, noExtensions: true, noContextFiles: true, noPromptTemplates: !options.template, noThemes: true,
+			cwd,
+			agentDir,
+			settingsManager,
+			noExtensions: true,
+			noContextFiles: true,
+			noPromptTemplates: !options.template,
+			noThemes: true,
 			extensionFactories: [extension, testTools],
 		});
 		await loader.reload();
 		const { session: created } = await createAgentSession({
-			cwd, agentDir, settingsManager, resourceLoader: loader, sessionManager: SessionManager.inMemory(cwd),
-			modelRuntime: runtime, model: faux.getModel(BASE)!, thinkingLevel: "off", tools: ["hold", "read"],
+			cwd,
+			agentDir,
+			settingsManager,
+			resourceLoader: loader,
+			sessionManager: SessionManager.inMemory(cwd),
+			modelRuntime: runtime,
+			model: faux.getModel(BASE)!,
+			thinkingLevel: "off",
+			tools: ["hold", "read"],
 		});
 		session = created;
 		const errors: unknown[] = [];
@@ -121,13 +153,26 @@ async function startSession(options: { queueMode?: "one-at-a-time" | "all"; temp
 		// An override switches only to a model whose auth is configured.
 		await runtime.setRuntimeApiKey(faux.provider.id, "test-key");
 		return {
-			session: created, faux, requests: [], cwd, holding: holding.promise, release: released.resolve,
+			session: created,
+			faux,
+			requests: [],
+			cwd,
+			holding: holding.promise,
+			release: released.resolve,
 			cleanup: () => {
-				try { expect(errors).toEqual([]); } finally { cleanup(); }
+				try {
+					expect(errors).toEqual([]);
+				} finally {
+					cleanup();
+				}
 			},
 		};
 	} catch (error) {
-		try { cleanup(); } finally { throw error; }
+		try {
+			cleanup();
+		} finally {
+			throw error;
+		}
 	}
 }
 
@@ -145,7 +190,7 @@ const readNotes = () => fauxAssistantMessage([fauxToolCall("read", { path: "$PI_
 function textOf(content: unknown): string {
 	if (typeof content === "string") return content;
 	if (!Array.isArray(content)) return "";
-	return content.map((block: { type?: string; text?: string }) => (block.type === "text" ? block.text ?? "" : "")).join("");
+	return content.map((block: { type?: string; text?: string }) => (block.type === "text" ? (block.text ?? "") : "")).join("");
 }
 
 function requestText(request: Request): string {
@@ -154,9 +199,9 @@ function requestText(request: Request): string {
 
 /** The text of each tool result in the session, in order. */
 function toolResults(session: AgentSession): string[] {
-	return session.sessionManager.getBranch().flatMap((entry) =>
-		entry.type === "message" && entry.message.role === "toolResult" ? [textOf((entry.message as { content: unknown }).content)] : [],
-	);
+	return session.sessionManager
+		.getBranch()
+		.flatMap((entry) => (entry.type === "message" && entry.message.role === "toolResult" ? [textOf((entry.message as { content: unknown }).content)] : []));
 }
 
 function settled(session: AgentSession) {
@@ -311,7 +356,12 @@ describe("a queued prompt that starts with a prompt template", () => {
 	it("sends its skill as a separate queued message, which one-at-a-time mode delivers a turn before the prompt", async () => {
 		const h = await startSession({ template: "TEMPLATE_TEXT: $@\n" });
 		try {
-			h.faux.setResponses([() => fauxAssistantMessage([fauxToolCall("hold", {})]), recorded(h, text("first")), recorded(h, text("second")), recorded(h, text("third"))]);
+			h.faux.setResponses([
+				() => fauxAssistantMessage([fauxToolCall("hold", {})]),
+				recorded(h, text("first")),
+				recorded(h, text("second")),
+				recorded(h, text("third")),
+			]);
 			const run = h.session.prompt("start");
 			await h.holding;
 			await h.session.prompt("/tmpl do it with /skill:alpha-skill", { streamingBehavior: "followUp" });

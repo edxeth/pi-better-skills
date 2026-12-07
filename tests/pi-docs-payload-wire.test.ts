@@ -3,14 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import {
-	DefaultResourceLoader,
-	ModelRuntime,
-	SessionManager,
-	SettingsManager,
-	createAgentSession,
-	type AgentSession,
-} from "@earendil-works/pi-coding-agent";
+import { DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, createAgentSession, type AgentSession } from "@earendil-works/pi-coding-agent";
 
 /**
  * Wire-level tests for the payload stage of the pi-docs strip and the
@@ -84,7 +77,15 @@ function anthropicSse(reply: string): string {
 	return (
 		block("message_start", {
 			type: "message_start",
-			message: { id: "m1", type: "message", role: "assistant", model: "wire-model", content: [], stop_reason: null, usage: { input_tokens: 10, output_tokens: 1 } },
+			message: {
+				id: "m1",
+				type: "message",
+				role: "assistant",
+				model: "wire-model",
+				content: [],
+				stop_reason: null,
+				usage: { input_tokens: 10, output_tokens: 1 },
+			},
 		}) +
 		block("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }) +
 		block("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: reply } }) +
@@ -119,9 +120,7 @@ async function startWireSession(options: {
 			bodies.push(body);
 			if (index >= options.requestCount) return new Response("unexpected request", { status: 500 });
 			const sse =
-				options.api === "openai-completions"
-					? openaiCompletionSse(options.reply ?? `reply ${index}`)
-					: anthropicSse(options.reply ?? `reply ${index}`);
+				options.api === "openai-completions" ? openaiCompletionSse(options.reply ?? `reply ${index}`) : anthropicSse(options.reply ?? `reply ${index}`);
 			return new Response(sse, { headers: { "content-type": "text/event-stream", "cache-control": "no-cache" } });
 		},
 	});
@@ -217,106 +216,94 @@ function leadingSystemContent(body: Record<string, unknown>): string {
 }
 
 describe("pi-docs payload strip + agent_skills re-assertion (wire level)", () => {
-	it(
-		"strips the docs block from forced-turn payloads and re-asserts agent_skills (openai-completions)",
-		async () => {
-			const built = await startWireSession({
-				api: "openai-completions",
-				extensionSources: [
-					{ file: "under-test.ts", code: REAL_EXTENSION_LOADER },
-					{ file: "forcer.ts", code: PROMPT_FORCING_EXTENSION },
-				],
-				requestCount: 3,
-			});
-			try {
-				// Normal prompt, idle-triggered turn, normal prompt: pi 1.3.0 fires
-				// before_agent_start for all three, so all three are forced.
-				await built.session.prompt("normal one");
-				await built.session.sendCustomMessage({ customType: "note", content: "idle ping", display: false }, { triggerTurn: true });
-				await built.session.waitForIdle();
-				await built.session.prompt("normal two");
-				await built.session.waitForIdle();
+	it("strips the docs block from forced-turn payloads and re-asserts agent_skills (openai-completions)", async () => {
+		const built = await startWireSession({
+			api: "openai-completions",
+			extensionSources: [
+				{ file: "under-test.ts", code: REAL_EXTENSION_LOADER },
+				{ file: "forcer.ts", code: PROMPT_FORCING_EXTENSION },
+			],
+			requestCount: 3,
+		});
+		try {
+			// Normal prompt, idle-triggered turn, normal prompt: pi 1.3.0 fires
+			// before_agent_start for all three, so all three are forced.
+			await built.session.prompt("normal one");
+			await built.session.sendCustomMessage({ customType: "note", content: "idle ping", display: false }, { triggerTurn: true });
+			await built.session.waitForIdle();
+			await built.session.prompt("normal two");
+			await built.session.waitForIdle();
 
-				expect(built.bodies).toHaveLength(3);
-				for (const [index, body] of built.bodies.entries()) {
-					const content = leadingSystemContent(body);
-					expect(content).not.toContain(DOCS_MARKER);
-					expect(content).not.toContain("<docs>");
-					expect(content).toContain("<agent_skills>");
-				}
-				// Every turn carries the forcer suffix, idle-triggered turn included.
-				for (const body of built.bodies) expect(leadingSystemContent(body)).toContain(TASK_SUFFIX);
-				// Byte-stable system content across forced turns: cache parity.
-				expect(leadingSystemContent(built.bodies[1])).toBe(leadingSystemContent(built.bodies[0]));
-				expect(leadingSystemContent(built.bodies[2])).toBe(leadingSystemContent(built.bodies[0]));
-			} finally {
-				built.cleanup();
+			expect(built.bodies).toHaveLength(3);
+			for (const [index, body] of built.bodies.entries()) {
+				const content = leadingSystemContent(body);
+				expect(content).not.toContain(DOCS_MARKER);
+				expect(content).not.toContain("<docs>");
+				expect(content).toContain("<agent_skills>");
 			}
-		},
-		30000,
-	);
+			// Every turn carries the forcer suffix, idle-triggered turn included.
+			for (const body of built.bodies) expect(leadingSystemContent(body)).toContain(TASK_SUFFIX);
+			// Byte-stable system content across forced turns: cache parity.
+			expect(leadingSystemContent(built.bodies[1])).toBe(leadingSystemContent(built.bodies[0]));
+			expect(leadingSystemContent(built.bodies[2])).toBe(leadingSystemContent(built.bodies[0]));
+		} finally {
+			built.cleanup();
+		}
+	}, 30000);
 
-	it(
-		"ships a foreign forced prompt byte-exact: no docs strip, no agent_skills append",
-		async () => {
-			const built = await startWireSession({
-				api: "openai-completions",
-				extensionSources: [
-					{ file: "under-test.ts", code: REAL_EXTENSION_LOADER },
-					{ file: "forcer.ts", code: FOREIGN_FORCER },
-				],
-				requestCount: 1,
-			});
-			try {
-				await built.session.prompt("normal one");
-				await built.session.waitForIdle();
-				const content = leadingSystemContent(built.bodies[0]);
-				expect(content).toBe(
-					[
-						"Overridden full prompt: another extension owns the whole system prompt for this session.",
-						"",
-						"<docs>",
-						"Pi documentation (read only when the user asks about pi itself, its SDK, extensions, themes, or TUI):",
-						"- Main documentation: /opt/pi/README.md",
-						"</docs>",
-					].join("\n"),
-				);
-			} finally {
-				built.cleanup();
-			}
-		},
-		30000,
-	);
+	it("ships a foreign forced prompt byte-exact: no docs strip, no agent_skills append", async () => {
+		const built = await startWireSession({
+			api: "openai-completions",
+			extensionSources: [
+				{ file: "under-test.ts", code: REAL_EXTENSION_LOADER },
+				{ file: "forcer.ts", code: FOREIGN_FORCER },
+			],
+			requestCount: 1,
+		});
+		try {
+			await built.session.prompt("normal one");
+			await built.session.waitForIdle();
+			const content = leadingSystemContent(built.bodies[0]);
+			expect(content).toBe(
+				[
+					"Overridden full prompt: another extension owns the whole system prompt for this session.",
+					"",
+					"<docs>",
+					"Pi documentation (read only when the user asks about pi itself, its SDK, extensions, themes, or TUI):",
+					"- Main documentation: /opt/pi/README.md",
+					"</docs>",
+				].join("\n"),
+			);
+		} finally {
+			built.cleanup();
+		}
+	}, 30000);
 
-	it(
-		"strips the docs block from anthropic system[] text blocks and keeps block structure",
-		async () => {
-			const built = await startWireSession({
-				api: "anthropic-messages",
-				extensionSources: [
-					{ file: "under-test.ts", code: REAL_EXTENSION_LOADER },
-					{ file: "forcer.ts", code: PROMPT_FORCING_EXTENSION },
-				],
-				requestCount: 1,
-			});
-			try {
-				await built.session.prompt("normal one");
-				await built.session.waitForIdle();
-				const system = built.bodies[0].system as Array<Record<string, unknown>>;
-				expect(Array.isArray(system)).toBeTrue();
-				const textBlocks = system.filter((block) => typeof block.text === "string");
-				expect(textBlocks.length).toBeGreaterThanOrEqual(1);
-				for (const block of textBlocks) {
-					expect(block.type).toBe("text");
-					expect(block.text as string).not.toContain(DOCS_MARKER);
-				}
-				const prompt = textBlocks.map((block) => block.text as string).join("\n");
-				expect(prompt).toContain(TASK_SUFFIX);
-				expect(prompt).toContain("<agent_skills>");
-			} finally {
-				built.cleanup();
+	it("strips the docs block from anthropic system[] text blocks and keeps block structure", async () => {
+		const built = await startWireSession({
+			api: "anthropic-messages",
+			extensionSources: [
+				{ file: "under-test.ts", code: REAL_EXTENSION_LOADER },
+				{ file: "forcer.ts", code: PROMPT_FORCING_EXTENSION },
+			],
+			requestCount: 1,
+		});
+		try {
+			await built.session.prompt("normal one");
+			await built.session.waitForIdle();
+			const system = built.bodies[0].system as Array<Record<string, unknown>>;
+			expect(Array.isArray(system)).toBeTrue();
+			const textBlocks = system.filter((block) => typeof block.text === "string");
+			expect(textBlocks.length).toBeGreaterThanOrEqual(1);
+			for (const block of textBlocks) {
+				expect(block.type).toBe("text");
+				expect(block.text as string).not.toContain(DOCS_MARKER);
 			}
-		},
-		30000,
-	);
+			const prompt = textBlocks.map((block) => block.text as string).join("\n");
+			expect(prompt).toContain(TASK_SUFFIX);
+			expect(prompt).toContain("<agent_skills>");
+		} finally {
+			built.cleanup();
+		}
+	}, 30000);
 });

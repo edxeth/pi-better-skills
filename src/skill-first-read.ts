@@ -36,7 +36,7 @@ import { createDeliveredBodyMatcher } from "./skill-residency";
  * starts over, and tree navigation or resume rebuilds from the branch.
  */
 
-export const PARTIAL_SKILL_READS_ENV = "PI_BETTER_SKILLS_PARTIAL_SKILL_READS";
+const PARTIAL_SKILL_READS_ENV = "PI_BETTER_SKILLS_PARTIAL_SKILL_READS";
 const OPT_OUT_OFF_VALUES = new Set(["", "0", "false", "no", "off"]);
 /** Same shape insertSkillContext recognizes. */
 const FRONTMATTER = /^---\r?\n[\s\S]*?\r?\n---\r?\n?/;
@@ -45,7 +45,7 @@ const SKILL_DIR_VAR = /\$\{PI_SKILL_DIR\}|\$PI_SKILL_DIR\b/;
 const REDIRECT_NOTE = /^\[pi-better-skills: ".*" is not in the workspace; this is (.+)\]$/gm;
 
 /** Default-on; PI_BETTER_SKILLS_PARTIAL_SKILL_READS=1 restores pi's native partial reads. */
-export function fullFirstSkillReadEnabled(env: Record<string, string | undefined> = process.env): boolean {
+function fullFirstSkillReadEnabled(env: Record<string, string | undefined> = process.env): boolean {
 	const value = env[PARTIAL_SKILL_READS_ENV];
 	return value === undefined || OPT_OUT_OFF_VALUES.has(value.toLowerCase());
 }
@@ -65,7 +65,7 @@ type Completion = { content: Block[]; details?: Record<string, unknown> };
  * several SKILL.md files. `escaped` lists the skills the output shows only
  * inside escaped strings (JSON): delivery must leave those blocks as they are.
  */
-export type LoadOutcome = {
+type LoadOutcome = {
 	completion?: Completion;
 	laterLoad?: SkillRecord;
 	firstLoads?: SkillRecord[];
@@ -76,7 +76,7 @@ export type LoadOutcome = {
 };
 
 /** A call another tool made (a codemode script), as it ran or as pi recorded it on the result. */
-export type NestedCall = { toolName: string; input: Record<string, unknown> };
+type NestedCall = { toolName: string; input: Record<string, unknown> };
 
 /**
  * The calls pi recorded on a stored tool result (`nestedCalls`, pi 0.99+;
@@ -162,8 +162,6 @@ function* toolResultsSinceCompaction(branch: readonly SessionEntry[]): Generator
 	}
 }
 
-export type SkillFirstRead = ReturnType<typeof createSkillFirstRead>;
-
 export function createSkillFirstRead(catalog: SkillCatalog) {
 	/**
 	 * SKILL.md files (by real path) loaded on this branch since its latest
@@ -241,7 +239,11 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 		const context = skillContextBlock(skill, cwd);
 		const head = frontmatter ? frontmatter + "\n" + context : context + "\n\n";
 		if (!text.startsWith(head)) return false;
-		const last = doc.raw.split("\n").map((line) => line.trim()).filter(Boolean).at(-1);
+		const last = doc.raw
+			.split("\n")
+			.map((line) => line.trim())
+			.filter(Boolean)
+			.at(-1);
 		return last === undefined || text.split("\n").some((line) => line.trim() === last);
 	}
 
@@ -338,7 +340,7 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 			const redirect = persisted ? redirectTarget(text) : undefined;
 			const skill = redirect
 				? redirect.skill
-				: readTarget(input, cwd) ?? (persisted && unresolvablePath(input, cwd) ? readTargetFromContent(text, cwd) : undefined);
+				: (readTarget(input, cwd) ?? (persisted && unresolvablePath(input, cwd) ? readTargetFromContent(text, cwd) : undefined));
 			if (!skill) return undefined;
 			const doc = skillDocument(skill.filePath);
 			if (doc && !showsFileLine(doc, outputViews(text), persisted)) return undefined;
@@ -369,8 +371,7 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 			return inWorkspace && !inWorkspace.startsWith("..") && !isAbsolute(inWorkspace) ? [skill.baseDir, inWorkspace] : [skill.baseDir];
 		};
 		const namesSkill = (skill: SkillRecord) =>
-			namedKeys.has(keyOf(skill)) ||
-			folderForms(skill).some((folder) => inputStrings.some((value) => value.includes(folder + "/") || value.endsWith(folder)));
+			namedKeys.has(keyOf(skill)) || folderForms(skill).some((folder) => inputStrings.some((value) => value.includes(folder + "/") || value.endsWith(folder)));
 		const views = outputViews(text);
 		let best: { skill: SkillRecord; complete: boolean; lines: number } | undefined;
 		// The run length of every skill the output shows, counted or not: an equal run of another skill is a tie.
@@ -480,7 +481,14 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 	function keysLoadedBy(result: ToolResultMessage, input: Record<string, unknown>, cwd: string): string[] {
 		if (result.isError) return [];
 		const nested = recordedNestedCalls(result);
-		const load = loadedSkill(result.toolName, input, contentText(result.content), cwd, nested.calls.map((call) => call.input), true);
+		const load = loadedSkill(
+			result.toolName,
+			input,
+			contentText(result.content),
+			cwd,
+			nested.calls.map((call) => call.input),
+			true,
+		);
 		if (!load) return [];
 		// As live: a call that names several SKILL.md files loaded only the skills it showed whole.
 		// A record that lost call arguments may hide a name, so it counts the same way.
@@ -608,7 +616,13 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 		}
 
 		const text = contentText(event.content);
-		const load = loadedSkill(event.toolName, event.input, text, ctx.cwd, related.map((call) => call.input));
+		const load = loadedSkill(
+			event.toolName,
+			event.input,
+			text,
+			ctx.cwd,
+			related.map((call) => call.input),
+		);
 		if (!load) return {};
 		const { skill, complete, escaped } = load;
 		const shownWhole = new Set(load.completeSkills.map(keyOf));
@@ -651,8 +665,9 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 	function unambiguous(shown: ReadonlyArray<{ skill: SkillRecord; withFrontmatter: boolean }>): SkillRecord[] {
 		const bodies = shown.map((entry) => ({ ...entry, body: skillDocument(entry.skill.filePath)?.normalizedBody ?? "" }));
 		return bodies
-			.filter(({ skill, body, withFrontmatter }) =>
-				withFrontmatter || (body !== "" && !bodies.some((other) => keyOf(other.skill) !== keyOf(skill) && other.body.includes(body))),
+			.filter(
+				({ skill, body, withFrontmatter }) =>
+					withFrontmatter || (body !== "" && !bodies.some((other) => keyOf(other.skill) !== keyOf(skill) && other.body.includes(body))),
 			)
 			.map(({ skill }) => skill);
 	}
@@ -682,5 +697,17 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 		deliveryTail = undefined;
 	}
 
-	return { rebuild, invalidate, refreshIfStale, observeDeliveries: syncDeliveries, prepareRead, completeResult, noteDelivered, namesSeveralSkills, isLoaded, settle, clear };
+	return {
+		rebuild,
+		invalidate,
+		refreshIfStale,
+		observeDeliveries: syncDeliveries,
+		prepareRead,
+		completeResult,
+		noteDelivered,
+		namesSeveralSkills,
+		isLoaded,
+		settle,
+		clear,
+	};
 }

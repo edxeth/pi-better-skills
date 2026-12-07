@@ -204,7 +204,11 @@ async function promptAndCapture(started: Started, text: string): Promise<string>
 	return started.requests
 		.slice(before)
 		.flatMap((request) => request.messages)
-		.flatMap((message) => (message.role === "user" ? [typeof message.content === "string" ? message.content : message.content.map((block) => (block.type === "text" ? block.text : "")).join("\n")] : []))
+		.flatMap((message) =>
+			message.role === "user"
+				? [typeof message.content === "string" ? message.content : message.content.map((block) => (block.type === "text" ? block.text : "")).join("\n")]
+				: [],
+		)
 		.join("\n");
 }
 
@@ -232,13 +236,27 @@ async function popupValues(started: Started, line: string): Promise<string[]> {
 
 function suggestViaApi(started: Started, query: string): string[] {
 	let reply: SkillApiSuggestReply | undefined;
-	started.events().emit(SKILL_API_CHANNEL, { version: 1, operation: "suggest", query, reply: (value: SkillApiSuggestReply) => { reply = value; } });
+	started.events().emit(SKILL_API_CHANNEL, {
+		version: 1,
+		operation: "suggest",
+		query,
+		reply: (value: SkillApiSuggestReply) => {
+			reply = value;
+		},
+	});
 	return reply?.items.map((item) => item.value) ?? [];
 }
 
 function deliverViaApi(started: Started, names: string[]): SkillApiDeliverReply["outcomes"] | undefined {
 	let reply: SkillApiDeliverReply | undefined;
-	started.events().emit(SKILL_API_CHANNEL, { version: 1, operation: "deliver", names, reply: (value: SkillApiDeliverReply) => { reply = value; } });
+	started.events().emit(SKILL_API_CHANNEL, {
+		version: 1,
+		operation: "deliver",
+		names,
+		reply: (value: SkillApiDeliverReply) => {
+			reply = value;
+		},
+	});
 	return reply?.outcomes;
 }
 
@@ -318,7 +336,11 @@ describe("extension skillPaths before the first turn (real pi session)", () => {
 			const editor = newest(started.editorFactories, "editor component")(tui, theme, keybindings) as CustomEditor;
 			editor.focused = true;
 			for (const char of "use /extension-p") editor.handleInput(char);
-			const visibleText = () => editor.render(80).join("\n").replace(/\x1b(?:\[[0-9;]*m|_pi:[^\x07]*\x07)/g, "");
+			const visibleText = () =>
+				editor
+					.render(80)
+					.join("\n")
+					.replace(/\x1b(?:\[[0-9;]*m|_pi:[^\x07]*\x07)/g, "");
 
 			// Rendering never reads pi: the cache is still empty, so there is no ghost yet.
 			expect(visibleText()).not.toContain("use /extension-pro");
@@ -424,16 +446,18 @@ describe("first-read history of a resumed session (real pi session)", () => {
 	const LONG_SKILL = `---\nname: extension-pro\ndescription: Extension supplied skill\n---\n\n${LONG_BODY}\n`;
 
 	/** A tool with no path input that returns a skill file's contents: the load has no structured path. */
-	const pathlessLoader = (skillPath: string): ExtensionFactory => (pi) => {
-		pi.registerTool({
-			name: "load_guide",
-			label: "load_guide",
-			description: "Load the guide",
-			// SAFETY: A plain JSON schema stands in for pi's TypeBox schema; the tool takes no input.
-			parameters: { type: "object", properties: {} } as never,
-			execute: async () => ({ content: [{ type: "text", text: readFileSync(skillPath, "utf-8") }], details: {} }),
-		});
-	};
+	const pathlessLoader =
+		(skillPath: string): ExtensionFactory =>
+		(pi) => {
+			pi.registerTool({
+				name: "load_guide",
+				label: "load_guide",
+				description: "Load the guide",
+				// SAFETY: A plain JSON schema stands in for pi's TypeBox schema; the tool takes no input.
+				parameters: { type: "object", properties: {} } as never,
+				execute: async () => ({ content: [{ type: "text", text: readFileSync(skillPath, "utf-8") }], details: {} }),
+			});
+		};
 
 	it("keeps offset and limit on a later read of an extension skill loaded earlier by a pathless tool", async () => {
 		const ws = workspace();
@@ -467,7 +491,9 @@ describe("first-read history of a resumed session (real pi session)", () => {
 				() => fauxAssistantMessage("done"),
 			]);
 			await second.session.prompt("read lines 9 and 10 of the guide");
-			const results = second.session.sessionManager.getBranch().flatMap((entry) => (entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === "read" ? [entry.message] : []));
+			const results = second.session.sessionManager
+				.getBranch()
+				.flatMap((entry) => (entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === "read" ? [entry.message] : []));
 			expect(results).toHaveLength(1);
 			const text = JSON.stringify(results[0].content);
 			// File line 9 is "Line 4 ..."; the ranged result is exactly lines 9-10.
@@ -485,18 +511,24 @@ describe("first-read history of a resumed session (real pi session)", () => {
 
 describe("history refresh and residency across the discovery boundary (real pi session)", () => {
 	const noInput = { type: "object", properties: {} } as never;
-	const textTool = (name: string, text: () => string): ExtensionFactory => (pi) => {
-		pi.registerTool({
-			name,
-			label: name,
-			description: name,
-			// SAFETY: A plain JSON schema stands in for pi's TypeBox schema; the tool takes no input.
-			parameters: noInput,
-			execute: async () => ({ content: [{ type: "text", text: text() }], details: {} }),
-		});
-	};
+	const textTool =
+		(name: string, text: () => string): ExtensionFactory =>
+		(pi) => {
+			pi.registerTool({
+				name,
+				label: name,
+				description: name,
+				// SAFETY: A plain JSON schema stands in for pi's TypeBox schema; the tool takes no input.
+				parameters: noInput,
+				execute: async () => ({ content: [{ type: "text", text: text() }], details: {} }),
+			});
+		};
 	const readResults = (session: AgentSession) =>
-		session.sessionManager.getBranch().flatMap((entry) => (entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === "read" ? [JSON.stringify(entry.message.content)] : []));
+		session.sessionManager
+			.getBranch()
+			.flatMap((entry) =>
+				entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === "read" ? [JSON.stringify(entry.message.content)] : [],
+			);
 	const skillRows = (session: AgentSession) =>
 		session.sessionManager.getBranch().flatMap((entry) => (entry.type === "custom_message" && entry.customType === "skill" ? [String(entry.content)] : []));
 
@@ -511,14 +543,20 @@ describe("history refresh and residency across the discovery boundary (real pi s
 		// A startup run's read is prepared (and reserved) before discovery finishes; a later tool call comes after it.
 		let readPrepared!: () => void;
 		let discoveryEntered!: () => void;
-		const prepared = new Promise<void>((resolve) => { readPrepared = resolve; });
-		const discovering = new Promise<void>((resolve) => { discoveryEntered = resolve; });
+		const prepared = new Promise<void>((resolve) => {
+			readPrepared = resolve;
+		});
+		const discovering = new Promise<void>((resolve) => {
+			discoveryEntered = resolve;
+		});
 		const startup: ExtensionFactory = (pi) => {
 			pi.on("session_start", async () => {
 				pi.sendMessage({ customType: "startup", content: "read the guide, then ping", display: false }, { triggerTurn: true });
 				await prepared;
 			});
-			pi.on("resources_discover", () => { discoveryEntered(); });
+			pi.on("resources_discover", () => {
+				discoveryEntered();
+			});
 			pi.on("tool_call", async (event) => {
 				if (event.toolName !== "read") return;
 				readPrepared();
@@ -530,7 +568,10 @@ describe("history refresh and residency across the discovery boundary (real pi s
 			extras: [textTool("ping", () => "pong"), startup],
 			toolNames: ["read", "ping"],
 			beforeBind: (faux) =>
-				faux.setResponses([() => fauxAssistantMessage([fauxToolCall("read", { path: skillPath, offset: 1, limit: 1 }), fauxToolCall("ping", {})]), () => fauxAssistantMessage("done")]),
+				faux.setResponses([
+					() => fauxAssistantMessage([fauxToolCall("read", { path: skillPath, offset: 1, limit: 1 }), fauxToolCall("ping", {})]),
+					() => fauxAssistantMessage("done"),
+				]),
 		});
 		try {
 			await started.session.waitForIdle();
@@ -558,7 +599,9 @@ describe("history refresh and residency across the discovery boundary (real pi s
 			pi.on("session_start", (event) => {
 				if (event.reason !== "reload") return;
 				reloading = true;
-				startupDone = new Promise<void>((resolve) => { release = resolve; });
+				startupDone = new Promise<void>((resolve) => {
+					release = resolve;
+				});
 				pi.sendMessage({ customType: "startup", content: "ping", display: false }, { triggerTurn: true });
 			});
 			pi.on("resources_discover", async (event) => {
@@ -581,7 +624,10 @@ describe("history refresh and residency across the discovery boundary (real pi s
 			started.faux.setResponses([() => fauxAssistantMessage([fauxToolCall("ping", {})]), () => fauxAssistantMessage("startup done")]);
 			await started.session.reload();
 			await started.session.waitForIdle();
-			started.faux.setResponses([() => fauxAssistantMessage([fauxToolCall("read", { path: skillPath, offset: 9, limit: 2 })]), () => fauxAssistantMessage("done")]);
+			started.faux.setResponses([
+				() => fauxAssistantMessage([fauxToolCall("read", { path: skillPath, offset: 9, limit: 2 })]),
+				() => fauxAssistantMessage("done"),
+			]);
 			await started.session.prompt("read file lines 9 and 10");
 			const results = readResults(started.session);
 			expect(results).toHaveLength(1);
@@ -605,8 +651,12 @@ describe("history refresh and residency across the discovery boundary (real pi s
 		// A startup run's pathless tool is called while pi has no extension skills, and returns only after discovery completed.
 		let toolPrepared!: () => void;
 		let discoveryDone!: () => void;
-		const prepared = new Promise<void>((resolve) => { toolPrepared = resolve; });
-		const discovered = new Promise<void>((resolve) => { discoveryDone = resolve; });
+		const prepared = new Promise<void>((resolve) => {
+			toolPrepared = resolve;
+		});
+		const discovered = new Promise<void>((resolve) => {
+			discoveryDone = resolve;
+		});
 		const partialLoader: ExtensionFactory = (pi) => {
 			pi.registerTool({
 				name: "load_guide",
@@ -624,7 +674,9 @@ describe("history refresh and residency across the discovery boundary (real pi s
 				pi.sendMessage({ customType: "startup", content: "load the guide", display: false }, { triggerTurn: true });
 				await prepared;
 			});
-			pi.on("tool_call", () => { toolPrepared(); });
+			pi.on("tool_call", () => {
+				toolPrepared();
+			});
 		};
 		const started = await startSession(ws, {
 			skillDirs: [skillDir],
@@ -636,7 +688,13 @@ describe("history refresh and residency across the discovery boundary (real pi s
 			// bindExtensions returned: pi has applied the extension skill paths. Nothing synced the catalog since.
 			discoveryDone();
 			await started.session.waitForIdle();
-			const results = started.session.sessionManager.getBranch().flatMap((entry) => (entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === "load_guide" ? [JSON.stringify(entry.message.content)] : []));
+			const results = started.session.sessionManager
+				.getBranch()
+				.flatMap((entry) =>
+					entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === "load_guide"
+						? [JSON.stringify(entry.message.content)]
+						: [],
+				);
 			expect(results).toHaveLength(1);
 			expect(results[0]).toContain(TAIL);
 			expect(results[0]).toContain("First load: complete body");

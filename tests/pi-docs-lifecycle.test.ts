@@ -3,23 +3,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import {
-	DefaultResourceLoader,
-	ModelRuntime,
-	SessionManager,
-	SettingsManager,
-	createAgentSession,
-	type AgentSession,
-} from "@earendil-works/pi-coding-agent";
+import { DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, createAgentSession, type AgentSession } from "@earendil-works/pi-coding-agent";
 import type { TranscriptContext } from "@earendil-works/pi-ai";
-import {
-	fauxAssistantMessage,
-	fauxProvider,
-	fauxToolCall,
-	getCurrentSystemPrompt,
-	getCurrentTools,
-	type FauxProviderHandle,
-} from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall, getCurrentSystemPrompt, getCurrentTools, type FauxProviderHandle } from "@earendil-works/pi-ai";
 import { piDocsSkillFilePath, piDocsSkillDirPath } from "../src/pi-docs";
 
 /**
@@ -115,12 +101,7 @@ interface CapturedBuild extends SessionHarness {
 }
 
 /** One real session bound to real extension instances; only the model is faux. */
-async function startSession(
-	agentDir: string,
-	cwd: string,
-	sessionDir: string,
-	sessionManager?: SessionManager,
-): Promise<SessionHarness> {
+async function startSession(agentDir: string, cwd: string, sessionDir: string, sessionManager?: SessionManager): Promise<SessionHarness> {
 	const faux = fauxProvider();
 	const requests: CapturedRequest[] = [];
 
@@ -131,8 +112,13 @@ async function startSession(
 	modelRuntime.registerNativeProvider(faux.provider);
 	const settingsManager = SettingsManager.create(cwd, agentDir);
 	const resourceLoader = new DefaultResourceLoader({
-		cwd, agentDir, settingsManager, noContextFiles: true, noPromptTemplates: true, noThemes: true,
-		skillsOverride: result => ({ ...result, skills: result.skills.filter(skill => skill.filePath.startsWith(agentDir + "/")) }),
+		cwd,
+		agentDir,
+		settingsManager,
+		noContextFiles: true,
+		noPromptTemplates: true,
+		noThemes: true,
+		skillsOverride: (result) => ({ ...result, skills: result.skills.filter((skill) => skill.filePath.startsWith(agentDir + "/")) }),
 	});
 	await resourceLoader.reload();
 	const manager = sessionManager ?? SessionManager.create(cwd, sessionDir);
@@ -148,7 +134,7 @@ async function startSession(
 	// SDK sessions do not run session_start/resources_discover until bindings attach.
 	try {
 		const errors: unknown[] = [];
-		await session.bindExtensions({ onError: error => errors.push(error) });
+		await session.bindExtensions({ onError: (error) => errors.push(error) });
 		expect(errors).toEqual([]);
 		return { session, faux, requests };
 	} catch (error) {
@@ -157,10 +143,7 @@ async function startSession(
 	}
 }
 
-async function buildSession(
-	extensionCode: string,
-	prepareAgentDir?: (agentDir: string) => void,
-): Promise<CapturedBuild> {
+async function buildSession(extensionCode: string, prepareAgentDir?: (agentDir: string) => void): Promise<CapturedBuild> {
 	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
 	const agentDir = mkdtempSync(join(tmpdir(), "pi-docs-life-agent-"));
 	const cwd = mkdtempSync(join(tmpdir(), "pi-docs-life-cwd-"));
@@ -185,7 +168,11 @@ async function buildSession(
 		harness = await startSession(agentDir, cwd, sessionDir);
 		return { ...harness, agentDir, cwd, sessionDir, cleanup };
 	} catch (error) {
-		try { cleanup(); } finally { throw error; }
+		try {
+			cleanup();
+		} finally {
+			throw error;
+		}
 	}
 }
 
@@ -279,11 +266,13 @@ describe("pi-docs request lifecycle (real Pi session)", () => {
 	it("does not revive superseded documentation when a later update restores Pi docs", async () => {
 		const savedOptOut = process.env.PI_BETTER_SKILLS_NO_PI_DOCS;
 		delete process.env.PI_BETTER_SKILLS_NO_PI_DOCS;
-		const built = await buildSession(REAL_EXTENSION_LOADER, agentDir => {
+		const built = await buildSession(REAL_EXTENSION_LOADER, (agentDir) => {
 			// pi lists a plain extensions directory in readdir order, which differs between filesystems
 			// (tmpfs vs. disk). An explicit manifest pins the foreign update ahead of the shipped extension.
 			writeFileSync(join(agentDir, "extensions", "package.json"), JSON.stringify({ pi: { extensions: ["./00-doc-update.ts", "./pi-docs-fix.ts"] } }));
-			writeFileSync(join(agentDir, "extensions", "00-doc-update.ts"), `
+			writeFileSync(
+				join(agentDir, "extensions", "00-doc-update.ts"),
+				`
 export default function (pi) {
 	pi.on("context_with_system", event => {
 		const [head, ...rest] = event.messages;
@@ -295,14 +284,15 @@ export default function (pi) {
 		] };
 	});
 }
-`);
+`,
+			);
 		});
 		try {
 			await singleRequest(built);
 			expect(built.requests[0].systemPrompt).not.toContain("SUPERSEDED_FOREIGN_DOCS");
 			expect(built.requests[0].systemPrompt).not.toContain(DOCS_MARKER);
 			expect(built.requests[0].systemPrompt).toContain("KEEP_UNRELATED_UPDATE");
-			expect(getCurrentTools(built.requests[0].messages).map(tool => tool.name)).toEqual(DEFAULT_TOOL_NAMES);
+			expect(getCurrentTools(built.requests[0].messages).map((tool) => tool.name)).toEqual(DEFAULT_TOOL_NAMES);
 		} finally {
 			built.cleanup();
 			if (savedOptOut === undefined) delete process.env.PI_BETTER_SKILLS_NO_PI_DOCS;
@@ -327,9 +317,7 @@ export default function (pi) {
 			expect(new Set(built.requests.map((request) => request.systemPrompt)).size).toBe(1);
 
 			// The replacement skill is loaded at exactly our generated path.
-			const loaded = built.session.resourceLoader
-				.getSkills()
-				.skills.filter((skill) => skill.name === "pi-docs");
+			const loaded = built.session.resourceLoader.getSkills().skills.filter((skill) => skill.name === "pi-docs");
 			expect(loaded).toHaveLength(1);
 			expect(loaded[0].filePath).toBe(piDocsSkillFilePath(built.agentDir));
 
@@ -408,9 +396,7 @@ export default function (pi) {
 		try {
 			await driveFourRequests(built);
 
-			const loaded = built.session.resourceLoader
-				.getSkills()
-				.skills.filter((skill) => skill.name === "pi-docs");
+			const loaded = built.session.resourceLoader.getSkills().skills.filter((skill) => skill.name === "pi-docs");
 			expect(loaded).toHaveLength(1);
 			expect(loaded[0].filePath).toBe(join(built.agentDir, "skills", "pi-docs", "SKILL.md"));
 
@@ -569,10 +555,7 @@ export default function (pi) {
 					return fauxAssistantMessage("post-compact reply");
 				},
 			]);
-			await resumed.session.sendCustomMessage(
-				{ customType: "note", content: "idle ping", display: false },
-				{ triggerTurn: true },
-			);
+			await resumed.session.sendCustomMessage({ customType: "note", content: "idle ping", display: false }, { triggerTurn: true });
 			await resumed.session.waitForIdle();
 			await resumed.session.prompt("post-resume prompt");
 			await resumed.session.waitForIdle();

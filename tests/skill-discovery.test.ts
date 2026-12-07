@@ -107,9 +107,7 @@ ${name} body marker.
 
 describe("cliSkillPaths", () => {
 	it("collects --skill <path> and --skill=<path> forms", () => {
-		expect(
-			cliSkillPaths(["pi", "-p", "--skill", "/tmp/a", "--skill=/tmp/b", "--skill", "~/c", "prompt"]),
-		).toEqual(["/tmp/a", "/tmp/b", join(homedir(), "c")]);
+		expect(cliSkillPaths(["pi", "-p", "--skill", "/tmp/a", "--skill=/tmp/b", "--skill", "~/c", "prompt"])).toEqual(["/tmp/a", "/tmp/b", join(homedir(), "c")]);
 	});
 
 	it("returns empty when no --skill flags are present", () => {

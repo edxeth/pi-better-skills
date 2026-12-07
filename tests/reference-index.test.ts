@@ -3,12 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { directSkillReferences, formatReferenceIndex } from "../src/skill-refs";
-import {
-	INJECT_REFERENCES_ENV,
-	readReferenceSettings,
-	referenceInjectionEnabled,
-	settingsFilePath,
-} from "../src/reference-settings";
+import { INJECT_REFERENCES_ENV, readReferenceSettings, referenceInjectionEnabled, settingsFilePath } from "../src/reference-settings";
 
 /**
  * Reference index: a loaded skill's backticked references become one

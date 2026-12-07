@@ -148,8 +148,7 @@ export function commandBaseLookup(command: string, cwd: string): (offset: number
 
 	// The proven base for a command about to be scanned: certain only when
 	// exactly one cwd executes it.
-	const execView = (): string | null =>
-		scope.overflowed || scope.exec.length !== 1 || scope.exec[0] === UNKNOWN ? null : scope.exec[0];
+	const execView = (): string | null => (scope.overflowed || scope.exec.length !== 1 || scope.exec[0] === UNKNOWN ? null : scope.exec[0]);
 	// The proven base for unconditional text after a settle: certain only
 	// when all surviving states share one cwd.
 	const settledView = (): string | null => {
@@ -179,9 +178,7 @@ export function commandBaseLookup(command: string, cwd: string): (offset: number
 		};
 		if (cd && !piped) {
 			for (const base of scope.exec) {
-				const target = cd.dynamic || (!isAbsolute(cd.arg) && base === UNKNOWN)
-					? undefined
-					: isAbsolute(cd.arg) ? cd.arg : resolve(base, cd.arg);
+				const target = cd.dynamic || (!isAbsolute(cd.arg) && base === UNKNOWN) ? undefined : isAbsolute(cd.arg) ? cd.arg : resolve(base, cd.arg);
 				if (target === undefined || !isDirectory(target)) {
 					// A target that is unknown or missing now may exist when the
 					// command runs: success lands in an unknown cwd, failure stays.
@@ -241,9 +238,7 @@ export function commandBaseLookup(command: string, cwd: string): (offset: number
 			while (i < length) {
 				let lineEnd = command.indexOf("\n", i);
 				if (lineEnd === -1) lineEnd = length;
-				const line = heredoc.stripTabs
-					? command.slice(i, lineEnd).replace(/^\t+/, "")
-					: command.slice(i, lineEnd);
+				const line = heredoc.stripTabs ? command.slice(i, lineEnd).replace(/^\t+/, "") : command.slice(i, lineEnd);
 				i = lineEnd + 1;
 				if (line === heredoc.delimiter) break;
 			}
@@ -424,19 +419,19 @@ export function commandBaseLookup(command: string, cwd: string): (offset: number
 			while (i < length) {
 				const c = command[i];
 				if (c === "'" || c === '"') {
-						i++;
+					i++;
 					while (i < length && command[i] !== c) {
-							delimiter += command[i];
-							i++;
-						}
+						delimiter += command[i];
 						i++;
-						continue;
 					}
+					i++;
+					continue;
+				}
 				if (c === "\\") {
 					delimiter += command[i + 1] ?? "";
 					i += 2;
 					continue;
-					}
+				}
 				if (DELIMITER_STOP.test(c) || /\s/.test(c)) break;
 				delimiter += c;
 				i++;
@@ -473,7 +468,7 @@ export function commandBaseLookup(command: string, cwd: string): (offset: number
 					j++;
 				};
 				// A leading ~, $HOME, or ${HOME} (unquoted or double-quoted) is the home directory.
-				const home = /^(?:~|"?\$HOME|"?\$\{HOME\})(?=$|[\/\s;|&)`"])/.exec(command.slice(j));
+				const home = /^(?:~|"?\$HOME|"?\$\{HOME\})(?=$|[/\s;|&)`"])/.exec(command.slice(j));
 				homeRelative = Boolean(home);
 				if (home) {
 					arg = homeDirectory();
@@ -550,8 +545,8 @@ export function commandBaseLookup(command: string, cwd: string): (offset: number
 				while (j < length && !/[\n;|&)`]/.test(command[j])) j++;
 				const tail = command.slice(i, j);
 				if (!/[<>"'`$\\]/.test(tail)) {
-						scope.pipelineConst = word === "false" ? FAILURE : SUCCESS;
-					}
+					scope.pipelineConst = word === "false" ? FAILURE : SUCCESS;
+				}
 			}
 		}
 		// A heredoc operator directly after a word is handled at the loop top.
@@ -587,7 +582,7 @@ export function commandBaseLookup(command: string, cwd: string): (offset: number
  * the substitution's inner words ineligible too, while the substitution
  * itself never suppresses them.
  */
-export type PlainSpan = { start: number; end: number; eligible: boolean; position: boolean; script: boolean };
+type PlainSpan = { start: number; end: number; eligible: boolean; position: boolean; script: boolean };
 
 /** What a redirection operator makes of the next word. */
 type Redirect = "in" | "out" | "data";
@@ -621,8 +616,7 @@ type QuoteFrame = {
 };
 type Frame = SpanFrame | QuoteFrame;
 
-const isSpanFrame = (frame: Frame): frame is SpanFrame =>
-	frame.kind === "root" || frame.kind === "group" || frame.kind === "tick";
+const isSpanFrame = (frame: Frame): frame is SpanFrame => frame.kind === "root" || frame.kind === "group" || frame.kind === "tick";
 
 /**
  * Classify every complete shell word in `command` for the command rewriter.
@@ -671,15 +665,17 @@ function scanShellWords(command: string): { spans: PlainSpan[]; comments: Array<
 	const comments: Array<{ start: number; end: number }> = [];
 	const words: Array<{ start: number; end: number; word: Word }> = [];
 	let commands = 0;
-	const frames: Frame[] = [{
-		kind: "root",
-		word: null,
-		parentWord: null,
-		afterSeparator: true,
-		heredocs: [],
-		cmd: ++commands,
-		pendingRedirect: null,
-	}];
+	const frames: Frame[] = [
+		{
+			kind: "root",
+			word: null,
+			parentWord: null,
+			afterSeparator: true,
+			heredocs: [],
+			cmd: ++commands,
+			pendingRedirect: null,
+		},
+	];
 	const length = command.length;
 	let i = 0;
 
@@ -706,14 +702,23 @@ function scanShellWords(command: string): { spans: PlainSpan[]; comments: Array<
 		}
 	};
 
-	const startWord = (f: SpanFrame, at: number) => {
+	const startWord = (f: SpanFrame, at: number): Word => {
 		const word: Word = {
-			start: at, boundary: f.afterSeparator, quoted: false, sub: false, parent: f.parentWord,
-			cmd: f.cmd, redirect: f.pendingRedirect, fd: false,
+			start: at,
+			boundary: f.afterSeparator,
+			quoted: false,
+			sub: false,
+			parent: f.parentWord,
+			cmd: f.cmd,
+			redirect: f.pendingRedirect,
+			fd: false,
 		};
 		f.pendingRedirect = null;
 		f.word = word;
+		return word;
 	};
+	// The word in progress in this frame, started here when none is open.
+	const openWord = (f: SpanFrame, at: number): Word => f.word ?? startWord(f, at);
 
 	// A list or pipeline operator ends the simple command.
 	const endCommand = (f: SpanFrame) => {
@@ -736,9 +741,7 @@ function scanShellWords(command: string): { spans: PlainSpan[]; comments: Array<
 			while (i < length) {
 				let lineEnd = command.indexOf("\n", i);
 				if (lineEnd === -1) lineEnd = length;
-				const line = heredoc.stripTabs
-					? command.slice(i, lineEnd).replace(/^\t+/, "")
-					: command.slice(i, lineEnd);
+				const line = heredoc.stripTabs ? command.slice(i, lineEnd).replace(/^\t+/, "") : command.slice(i, lineEnd);
 				i = lineEnd + 1;
 				if (line === heredoc.delimiter) break;
 			}
@@ -776,7 +779,15 @@ function scanShellWords(command: string): { spans: PlainSpan[]; comments: Array<
 				continue;
 			}
 			if (ch === "$" && command[i + 1] === "(") {
-				frames.push({ kind: "group", word: null, parentWord: f.word ?? f.parentWord, afterSeparator: true, heredocs: [], cmd: ++commands, pendingRedirect: null });
+				frames.push({
+					kind: "group",
+					word: null,
+					parentWord: f.word ?? f.parentWord,
+					afterSeparator: true,
+					heredocs: [],
+					cmd: ++commands,
+					pendingRedirect: null,
+				});
 				i += 2;
 				continue;
 			}
@@ -786,7 +797,15 @@ function scanShellWords(command: string): { spans: PlainSpan[]; comments: Array<
 				continue;
 			}
 			if (ch === "`") {
-				frames.push({ kind: "tick", word: null, parentWord: f.word ?? f.parentWord, afterSeparator: true, heredocs: [], cmd: ++commands, pendingRedirect: null });
+				frames.push({
+					kind: "tick",
+					word: null,
+					parentWord: f.word ?? f.parentWord,
+					afterSeparator: true,
+					heredocs: [],
+					cmd: ++commands,
+					pendingRedirect: null,
+				});
 				i++;
 				continue;
 			}
@@ -812,7 +831,15 @@ function scanShellWords(command: string): { spans: PlainSpan[]; comments: Array<
 				continue;
 			}
 			if (ch === "$" && command[i + 1] === "(") {
-				frames.push({ kind: "group", word: null, parentWord: f.word ?? f.parentWord, afterSeparator: true, heredocs: [], cmd: ++commands, pendingRedirect: null });
+				frames.push({
+					kind: "group",
+					word: null,
+					parentWord: f.word ?? f.parentWord,
+					afterSeparator: true,
+					heredocs: [],
+					cmd: ++commands,
+					pendingRedirect: null,
+				});
 				i += 2;
 				continue;
 			}
@@ -874,8 +901,7 @@ function scanShellWords(command: string): { spans: PlainSpan[]; comments: Array<
 		}
 
 		if (ch === "'" || ch === '"') {
-			if (sf.word === null) startWord(sf, i);
-			markQuoted(sf.word);
+			markQuoted(openWord(sf, i));
 			frames.push({ kind: ch === "'" ? "sq" : "dq", word: sf.word, parentWord: sf.parentWord });
 			i++;
 			continue;
@@ -883,8 +909,7 @@ function scanShellWords(command: string): { spans: PlainSpan[]; comments: Array<
 		if (ch === "$") {
 			const next = command[i + 1];
 			if (next === "'" || next === '"') {
-				if (sf.word === null) startWord(sf, i);
-				markQuoted(sf.word);
+				markQuoted(openWord(sf, i));
 				frames.push({ kind: next === "'" ? "ansi" : "loc", word: sf.word, parentWord: sf.parentWord });
 				i += 2;
 				continue;
@@ -895,22 +920,20 @@ function scanShellWords(command: string): { spans: PlainSpan[]; comments: Array<
 				// contents inherit only actual quoting. The word itself is
 				// not plain anymore, so no token can rewrite around the
 				// region.
-				if (sf.word === null) startWord(sf, i);
-				sf.word.sub = true;
+				openWord(sf, i).sub = true;
 				if (next === "{") frames.push({ kind: "param", word: sf.word, parentWord: sf.parentWord });
 				else frames.push({ kind: "group", word: null, parentWord: sf.word, afterSeparator: true, heredocs: [], cmd: ++commands, pendingRedirect: null });
 				sf.afterSeparator = false;
 				i += 2;
 				continue;
 			}
-			if (sf.word === null) startWord(sf, i);
+			openWord(sf, i);
 			i++;
 			continue;
 		}
 		if (ch === "`") {
 			// Like a substitution: structure inside the word, not a quote.
-			if (sf.word === null) startWord(sf, i);
-			sf.word.sub = true;
+			openWord(sf, i).sub = true;
 			frames.push({ kind: "tick", word: null, parentWord: sf.word, afterSeparator: true, heredocs: [], cmd: ++commands, pendingRedirect: null });
 			sf.afterSeparator = false;
 			i++;
@@ -1015,14 +1038,13 @@ function scanShellWords(command: string): { spans: PlainSpan[]; comments: Array<
 				i += 2;
 				continue;
 			}
-			if (sf.word === null) startWord(sf, i);
-			markQuoted(sf.word);
+			markQuoted(openWord(sf, i));
 			i += 2;
 			continue;
 		}
 
 		// Plain word content.
-		if (sf.word === null) startWord(sf, i);
+		openWord(sf, i);
 		i++;
 	}
 	// Emit the words still open at end of input, innermost first.
@@ -1035,7 +1057,11 @@ function scanShellWords(command: string): { spans: PlainSpan[]; comments: Array<
 	const { positions, scripts, understood } = readOrExecWords(command, words);
 	return {
 		spans: words.map(({ start, end, word }) => ({
-			start, end, eligible: eligibleOf(word), position: understood && positions.has(word), script: understood && scripts.has(word),
+			start,
+			end,
+			eligible: eligibleOf(word),
+			position: understood && positions.has(word),
+			script: understood && scripts.has(word),
 		})),
 		comments,
 	};
@@ -1060,9 +1086,38 @@ const TEST_COMPARISONS = /^(?:=|==|!=|-eq|-ne|-lt|-le|-gt|-ge)$/;
  * file operand, so they do not stop the rest of the line from being rewritten.
  */
 const FILTERS = new Set([
-	"cd", "pushd", "popd", "echo", "printf", "true", "false", ":", "pwd", "sleep", "date", "sort", "uniq", "cut", "tr", "rev",
-	"tac", "column", "fold", "paste", "basename", "dirname", "realpath", "sha256sum", "md5sum", "base64", "xxd", "od",
-	"env", "export", "set", "unset",
+	"cd",
+	"pushd",
+	"popd",
+	"echo",
+	"printf",
+	"true",
+	"false",
+	":",
+	"pwd",
+	"sleep",
+	"date",
+	"sort",
+	"uniq",
+	"cut",
+	"tr",
+	"rev",
+	"tac",
+	"column",
+	"fold",
+	"paste",
+	"basename",
+	"dirname",
+	"realpath",
+	"sha256sum",
+	"md5sum",
+	"base64",
+	"xxd",
+	"od",
+	"env",
+	"export",
+	"set",
+	"unset",
 ]);
 /** Filters that can write a named output (`sort -o`, `uniq IN OUT`, `xxd IN OUT`): an expanded argument may name a skill file. */
 const WRITING_FILTERS = new Set(["sort", "uniq", "xxd"]);
@@ -1080,10 +1135,48 @@ const UNPLAIN_TARGET = /[$`*?[\]{}~]/;
 type OptionTable = { flags: string[]; values?: string[]; files?: string[]; pattern?: string[]; pairs?: string[] };
 const GREP: OptionTable = {
 	flags: [
-		"-i", "-v", "-n", "-l", "-L", "-c", "-o", "-q", "-s", "-r", "-R", "-h", "-H", "-w", "-x", "-E", "-F", "-G", "-P", "-a", "-I",
-		"--ignore-case", "--invert-match", "--line-number", "--files-with-matches", "--files-without-match", "--count",
-		"--only-matching", "--quiet", "--silent", "--no-messages", "--recursive", "--dereference-recursive", "--no-filename",
-		"--with-filename", "--word-regexp", "--line-regexp", "--extended-regexp", "--fixed-strings", "--basic-regexp", "--perl-regexp", "--text",
+		"-i",
+		"-v",
+		"-n",
+		"-l",
+		"-L",
+		"-c",
+		"-o",
+		"-q",
+		"-s",
+		"-r",
+		"-R",
+		"-h",
+		"-H",
+		"-w",
+		"-x",
+		"-E",
+		"-F",
+		"-G",
+		"-P",
+		"-a",
+		"-I",
+		"--ignore-case",
+		"--invert-match",
+		"--line-number",
+		"--files-with-matches",
+		"--files-without-match",
+		"--count",
+		"--only-matching",
+		"--quiet",
+		"--silent",
+		"--no-messages",
+		"--recursive",
+		"--dereference-recursive",
+		"--no-filename",
+		"--with-filename",
+		"--word-regexp",
+		"--line-regexp",
+		"--extended-regexp",
+		"--fixed-strings",
+		"--basic-regexp",
+		"--perl-regexp",
+		"--text",
 	],
 	values: ["-e", "-m", "-A", "-B", "-C", "--regexp", "--max-count", "--after-context", "--before-context", "--context"],
 	files: ["-f", "--file"],
@@ -1096,12 +1189,65 @@ const PATTERN_TOOLS: Record<string, OptionTable> = {
 	fgrep: GREP,
 	rg: {
 		flags: [
-			"-i", "-v", "-n", "-N", "-l", "-c", "-o", "-q", "-w", "-x", "-F", "-P", "-s", "-S", "-u", "-H", "-I", "-U",
-			"--ignore-case", "--invert-match", "--line-number", "--no-line-number", "--files-with-matches", "--count", "--only-matching",
-			"--quiet", "--word-regexp", "--line-regexp", "--fixed-strings", "--case-sensitive", "--smart-case", "--hidden", "--no-ignore",
-			"--with-filename", "--no-filename", "--multiline", "--follow", "--no-heading", "--heading",
+			"-i",
+			"-v",
+			"-n",
+			"-N",
+			"-l",
+			"-c",
+			"-o",
+			"-q",
+			"-w",
+			"-x",
+			"-F",
+			"-P",
+			"-s",
+			"-S",
+			"-u",
+			"-H",
+			"-I",
+			"-U",
+			"--ignore-case",
+			"--invert-match",
+			"--line-number",
+			"--no-line-number",
+			"--files-with-matches",
+			"--count",
+			"--only-matching",
+			"--quiet",
+			"--word-regexp",
+			"--line-regexp",
+			"--fixed-strings",
+			"--case-sensitive",
+			"--smart-case",
+			"--hidden",
+			"--no-ignore",
+			"--with-filename",
+			"--no-filename",
+			"--multiline",
+			"--follow",
+			"--no-heading",
+			"--heading",
 		],
-		values: ["-e", "-m", "-A", "-B", "-C", "-g", "-t", "-T", "--regexp", "--max-count", "--after-context", "--before-context", "--context", "--glob", "--iglob", "--type", "--type-not"],
+		values: [
+			"-e",
+			"-m",
+			"-A",
+			"-B",
+			"-C",
+			"-g",
+			"-t",
+			"-T",
+			"--regexp",
+			"--max-count",
+			"--after-context",
+			"--before-context",
+			"--context",
+			"--glob",
+			"--iglob",
+			"--type",
+			"--type-not",
+		],
 		files: ["-f", "--file"],
 		pattern: ["-e", "-f", "--regexp", "--file"],
 	},
@@ -1113,8 +1259,29 @@ const PATTERN_TOOLS: Record<string, OptionTable> = {
 	},
 	jq: {
 		flags: [
-			"-r", "-j", "-c", "-n", "-e", "-s", "-S", "-C", "-M", "-a", "-R", "--raw-output", "--join-output", "--compact-output",
-			"--null-input", "--exit-status", "--slurp", "--sort-keys", "--color-output", "--monochrome-output", "--ascii-output", "--raw-input", "--tab",
+			"-r",
+			"-j",
+			"-c",
+			"-n",
+			"-e",
+			"-s",
+			"-S",
+			"-C",
+			"-M",
+			"-a",
+			"-R",
+			"--raw-output",
+			"--join-output",
+			"--compact-output",
+			"--null-input",
+			"--exit-status",
+			"--slurp",
+			"--sort-keys",
+			"--color-output",
+			"--monochrome-output",
+			"--ascii-output",
+			"--raw-input",
+			"--tab",
 		],
 		values: ["--indent"],
 		files: ["-f", "--from-file"],
@@ -1135,7 +1302,15 @@ const SHELL: Interpreter = { flags: /^-[eulxn]+$/, pipefail: true };
 const PYTHON: Interpreter = { flags: /^-[uBOEsS]+$/ };
 /** `source` and `.` run their script operand like an interpreter; later arguments are data. */
 const INTERPRETERS: Record<string, Interpreter> = {
-	bash: SHELL, sh: SHELL, zsh: SHELL, python: PYTHON, python3: PYTHON, node: {}, bun: { words: ["run"] }, source: {}, ".": {},
+	bash: SHELL,
+	sh: SHELL,
+	zsh: SHELL,
+	python: PYTHON,
+	python3: PYTHON,
+	node: {},
+	bun: { words: ["run"] },
+	source: {},
+	".": {},
 };
 /** Builtins that only print their arguments: they create no file, so their arguments are not created paths. */
 const PRINTERS = new Set(["echo", "printf", ":", "true", "false"]);
@@ -1270,7 +1445,7 @@ function argumentPositions(program: string, args: readonly Arg[], created: Array
 			const output = outputOption(text);
 			if (output) {
 				// The value of an output option is never a position, and an expanded one may name a skill file.
-				const value = output.attached ? text : args[index + 1]?.text ?? "";
+				const value = output.attached ? text : (args[index + 1]?.text ?? "");
 				if (EXPANSION.test(value)) return undefined;
 				if (!output.attached) index++;
 				continue;
@@ -1337,7 +1512,10 @@ const WRAPPERS: Record<string, Wrapper> = {
  * A simple command is the word run between list, pipeline, and newline operators,
  * `(`/`)`, and substitution bounds.
  */
-function readOrExecWords(command: string, words: Array<{ start: number; end: number; word: Word }>): { positions: Set<Word>; scripts: Set<Word>; understood: boolean } {
+function readOrExecWords(
+	command: string,
+	words: Array<{ start: number; end: number; word: Word }>,
+): { positions: Set<Word>; scripts: Set<Word>; understood: boolean } {
 	const positions = new Set<Word>();
 	const scripts = new Set<Word>();
 	const notUnderstood = { positions, scripts, understood: false };
@@ -1444,6 +1622,7 @@ function readOrExecWords(command: string, words: Array<{ start: number; end: num
  * must pass through unrevised.
  */
 export function isRewritableToken(command: string, spans: PlainSpan[], start: number, end: number): boolean {
-	return spans.some((span) => span.eligible && span.position && span.end === end &&
-		(span.start === start || (span.start < start && command[start - 1] === "=")));
+	return spans.some(
+		(span) => span.eligible && span.position && span.end === end && (span.start === start || (span.start < start && command[start - 1] === "=")),
+	);
 }

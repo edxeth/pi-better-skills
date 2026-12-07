@@ -69,9 +69,7 @@ function scanTokens(raw: string, base: string, addCandidate: CandidateAdder, bud
 		// Recognize command values inside visible notebook/serialized input;
 		// otherwise a quoted literal is one path, even when it contains spaces.
 		const prefix = raw.slice(Math.max(0, match.index - MAX_COMMAND_PREFIX_CHARS), match.index);
-		const commandValue =
-			/\b(?:cmd|command)["']?\s*[:=]\s*$/.test(prefix) ||
-			/(?:^|\s)(?:-[A-Za-z]*c|--command)\s*$/.test(prefix);
+		const commandValue = /\b(?:cmd|command)["']?\s*[:=]\s*$/.test(prefix) || /(?:^|\s)(?:-[A-Za-z]*c|--command)\s*$/.test(prefix);
 		const candidates = commandValue ? value.split(/\s+/) : [value];
 		for (const token of candidates) {
 			const candidate = tokenCandidate(token);

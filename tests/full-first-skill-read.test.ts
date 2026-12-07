@@ -113,13 +113,23 @@ async function setup(files: Record<string, string>, options: { sessionManager?: 
 
 	/** Foreign tools (an MCP wrapper, a notebook cell) run `command` through the real bash tool under their own name and input. */
 	type RunOptions = { failWith?: string; command?: string };
-	type Call = { id: string; toolName: string; original: Record<string, unknown>; args: Record<string, unknown>; blocked: boolean; reason?: string; command?: string };
+	type Call = {
+		id: string;
+		toolName: string;
+		original: Record<string, unknown>;
+		args: Record<string, unknown>;
+		blocked: boolean;
+		reason?: string;
+		command?: string;
+	};
 
 	/** Pi runs every tool_call hook of a batch (sequentially) before any tool executes. */
 	async function prepare(toolName: string, input: Record<string, unknown>, command?: string): Promise<Call> {
 		const id = `call-${++nextId}`;
 		const args = { ...input };
-		const decision = (await emit("tool_call", { type: "tool_call", toolName, toolCallId: id, input: args })) as { block?: boolean; reason?: string } | undefined;
+		const decision = (await emit("tool_call", { type: "tool_call", toolName, toolCallId: id, input: args })) as
+			| { block?: boolean; reason?: string }
+			| undefined;
 		return { id, toolName, original: input, args, blocked: Boolean(decision?.block), reason: decision?.reason, command };
 	}
 
@@ -207,12 +217,21 @@ async function setup(files: Record<string, string>, options: { sessionManager?: 
 		const call = async (toolName: "read" | "bash", nestedInput: Record<string, unknown>): Promise<NestedCall> => {
 			const id = `${parentId}/${++nextId}`;
 			const args = { ...nestedInput };
-			const decision = (await emit("tool_call", { type: "tool_call", toolName, toolCallId: id, parentToolCallId: parentId, input: args })) as { block?: boolean; reason?: string } | undefined;
+			const decision = (await emit("tool_call", { type: "tool_call", toolName, toolCallId: id, parentToolCallId: parentId, input: args })) as
+				| { block?: boolean; reason?: string }
+				| undefined;
 			if (decision?.block) return { args, blocked: decision.reason ?? "blocked", content: [], structuredContent: undefined, handlerResult: undefined };
 			const result = await (tools[toolName] as any).execute(id, args);
 			const handlerResult = await emit("tool_result", {
-				type: "tool_result", toolName, toolCallId: id, parentToolCallId: parentId, input: args,
-				content: result.content, details: result.details, structuredContent: result.structuredContent, isError: false,
+				type: "tool_result",
+				toolName,
+				toolCallId: id,
+				parentToolCallId: parentId,
+				input: args,
+				content: result.content,
+				details: result.details,
+				structuredContent: result.structuredContent,
+				isError: false,
 			});
 			return { args, content: result.content, structuredContent: result.structuredContent, handlerResult };
 		};
@@ -833,7 +852,10 @@ describe("tool-agnostic loads", () => {
 
 		// Each command names one skill, and prints the three shared lines from the other through a variable and a
 		// glob. Both directions run, so the result cannot depend on the order in which the catalog lists the skills.
-		for (const [named, printed] of [["a", "b"], ["b", "a"]]) {
+		for (const [named, printed] of [
+			["a", "b"],
+			["b", "a"],
+		]) {
 			const project = await setup(files);
 			const command = `test -f .pi/skills/${named}/SKILL.md && d=.pi/skills/${printed} && sed -n '6,8p' "$d"/SKILL*`;
 
@@ -865,7 +887,11 @@ describe("tool-agnostic loads", () => {
 
 		// Neither skill is named, and both windows start at the body's first line. Eight lines of terse (97 characters)
 		// do not count; seven lines of wordy do.
-		const result = await project.run("exec", { code: "print(windows)" }, { command: "sed -n '6,13p' .pi/skills/ters*/SKILL*; sed -n '6,12p' .pi/skills/word*/SKILL*" });
+		const result = await project.run(
+			"exec",
+			{ code: "print(windows)" },
+			{ command: "sed -n '6,13p' .pi/skills/ters*/SKILL*; sed -n '6,12p' .pi/skills/word*/SKILL*" },
+		);
 
 		expect(result.content.length).toBe(2);
 		expect(result.content[1]!.text).toContain("WORDY TAIL");
@@ -952,14 +978,32 @@ describe("first-load history rules", () => {
 		return { resumed, skillPath };
 	}
 	const assistantCalling = (blocks: unknown[]) => ({ role: "assistant", content: blocks, timestamp: Date.now() }) as never;
-	const readCall = (path: string, extra: Record<string, unknown> = {}) => ({ type: "toolCall", id: TOOL_RESULT_ID, name: "read", arguments: { path, ...extra } });
+	const readCall = (path: string, extra: Record<string, unknown> = {}) => ({
+		type: "toolCall",
+		id: TOOL_RESULT_ID,
+		name: "read",
+		arguments: { path, ...extra },
+	});
 	const toolResult = (text: string, isError = false) =>
 		({ role: "toolResult", toolCallId: TOOL_RESULT_ID, toolName: "read", content: [{ type: "text", text }], isError, timestamp: Date.now() }) as never;
 
 	// pi records the calls a codemode script made on its stored result (nestedCalls); arguments over 8 KiB are dropped and the record says complete: false.
 	for (const [label, record, expectFirstLoad] of [
-		["name two skills", (a: string, b: string) => ({ calls: [{ name: "read", arguments: { path: a, limit: 20 } }, { name: "read", arguments: { path: b, limit: 20 } }] }), true],
-		["lost the arguments of a call", (a: string) => ({ calls: [{ name: "read", arguments: { path: a, limit: 20 } }, { name: "read" }], complete: false }), true],
+		[
+			"name two skills",
+			(a: string, b: string) => ({
+				calls: [
+					{ name: "read", arguments: { path: a, limit: 20 } },
+					{ name: "read", arguments: { path: b, limit: 20 } },
+				],
+			}),
+			true,
+		],
+		[
+			"lost the arguments of a call",
+			(a: string) => ({ calls: [{ name: "read", arguments: { path: a, limit: 20 } }, { name: "read" }], complete: false }),
+			true,
+		],
 		["name one skill", (a: string) => ({ calls: [{ name: "read", arguments: { path: a, limit: 20 } }] }), false],
 	] as const) {
 		it("rebuilds a script's partial print from history when its recorded calls " + label, async () => {
@@ -967,7 +1011,11 @@ describe("first-load history rules", () => {
 			const a = join(original.root, SKILL_REL);
 			const b = join(original.root, ".pi/skills/other-guide/SKILL.md");
 			const history = SessionManager.inMemory(original.root);
-			history.appendMessage(assistantCalling([{ type: "toolCall", id: "cm-hist", name: "codemode", arguments: { code: "for (const path of paths) text(await tools.read({path, limit: 20}));" } }]));
+			history.appendMessage(
+				assistantCalling([
+					{ type: "toolCall", id: "cm-hist", name: "codemode", arguments: { code: "for (const path of paths) text(await tools.read({path, limit: 20}));" } },
+				]),
+			);
 			history.appendMessage({
 				role: "toolResult",
 				toolCallId: "cm-hist",
@@ -1207,11 +1255,18 @@ describe("bodies delivered before any tool read count as the first load", () => 
 	it("also counts pi's own /skill: block, which carries no skill_context", async () => {
 		const project = await setup({ [SKILL_REL]: longSkill("long-guide", 400) });
 		const path = join(project.root, SKILL_REL);
-		const body = readFileSync(path, "utf-8").replace(/^---[\s\S]*?---\n/, "").trim();
+		const body = readFileSync(path, "utf-8")
+			.replace(/^---[\s\S]*?---\n/, "")
+			.trim();
 		const dir = dirname(path);
 		project.sessionManager.appendMessage({
 			role: "user",
-			content: [{ type: "text", text: '<skill name="long-guide" location="' + path + '">\nReferences are relative to ' + dir + ".\n\n" + body + "\n</skill>\n\ncheck the steps" }],
+			content: [
+				{
+					type: "text",
+					text: '<skill name="long-guide" location="' + path + '">\nReferences are relative to ' + dir + ".\n\n" + body + "\n</skill>\n\ncheck the steps",
+				},
+			],
 			timestamp: Date.now(),
 		} as never);
 
@@ -1301,7 +1356,9 @@ describe("bodies delivered before any tool read count as the first load", () => 
 		const path = join(project.root, SKILL_REL);
 		await project.prompt("/skill:long-guide fix rule 7");
 		// The run's first tool call edits the file; the delivery is checked before any tool runs.
-		await project.run("bash", { command: "sed 's/Step 7: follow rule number 7 /Step 7: follow the revised rule 7 /' " + SKILL_REL + " > edited.md && mv edited.md " + SKILL_REL });
+		await project.run("bash", {
+			command: "sed 's/Step 7: follow rule number 7 /Step 7: follow the revised rule 7 /' " + SKILL_REL + " > edited.md && mv edited.md " + SKILL_REL,
+		});
 
 		const read = await project.run("read", { path, offset: 1, limit: 30 });
 
@@ -1366,7 +1423,9 @@ describe("calls made inside a codemode script", () => {
 		const project = await setup({ [SKILL_REL]: longSkill("long-guide", 400) });
 		const path = join(project.root, SKILL_REL);
 
-		const result = await project.codemode("text(await tools.read({path: p, limit: 20}));", async (call) => textOf((await call("read", { path, limit: 20 })).content));
+		const result = await project.codemode("text(await tools.read({path: p, limit: 20}));", async (call) =>
+			textOf((await call("read", { path, limit: 20 })).content),
+		);
 
 		expect(result.content.length).toBe(2);
 		expect(result.content[0]!.text).not.toContain(END_MARKER);
@@ -1435,7 +1494,10 @@ describe("calls made inside a codemode script", () => {
 		await project.prompt("/skill:long-guide use these rules");
 
 		const code = "for (const path of [" + JSON.stringify(quotingPath) + ", " + JSON.stringify(quotedPath) + "]) text(await tools.read({path}));";
-		const result = await project.codemode(code, async (call) => textOf((await call("read", { path: quotingPath })).content) + "\n" + textOf((await call("read", { path: quotedPath })).content));
+		const result = await project.codemode(
+			code,
+			async (call) => textOf((await call("read", { path: quotingPath })).content) + "\n" + textOf((await call("read", { path: quotedPath })).content),
+		);
 
 		expect(result.text).toContain(quoting);
 		expect(result.text).not.toContain("<skill_context>");
@@ -1448,23 +1510,42 @@ describe("calls made inside a codemode script", () => {
 		await project.prompt("/skill:long-guide use these rules");
 
 		const code = "for (const path of [" + JSON.stringify(loadedPath) + ", " + JSON.stringify(newPath) + "]) text(await tools.read({path}));";
-		const result = await project.codemode(code, async (call) =>
-			textOf((await call("read", { path: loadedPath })).content) + "\n" + textOf((await call("read", { path: newPath })).content).replace("Step 7: follow rule number 7 ", "Step 7:  follow rule number 7 "),
+		const result = await project.codemode(
+			code,
+			async (call) =>
+				textOf((await call("read", { path: loadedPath })).content) +
+				"\n" +
+				textOf((await call("read", { path: newPath })).content).replace("Step 7: follow rule number 7 ", "Step 7:  follow rule number 7 "),
 		);
 
 		expect(result.text).toContain(readFileSync(loadedPath, "utf-8"));
 		expect(result.text).not.toContain("<skill_context>");
 	});
 
-	for (const [label, limits] of [["of different lengths", [12, 16]], ["of the same length", [12, 12]]] as const) {
+	for (const [label, limits] of [
+		["of different lengths", [12, 16]],
+		["of the same length", [12, 12]],
+	] as const) {
 		it("adds nothing to a script output that prints parts of two skills " + label + ", and counts neither as loaded", async () => {
 			const project = await setup({ [SKILL_REL]: longSkill("long-guide", 40), ".pi/skills/other-guide/SKILL.md": longSkill("other-guide", 60) });
 			const first = join(project.root, SKILL_REL);
 			const second = join(project.root, ".pi/skills/other-guide/SKILL.md");
-			const code = "text(await tools.read({path: " + JSON.stringify(first) + ", limit: " + limits[0] + "})); text(await tools.read({path: " + JSON.stringify(second) + ", limit: " + limits[1] + "}));";
+			const code =
+				"text(await tools.read({path: " +
+				JSON.stringify(first) +
+				", limit: " +
+				limits[0] +
+				"})); text(await tools.read({path: " +
+				JSON.stringify(second) +
+				", limit: " +
+				limits[1] +
+				"}));";
 			const printed = { text: "" };
 			const result = await project.codemode(code, async (call) => {
-				printed.text = textOf((await call("read", { path: first, limit: limits[0] })).content) + "\n" + textOf((await call("read", { path: second, limit: limits[1] })).content);
+				printed.text =
+					textOf((await call("read", { path: first, limit: limits[0] })).content) +
+					"\n" +
+					textOf((await call("read", { path: second, limit: limits[1] })).content);
 				return printed.text;
 			});
 
@@ -1518,8 +1599,9 @@ describe("calls made inside a codemode script", () => {
 		await project.prompt("/skill:long-guide check the steps");
 
 		const code = "for (const path of [" + JSON.stringify(deliveredPath) + ", " + JSON.stringify(newPath) + "]) text(await tools.read({path}));";
-		const result = await project.codemode(code, async (call) =>
-			textOf((await call("read", { path: deliveredPath })).content) + "\n" + textOf((await call("read", { path: newPath })).content),
+		const result = await project.codemode(
+			code,
+			async (call) => textOf((await call("read", { path: deliveredPath })).content) + "\n" + textOf((await call("read", { path: newPath })).content),
 		);
 
 		expect(result.text).toContain(placeholder);
@@ -1533,7 +1615,10 @@ describe("calls made inside a codemode script", () => {
 		const second = join(project.root, ".pi/skills/other-guide/SKILL.md");
 
 		const code = "for (const path of [" + JSON.stringify(first) + ", " + JSON.stringify(second) + "]) text(await tools.read({path}));";
-		await project.codemode(code, async (call) => textOf((await call("read", { path: first })).content) + "\n" + textOf((await call("read", { path: second })).content));
+		await project.codemode(
+			code,
+			async (call) => textOf((await call("read", { path: first })).content) + "\n" + textOf((await call("read", { path: second })).content),
+		);
 
 		for (const path of [first, second]) {
 			const later = await project.run("read", { path, offset: 1, limit: 5 });
@@ -1547,7 +1632,10 @@ describe("calls made inside a codemode script", () => {
 		const shortPath = join(project.root, ".pi/skills/other-guide/SKILL.md");
 
 		const code = "for (const path of [" + JSON.stringify(longPath) + ", " + JSON.stringify(shortPath) + "]) text(await tools.read({path}));";
-		await project.codemode(code, async (call) => textOf((await call("read", { path: longPath })).content) + "\n" + textOf((await call("read", { path: shortPath })).content));
+		await project.codemode(
+			code,
+			async (call) => textOf((await call("read", { path: longPath })).content) + "\n" + textOf((await call("read", { path: shortPath })).content),
+		);
 
 		for (const path of [longPath, shortPath]) {
 			const later = await project.run("read", { path, offset: 1, limit: 5 });
@@ -1579,7 +1667,8 @@ describe("reference lists with delivered bodies and codemode scripts", () => {
 	const CHILD_REL = ".pi/skills/child-guide/SKILL.md";
 	const CHILD_LAST_STEP = "Step 400: follow rule number 400 of the child-guide guide.";
 	/** A skill that names child-guide with a backticked reference. */
-	const parentSkill = (name: string, steps: number) => longSkill(name, steps).replace("# " + name + "\n", "# " + name + "\n\nUse `/child-guide` for the details.\n");
+	const parentSkill = (name: string, steps: number) =>
+		longSkill(name, steps).replace("# " + name + "\n", "# " + name + "\n\nUse `/child-guide` for the details.\n");
 	const files = () => ({ [PARENT_REL]: parentSkill("parent-guide", 20), [CHILD_REL]: longSkill("child-guide", 400) });
 	/** The script builds the parent's path at run time: the code names no SKILL.md. */
 	const RUNTIME_PATH = 'const p = [".pi", "skills", "parent-guide", "SKILL" + ".md"].join("/");';
@@ -1750,7 +1839,11 @@ describe("first-read state over a real session", () => {
 		} as unknown as ExtensionContext;
 		const catalog = createSkillCatalog({ onCatalogChange: () => firstRead.invalidate() });
 		const firstRead = createSkillFirstRead(catalog);
-		const command = { name: "skill:refresh-guide", source: "skill" as const, sourceInfo: { path: skillPath, source: "local" as const, scope: "user" as const, origin: "top-level" as const } };
+		const command = {
+			name: "skill:refresh-guide",
+			source: "skill" as const,
+			sourceInfo: { path: skillPath, source: "local" as const, scope: "user" as const, origin: "top-level" as const },
+		};
 		return { ctx, catalog, firstRead, command, branchReads: () => branchReads };
 	}
 
@@ -1805,7 +1898,9 @@ describe("first-read state over a real session", () => {
 		mkdirSync(dir, { recursive: true });
 		const vanishingPath = join(dir, "SKILL.md");
 		writeFileSync(vanishingPath, longSkill("vanishing-guide", 20));
-		catalog.sync([{ name: "skill:vanishing-guide", source: "skill", sourceInfo: { path: vanishingPath, source: "local", scope: "user", origin: "top-level" } }]);
+		catalog.sync([
+			{ name: "skill:vanishing-guide", source: "skill", sourceInfo: { path: vanishingPath, source: "local", scope: "user", origin: "top-level" } },
+		]);
 		firstRead.rebuild(ctx);
 		const shown = readFileSync(vanishingPath, "utf-8").split("\n").slice(5, 12).join("\n");
 
@@ -1822,7 +1917,10 @@ describe("first-read state over a real session", () => {
 		});
 		let outcome: ReturnType<typeof firstRead.completeResult> | undefined;
 		try {
-			outcome = firstRead.completeResult({ toolName: "view_guide", toolCallId: "partial", input: {}, content: [{ type: "text", text: shown }], isError: false }, ctx);
+			outcome = firstRead.completeResult(
+				{ toolName: "view_guide", toolCallId: "partial", input: {}, content: [{ type: "text", text: shown }], isError: false },
+				ctx,
+			);
 		} finally {
 			process.env = realEnv;
 		}
@@ -1850,7 +1948,6 @@ describe("first-read state over a real session", () => {
 		expect(outcome.completion?.content[0]).toEqual({ type: "text", text: readFileSync(skillPath, "utf-8") });
 	});
 });
-
 
 describe("only a file named exactly SKILL.md is a skill file", () => {
 	// Review F1: an ordinary file whose name merely ends in SKILL.md is not a skill.
@@ -1957,7 +2054,11 @@ describe("load evidence tiers", () => {
 	] as const) {
 		it("does not count three shared lines from a call that " + label, async () => {
 			const lines = longSkill("long-guide", 400).split("\n").slice(20, 23).join("\n");
-			const project = await setup({ [SKILL_REL]: longSkill("long-guide", 400), ".pi/skills/other-guide/SKILL.md": longSkill("other-guide", 40), "notes/rules.md": lines + "\n" });
+			const project = await setup({
+				[SKILL_REL]: longSkill("long-guide", 400),
+				".pi/skills/other-guide/SKILL.md": longSkill("other-guide", 40),
+				"notes/rules.md": lines + "\n",
+			});
 			const path = join(project.root, SKILL_REL);
 
 			const shared = await project.run("bash", { command: command.replace("SKILL_PATH", path) });
@@ -2023,7 +2124,10 @@ describe("a partial quote is not residency", () => {
 describe("a load counts only once it really reached the transcript", () => {
 	// Closure F2: the turn-end check compares with the text this extension delivered, not with a shape. A result cut to its
 	// frontmatter and generated context (with or without the file's last line) no longer holds that text.
-	for (const [label, keepLast] of [["frontmatter, context and last line", true], ["frontmatter and context", false]] as const) {
+	for (const [label, keepLast] of [
+		["frontmatter, context and last line", true],
+		["frontmatter and context", false],
+	] as const) {
 		it("makes the next read a first load when a later extension cut a first read to its " + label, async () => {
 			const project = await setup({ [SKILL_REL]: longSkill("long-guide", 400) });
 			const path = join(project.root, SKILL_REL);
@@ -2043,7 +2147,10 @@ describe("a load counts only once it really reached the transcript", () => {
 	}
 
 	// Closure round: text another extension adds before or after the delivered result keeps the load.
-	for (const [label, wrap] of [["prefixed", (text: string) => "[scanned]\n" + text], ["suffixed", (text: string) => text + "\n[scanned]"]] as const) {
+	for (const [label, wrap] of [
+		["prefixed", (text: string) => "[scanned]\n" + text],
+		["suffixed", (text: string) => text + "\n[scanned]"],
+	] as const) {
 		it("keeps a first read whose persisted result another extension " + label, async () => {
 			const project = await setup({ [SKILL_REL]: longSkill("long-guide", 400) });
 			const path = join(project.root, SKILL_REL);
@@ -2065,13 +2172,17 @@ describe("a load counts only once it really reached the transcript", () => {
 		process.env.PI_BETTER_SKILLS_PARTIAL_SKILL_READS = "1";
 		process.env.PI_TRUST_PROJECT_SKILL_SHELL = "1";
 		cleanups.push(() => {
-			for (const [key, value] of [["PI_BETTER_SKILLS_PARTIAL_SKILL_READS", previous.partial], ["PI_TRUST_PROJECT_SKILL_SHELL", previous.trust]] as const) {
+			for (const [key, value] of [
+				["PI_BETTER_SKILLS_PARTIAL_SKILL_READS", previous.partial],
+				["PI_TRUST_PROJECT_SKILL_SHELL", previous.trust],
+			] as const) {
 				if (value === undefined) delete process.env[key];
 				else process.env[key] = value;
 			}
 		});
 		const rel = ".pi/skills/dyn/SKILL.md";
-		const raw = "---\nname: dyn\ndescription: a dynamic fixture\n---\n\n# Dyn\nRule one: always inspect inputs before starting.\nDynamic: !`echo run >> runs.log; echo VALUE`\nRule two: always inspect outputs before stopping.\nTAIL_RULE\n";
+		const raw =
+			"---\nname: dyn\ndescription: a dynamic fixture\n---\n\n# Dyn\nRule one: always inspect inputs before starting.\nDynamic: !`echo run >> runs.log; echo VALUE`\nRule two: always inspect outputs before stopping.\nTAIL_RULE\n";
 		const project = await setup({ [rel]: raw });
 		const path = join(project.root, rel);
 
@@ -2206,8 +2317,17 @@ describe("load evidence details", () => {
 
 	// Review F11: of two runs with the same line count, the one that meets the character threshold counts.
 	it("takes the run that meets the character threshold when two runs have the same line count", async () => {
-		const raw = "---\nname: tie\ndescription: foo\n---\n\na\nb\nc\nnot printed\nThis long line is the first actual rule.\nThis long line is the second actual rule.\nThis long line is the third actual rule.\nEnd of skill TIE-END.\n";
-		const printed = ["a", "b", "c", "[notice]", "This long line is the first actual rule.", "This long line is the second actual rule.", "This long line is the third actual rule."].join("\n");
+		const raw =
+			"---\nname: tie\ndescription: foo\n---\n\na\nb\nc\nnot printed\nThis long line is the first actual rule.\nThis long line is the second actual rule.\nThis long line is the third actual rule.\nEnd of skill TIE-END.\n";
+		const printed = [
+			"a",
+			"b",
+			"c",
+			"[notice]",
+			"This long line is the first actual rule.",
+			"This long line is the second actual rule.",
+			"This long line is the third actual rule.",
+		].join("\n");
 		const project = await setup({ ".pi/skills/tie/SKILL.md": raw, "printed.txt": printed });
 		const path = join(project.root, ".pi/skills/tie/SKILL.md");
 
@@ -2280,7 +2400,6 @@ describe("skill document cache", () => {
 		expect(skillDocument(path)?.body).toBe("NEW-BODY-BBB");
 	});
 });
-
 
 // Review F3: the guard substitutes $PI_WORKSPACE/$PI_SKILL_DIR and redirects relative paths in the live input, but pi
 // persists the assistant's original arguments. The turn-end re-check and the history rebuild must still know which
@@ -2367,7 +2486,11 @@ describe("first reads through a substituted or redirected path", () => {
 	// arguments. Here a later extension prefixed the result, so only that identity (and a strong run) can confirm it.
 	it("keeps a $PI_SKILL_DIR first read whose persisted result another extension prefixed", async () => {
 		trustProjectShell();
-		const extra = ["Rule four: always check the inputs before you start.", "Rule five: always check the outputs before you stop.", "Rule six: report every check that failed."];
+		const extra = [
+			"Rule four: always check the inputs before you start.",
+			"Rule five: always check the outputs before you stop.",
+			"Rule six: report every check that failed.",
+		];
 		const project = await setup({ [DYN_REL]: DYN_SKILL.replace("TAIL_RULE", [...extra, "TAIL_RULE"].join("\n")) });
 		const path = join(project.root, DYN_REL);
 		await project.codemode("await tools.read({ path, limit: 1 })", async (call) => {
@@ -2434,7 +2557,8 @@ describe("first reads through a substituted or redirected path", () => {
 		const child = ".pi/skills/demo/references/SKILL.md";
 		const project = await setup({
 			[main]: "---\nname: demo\ndescription: main skill fixture\n---\n\n# Main\nFollow these main skill rules.\n",
-			[child]: "---\nname: nested\ndescription: child skill fixture\n---\n\n# Nested\nRule one: always inspect inputs before starting.\nRule two: always inspect outputs before stopping.\nTAIL_RULE\n",
+			[child]:
+				"---\nname: nested\ndescription: child skill fixture\n---\n\n# Nested\nRule one: always inspect inputs before starting.\nRule two: always inspect outputs before stopping.\nTAIL_RULE\n",
 		});
 		const path = join(project.root, child);
 		// A nested read makes the main skill active, so the relative path redirects into its folder.

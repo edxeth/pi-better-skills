@@ -46,12 +46,9 @@ const MAX_DYNAMIC_OUTPUT_CHARS = 50_000;
  * (agent-skills-prompt.ts), not once per delivered body.
  */
 export function skillContextBlock(skill: { baseDir: string }, workspace: string): string {
-	return [
-		"<skill_context>",
-		"  <skill_dir>" + skill.baseDir + "</skill_dir>",
-		"  <workspace_dir>" + workspace + "</workspace_dir>",
-		"</skill_context>",
-	].join("\n");
+	return ["<skill_context>", "  <skill_dir>" + skill.baseDir + "</skill_dir>", "  <workspace_dir>" + workspace + "</workspace_dir>", "</skill_context>"].join(
+		"\n",
+	);
 }
 
 export function insertSkillContext(text: string, skill: { baseDir: string }, workspace: string, body?: string): string {
@@ -112,7 +109,9 @@ async function runDynamicCommand(command: string, skill: SkillRecord, workspace:
 	} catch (error) {
 		const err = error as { stdout?: string; stderr?: string; message?: string; killed?: boolean; signal?: string; code?: number };
 		const output = formatShellOutput(err.stdout ?? "", err.stderr ?? "");
-		const status = err.killed ? "timed out" + (err.signal ? " (" + err.signal + ")" : "") : "failed" + (typeof err.code === "number" ? " with code " + err.code : "");
+		const status = err.killed
+			? "timed out" + (err.signal ? " (" + err.signal + ")" : "")
+			: "failed" + (typeof err.code === "number" ? " with code " + err.code : "");
 		return "[dynamic shell " + status + ": " + command + (output ? "\n" + output : err.message ? "\n" + err.message : "") + "]";
 	}
 }
@@ -130,7 +129,7 @@ export type DynamicCommandRunner = (command: string, skill: SkillRecord, workspa
  * a path never becomes command text. For a trusted skill, the text outside
  * placeholders shows both variables as real paths.
  */
-export async function executeDynamicShell(
+async function executeDynamicShell(
 	content: string,
 	skill: SkillRecord,
 	doc: SkillDocument,
@@ -220,8 +219,6 @@ export type ReferencePolicy = {
 	/** False for a skill on the user's exclusion list: its references are ignored. */
 	expands(name: string): boolean;
 };
-
-export type SkillDelivery = ReturnType<typeof createSkillDelivery>;
 
 type DeliveryRef = ReturnType<typeof collectSkillReferences>[number];
 /**
@@ -556,11 +553,7 @@ export function createSkillDelivery(deps: {
 	}
 
 	/** One commit point for reservations, one release path, one apply order. */
-	async function applyDeliveryPlan(
-		event: DeliveryEvent,
-		plan: SkillDeliveryPlan,
-		ctx: ExtensionContext,
-	): Promise<{ content: any[] } | undefined> {
+	async function applyDeliveryPlan(event: DeliveryEvent, plan: SkillDeliveryPlan, ctx: ExtensionContext): Promise<{ content: any[] } | undefined> {
 		const skill = plan.directSkill;
 		const claimedByThisResult = new Set<string>();
 		let reservationsStored = false;
@@ -596,8 +589,7 @@ export function createSkillDelivery(deps: {
 						if (!claimForResult(ref.skill.name)) continue;
 						injectionClaims.add(ref.skill.name);
 						completedByThisResult.add(ref.skill.name);
-						injectedText +=
-							'\n\n<skill name="' + ref.skill.name + '" location="' + ref.skill.filePath + '">\n' + ref.decoratedBody + '\n</skill>';
+						injectedText += '\n\n<skill name="' + ref.skill.name + '" location="' + ref.skill.filePath + '">\n' + ref.decoratedBody + "\n</skill>";
 					}
 					allBlocks.unshift({ type: "text", text: injectedText });
 					completedByThisResult.add(prepend.skill.name);

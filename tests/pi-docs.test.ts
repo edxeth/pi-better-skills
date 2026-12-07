@@ -64,9 +64,8 @@ describe("stripPiDocsBlock", () => {
 
 describe("stripPiDocsBlock drift tolerance", () => {
 	it("still strips when pi rewords bullets or appends new ones", () => {
-		const evolved = REAL_BLOCK
-			.replace(REAL_LAST_BULLET_LABEL, "- When building anything pi-related")
-			+ "\n- Brand new bullet about docs/widgets.md and its cross-references";
+		const evolved =
+			REAL_BLOCK.replace(REAL_LAST_BULLET_LABEL, "- When building anything pi-related") + "\n- Brand new bullet about docs/widgets.md and its cross-references";
 		const result = stripPiDocsBlock(promptWithBlock(evolved));
 		expect(result).toBeDefined();
 		expect(result!.block).toBe(evolved);
@@ -123,13 +122,12 @@ describe("stripPiDocsBlock drift tolerance", () => {
 	});
 
 	it("accepts an optional blank line after the header", () => {
-		const withGap = REAL_BLOCK.replace(
-			"):\n- Main documentation:",
-			"):\n\n- Main documentation:",
-		);
+		const withGap = REAL_BLOCK.replace("):\n- Main documentation:", "):\n\n- Main documentation:");
 		const result = stripPiDocsBlock(promptWithBlock(withGap));
 		expect(result?.block).toBe(withGap);
-		expect(result?.prompt).toBe("You are an expert coding assistant operating inside pi.\n\nGuidelines:\n- Be concise in your responses\n\nCurrent working directory: /tmp");
+		expect(result?.prompt).toBe(
+			"You are an expert coding assistant operating inside pi.\n\nGuidelines:\n- Be concise in your responses\n\nCurrent working directory: /tmp",
+		);
 	});
 
 	it("fails open when the bullet run exceeds its safety bound", () => {
@@ -213,9 +211,7 @@ describe("pi >= 0.87 section-wrapped prompts", () => {
 		const result = stripPiDocsBlock(promptWithDocsSection(REAL_BLOCK));
 		expect(result).toBeDefined();
 		expect(result!.block).toBe(REAL_BLOCK);
-		expect(result!.prompt).toBe(
-			"<rules>\n- Be concise in your responses\n</rules>\n\n<project_context>\nUse tools per repo rules.\n</project_context>",
-		);
+		expect(result!.prompt).toBe("<rules>\n- Be concise in your responses\n</rules>\n\n<project_context>\nUse tools per repo rules.\n</project_context>");
 	});
 
 	it("removes the preceding blank line when <docs> is the final section", () => {
@@ -231,8 +227,7 @@ describe("pi >= 0.87 section-wrapped prompts", () => {
 	});
 
 	it("still strips when pi rewords or appends bullets inside the section", () => {
-		const evolved = REAL_BLOCK.replace(REAL_LAST_BULLET_LABEL, "- When building pi things") +
-			"\n- New bullet about docs/widgets.md and its cross-references";
+		const evolved = REAL_BLOCK.replace(REAL_LAST_BULLET_LABEL, "- When building pi things") + "\n- New bullet about docs/widgets.md and its cross-references";
 		const result = stripPiDocsBlock(promptWithDocsSection(evolved));
 		expect(result?.block).toBe(evolved);
 		expect(result?.prompt).not.toContain("<docs>");
@@ -292,12 +287,9 @@ function registeredStripFixture(agentDir: string) {
 		discover,
 		/** Fire the context_with_system handler the registration installed. */
 		strippedRequest: async (messages: unknown) =>
-			(await contextHandlers[0]?.({ type: "context_with_system", messages }, {})) as
-				| { messages: unknown[] }
-				| undefined,
+			(await contextHandlers[0]?.({ type: "context_with_system", messages }, {})) as { messages: unknown[] } | undefined,
 		/** Fire the before_provider_request handler the registration installed. */
-		strippedPayload: async (payload: unknown) =>
-			(await payloadHandlers[0]?.({ type: "before_provider_request", payload }, {})) as unknown,
+		strippedPayload: async (payload: unknown) => (await payloadHandlers[0]?.({ type: "before_provider_request", payload }, {})) as unknown,
 		load: () => {
 			loaded = [{ name: "skill:pi-docs", source: "skill", sourceInfo: { path: piDocsSkillFilePath(agentDir) } }];
 		},
@@ -349,17 +341,13 @@ describe("registerPiDocsRequestStrip discover callback", () => {
 
 			const fixture = registeredStripFixture(agentDir);
 			expect(fixture.discover(promptWithBlock(REAL_BLOCK))).toBeDefined();
-			expect(diagnostics).toEqual([
-				`[pi-better-skills:pi-docs] registered pi-docs skill {"path":"${piDocsSkillDirPath(agentDir)}"}`,
-			]);
+			expect(diagnostics).toEqual([`[pi-better-skills:pi-docs] registered pi-docs skill {"path":"${piDocsSkillDirPath(agentDir)}"}`]);
 
 			diagnostics.length = 0;
 			// The occupied file IS the agentDir, so the skill sync's mkdir fails.
 			const blocked = registeredStripFixture(occupied);
 			expect(blocked.discover(promptWithBlock(REAL_BLOCK))).toBeUndefined();
-			expect(diagnostics).toEqual([
-				`[pi-better-skills:pi-docs] skill sync failed, staying stock {"agentDir":"${occupied}"}`,
-			]);
+			expect(diagnostics).toEqual([`[pi-better-skills:pi-docs] skill sync failed, staying stock {"agentDir":"${occupied}"}`]);
 
 			diagnostics.length = 0;
 			expect(fixture.discover("no block here")).toBeUndefined();
@@ -423,13 +411,20 @@ describe("hasLoadedPiDocsCommand (authoritative getCommands projection)", () => 
 
 		// Name-only or path-only matches are not enough; a user's own pi-docs
 		// winning the first-wins collision stands us down.
-		expect(hasLoadedPiDocsCommand([{ name: "skill:pi-docs", source: "skill", sourceInfo: { path: "/home/x/.pi/agent/skills/pi-docs/SKILL.md" } }], agentDir)).toBe(false);
+		expect(
+			hasLoadedPiDocsCommand([{ name: "skill:pi-docs", source: "skill", sourceInfo: { path: "/home/x/.pi/agent/skills/pi-docs/SKILL.md" } }], agentDir),
+		).toBe(false);
 		expect(hasLoadedPiDocsCommand([{ name: "skill:other", source: "skill", sourceInfo: { path: ourPath } }], agentDir)).toBe(false);
 		expect(hasLoadedPiDocsCommand([{ name: "skill:pi-docs", source: "extension", sourceInfo: { path: ourPath } }], agentDir)).toBe(false);
 		expect(hasLoadedPiDocsCommand([{ name: "skill:pi-docs", source: "skill" }], agentDir)).toBe(false);
 
 		// Equivalent paths resolve to the same SKILL.md (relative agentDir spellings).
-		expect(hasLoadedPiDocsCommand([{ name: "skill:pi-docs", source: "skill", sourceInfo: { path: `${agentDir}/cache/../cache/pi-better-skills/pi-docs/SKILL.md` } }], agentDir)).toBe(true);
+		expect(
+			hasLoadedPiDocsCommand(
+				[{ name: "skill:pi-docs", source: "skill", sourceInfo: { path: `${agentDir}/cache/../cache/pi-better-skills/pi-docs/SKILL.md` } }],
+				agentDir,
+			),
+		).toBe(true);
 	});
 });
 
@@ -452,10 +447,7 @@ function sectionedDocsMessage(block: string): Record<string, unknown> {
 describe("stripPiDocsFromRequestMessages", () => {
 	it("drops only the docs section and preserves every other system-message field", async () => {
 		const { stripPiDocsFromRequestMessages } = await import("../src/pi-docs");
-		const request = [
-			sectionedDocsMessage(REAL_BLOCK),
-			{ role: "user", content: "hello", timestamp: 2 },
-		];
+		const request = [sectionedDocsMessage(REAL_BLOCK), { role: "user", content: "hello", timestamp: 2 }];
 		const stripped = stripPiDocsFromRequestMessages(request as never, REAL_BLOCK);
 		expect(stripped).toBeDefined();
 		expect(stripped).toHaveLength(2);
@@ -482,7 +474,7 @@ describe("stripPiDocsFromRequestMessages", () => {
 	it("preserves neighbors at every flat position (start, middle, end)", async () => {
 		const { stripPiDocsFromRequestMessages } = await import("../src/pi-docs");
 		const strip = (content: string) =>
-			(stripPiDocsFromRequestMessages([{ role: "system", content, timestamp: 1 }] as never, REAL_BLOCK)! [0] as { content: string }).content;
+			(stripPiDocsFromRequestMessages([{ role: "system", content, timestamp: 1 }] as never, REAL_BLOCK)![0] as { content: string }).content;
 		// Block at the very end: no trailing separator left behind.
 		expect(strip(`Guidelines: active\n\n${REAL_BLOCK}`)).toBe("Guidelines: active");
 		// Block at the start: the join to the next section survives.
@@ -540,7 +532,12 @@ describe("applyPiDocsRequestStrip (per-request gate)", () => {
 			// Loaded-set missing or collided: stand down.
 			expect(applyPiDocsRequestStrip(request as never, REAL_BLOCK, [], agentDir)).toBeUndefined();
 			expect(
-				applyPiDocsRequestStrip(request as never, REAL_BLOCK, [{ name: "skill:pi-docs", source: "skill", sourceInfo: { path: "/home/x/.pi/agent/skills/pi-docs/SKILL.md" } }], agentDir),
+				applyPiDocsRequestStrip(
+					request as never,
+					REAL_BLOCK,
+					[{ name: "skill:pi-docs", source: "skill", sourceInfo: { path: "/home/x/.pi/agent/skills/pi-docs/SKILL.md" } }],
+					agentDir,
+				),
 			).toBeUndefined();
 
 			// Env opt-out beats everything.
@@ -636,12 +633,14 @@ describe("registerPiDocsRequestStrip capture isolation (per extension instance)"
 			const withEvolvedBlock = [sectionedDocsMessage(EVOLVED_BLOCK)];
 
 			// Each instance removes exactly its own captured block.
-			expect(
-				((await instanceA.strippedRequest(withRealBlock))!.messages[0] as { sections: Record<string, string> }).sections,
-			).toEqual({ preamble: "You are pi.", cwd: "/tmp" });
-			expect(
-				((await instanceB.strippedRequest(withEvolvedBlock))!.messages[0] as { sections: Record<string, string> }).sections,
-			).toEqual({ preamble: "You are pi.", cwd: "/tmp" });
+			expect(((await instanceA.strippedRequest(withRealBlock))!.messages[0] as { sections: Record<string, string> }).sections).toEqual({
+				preamble: "You are pi.",
+				cwd: "/tmp",
+			});
+			expect(((await instanceB.strippedRequest(withEvolvedBlock))!.messages[0] as { sections: Record<string, string> }).sections).toEqual({
+				preamble: "You are pi.",
+				cwd: "/tmp",
+			});
 
 			// A's strip does not fire on a request carrying B's block (exact match only).
 			expect(await instanceA.strippedRequest(withEvolvedBlock)).toBeUndefined();

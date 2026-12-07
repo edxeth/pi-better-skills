@@ -33,7 +33,7 @@ function createFakeCtx(options: FakeCtxOptions = {}) {
 				providerFactory = factory;
 			},
 			getEditorComponent(): unknown {
-				return options.hasExistingEditor ? (() => "existing-editor") : undefined;
+				return options.hasExistingEditor ? () => "existing-editor" : undefined;
 			},
 			setEditorComponent(factory: unknown): void {
 				editorFactory = factory;
@@ -85,7 +85,11 @@ const skills = (names: string[]): SkillAutocompleteSkill[] => names.map((name) =
 describe("setupSkillAutocomplete registration", () => {
 	it("registers an autocomplete provider and a ghost editor when no editor is installed", () => {
 		const env = createFakeCtx();
-		setupSkillAutocomplete(env.ctx, () => [], () => {});
+		setupSkillAutocomplete(
+			env.ctx,
+			() => [],
+			() => {},
+		);
 
 		expect(env.getProviderFactory()).toBeDefined();
 		expect(env.getEditorFactory()).toBeDefined();
@@ -93,7 +97,11 @@ describe("setupSkillAutocomplete registration", () => {
 
 	it("does not clobber an existing custom editor but still registers the popup provider", () => {
 		const env = createFakeCtx({ hasExistingEditor: true });
-		setupSkillAutocomplete(env.ctx, () => [], () => {});
+		setupSkillAutocomplete(
+			env.ctx,
+			() => [],
+			() => {},
+		);
 
 		expect(env.getProviderFactory()).toBeDefined();
 		expect(env.getEditorFactory()).toBeUndefined();
@@ -211,8 +219,15 @@ describe("skill autocomplete file-completion trigger", () => {
 
 	it("triggers file completion when the wrapped provider has no opinion", () => {
 		const env = createFakeCtx();
-		setupSkillAutocomplete(env.ctx, () => [], () => {});
-		const provider = env.getProviderFactory()!({ getSuggestions: async () => null, applyCompletion: (lines, cursorLine, cursorCol) => ({ lines, cursorLine, cursorCol }) });
+		setupSkillAutocomplete(
+			env.ctx,
+			() => [],
+			() => {},
+		);
+		const provider = env.getProviderFactory()!({
+			getSuggestions: async () => null,
+			applyCompletion: (lines, cursorLine, cursorCol) => ({ lines, cursorLine, cursorCol }),
+		});
 
 		expect(provider.shouldTriggerFileCompletion?.(["x"], 0, 1)).toBe(true);
 	});
@@ -293,7 +308,11 @@ describe("skill ghost editor render", () => {
 	/** The extension's real editor, typed into "use /smoke-u" with one matching skill (ghost "nique"). */
 	function typedEditor(text = "use /smoke-u"): CustomEditor {
 		const env = createFakeCtx();
-		setupSkillAutocomplete(env.ctx, () => skills(["smoke-unique"]), () => {});
+		setupSkillAutocomplete(
+			env.ctx,
+			() => skills(["smoke-unique"]),
+			() => {},
+		);
 		// SAFETY: The editor only asks its TUI to schedule a render and for the terminal size.
 		const tui = { requestRender: () => {}, terminal: { rows: 24, columns: 80 } } as unknown as TUI;
 		const identity = (value: string) => value;

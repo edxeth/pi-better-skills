@@ -24,7 +24,7 @@
  * adds or moves a system-text carrier, and keep every entry mechanical.
  */
 
-export interface PayloadTextSlot {
+interface PayloadTextSlot {
 	/** Current text of the slot; undefined when the slot carries no text. */
 	read(): string | undefined;
 	/** Replace the slot's text in place, leaving sibling fields untouched. */
@@ -52,21 +52,16 @@ export function payloadSystemSlots(payload: unknown): PayloadTextSlot[] {
 	const slots: PayloadTextSlot[] = [];
 
 	// openai-completions / mistral: messages[0]; openai-responses / azure: input[0].
-	const byMessage = instructionMessageSlot(
-		Array.isArray(record.messages) ? (record.messages as unknown[])[0] : undefined,
-	) ?? instructionMessageSlot(Array.isArray(record.input) ? (record.input as unknown[])[0] : undefined);
+	const byMessage =
+		instructionMessageSlot(Array.isArray(record.messages) ? (record.messages as unknown[])[0] : undefined) ??
+		instructionMessageSlot(Array.isArray(record.input) ? (record.input as unknown[])[0] : undefined);
 	if (byMessage) slots.push(byMessage);
 
 	// anthropic-messages ({type:"text",text}) and bedrock-converse ({text});
 	// anthropic OAuth puts a fixed identity block first, cachePoint blocks carry no text.
 	if (Array.isArray(record.system)) {
 		for (const block of record.system as Array<Record<string, unknown>>) {
-			if (
-				block &&
-				typeof block === "object" &&
-				typeof block.text === "string" &&
-				(block.type === undefined || block.type === "text")
-			) {
+			if (block && typeof block === "object" && typeof block.text === "string" && (block.type === undefined || block.type === "text")) {
 				const textBlock = block as { text: string };
 				slots.push({
 					read: () => textBlock.text,

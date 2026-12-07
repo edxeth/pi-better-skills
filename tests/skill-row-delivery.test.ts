@@ -2,9 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-	createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type AgentSession,
-} from "@earendil-works/pi-coding-agent";
+import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type AgentSession } from "@earendil-works/pi-coding-agent";
 import { fauxAssistantMessage, fauxProvider, type FauxProviderHandle, type TranscriptContext } from "@earendil-works/pi-ai";
 import registerExtension from "../src/index";
 
@@ -26,7 +24,11 @@ async function fixture(injectReferences = false): Promise<Fixture> {
 	const root = mkdtempSync(join(tmpdir(), "skill-row-merge-"));
 	const agentDir = join(root, "agent");
 	const cwd = join(root, "workspace");
-	for (const [name, body] of [["fixture", FIXTURE_BODY + (injectReferences ? "\nSee `/skill:nested`." : "")], ["other", OTHER_BODY], ["nested", "Nested instructions."]] as const) {
+	for (const [name, body] of [
+		["fixture", FIXTURE_BODY + (injectReferences ? "\nSee `/skill:nested`." : "")],
+		["other", OTHER_BODY],
+		["nested", "Nested instructions."],
+	] as const) {
 		mkdirSync(join(agentDir, "skills", name), { recursive: true });
 		writeFileSync(join(agentDir, "skills", name, "SKILL.md"), "---\nname: " + name + "\ndescription: Test " + name + "\n---\n\n" + body + "\n");
 	}
@@ -58,17 +60,35 @@ async function fixture(injectReferences = false): Promise<Fixture> {
 		const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false }, cacheWarming: "off" });
 		let promptCwd = cwd;
 		const loader = new DefaultResourceLoader({
-			cwd, agentDir, settingsManager, noExtensions: true, noContextFiles: true, noPromptTemplates: true, noThemes: true,
+			cwd,
+			agentDir,
+			settingsManager,
+			noExtensions: true,
+			noContextFiles: true,
+			noPromptTemplates: true,
+			noThemes: true,
 			skillsOverride: (result) => ({ ...result, skills: result.skills.filter((skill) => skill.filePath.startsWith(agentDir + "/")) }),
-			extensionFactories: [registerExtension, (pi) => {
-				pi.on("before_agent_start", (event) => { event.systemPromptOptions.cwd = promptCwd; });
-			}],
+			extensionFactories: [
+				registerExtension,
+				(pi) => {
+					pi.on("before_agent_start", (event) => {
+						event.systemPromptOptions.cwd = promptCwd;
+					});
+				},
+			],
 		});
 		await loader.reload();
 		const manager = SessionManager.inMemory(cwd);
 		const { session: created } = await createAgentSession({
-			cwd, agentDir, settingsManager, resourceLoader: loader, sessionManager: manager,
-			modelRuntime: runtime, model: faux.getModel(), thinkingLevel: "off", tools: ["read"],
+			cwd,
+			agentDir,
+			settingsManager,
+			resourceLoader: loader,
+			sessionManager: manager,
+			modelRuntime: runtime,
+			model: faux.getModel(),
+			thinkingLevel: "off",
+			tools: ["read"],
 		});
 		session = created;
 		const errors: unknown[] = [];
@@ -81,8 +101,13 @@ async function fixture(injectReferences = false): Promise<Fixture> {
 			},
 		]);
 		return {
-			session: created, faux, manager, requests,
-			changeCwd: () => { promptCwd = join(root, "moved"); },
+			session: created,
+			faux,
+			manager,
+			requests,
+			changeCwd: () => {
+				promptCwd = join(root, "moved");
+			},
 			cleanup() {
 				try {
 					expect(errors).toEqual([]);
@@ -92,13 +117,20 @@ async function fixture(injectReferences = false): Promise<Fixture> {
 			},
 		};
 	} catch (error) {
-		try { cleanup(); } finally { throw error; }
+		try {
+			cleanup();
+		} finally {
+			throw error;
+		}
 	}
 }
 
 function textOf(content: unknown): string {
 	if (typeof content === "string") return content;
-	return (content as Array<{ type: string; text?: string }>).filter((block) => block.type === "text").map((block) => block.text ?? "").join("\n");
+	return (content as Array<{ type: string; text?: string }>)
+		.filter((block) => block.type === "text")
+		.map((block) => block.text ?? "")
+		.join("\n");
 }
 
 describe("a prompt that invokes several skills", () => {
@@ -124,7 +156,6 @@ describe("a prompt that invokes several skills", () => {
 	});
 });
 
-
 it("keeps a later cwd update after the existing conversation prefix", async () => {
 	const built = await fixture();
 	try {
@@ -133,17 +164,21 @@ it("keeps a later cwd update after the existing conversation prefix", async () =
 		expect(original[0]!.role).toBe("system");
 		expect(JSON.stringify(original[0])).toContain("<agent_skills>");
 		built.changeCwd();
-		built.faux.setResponses([(context: TranscriptContext) => {
-			built.requests.push(structuredClone(context));
-			return fauxAssistantMessage("OK");
-		}]);
+		built.faux.setResponses([
+			(context: TranscriptContext) => {
+				built.requests.push(structuredClone(context));
+				return fauxAssistantMessage("OK");
+			},
+		]);
 		await built.session.prompt("Continue.");
 		const next = built.requests[1]!.messages;
 		expect(next.slice(0, original.length)).toEqual(original);
-		const systems = next.filter(message => message.role === "system");
+		const systems = next.filter((message) => message.role === "system");
 		expect(systems).toHaveLength(2);
 		expect(JSON.stringify(systems[1])).toContain("/moved");
-	} finally { built.cleanup(); }
+	} finally {
+		built.cleanup();
+	}
 });
 
 it("gives referenced skills their own rows without adding bodies to the request text", async () => {
@@ -152,11 +187,13 @@ it("gives referenced skills their own rows without adding bodies to the request 
 		await built.session.prompt("/skill:fixture apply /skill:other");
 		expect(built.requests[0]!.messages[0]!.role).toBe("system");
 		expect(JSON.stringify(built.requests[0]!.messages[0])).toContain("<agent_skills>");
-		const users = built.requests[0]!.messages.filter(message => message.role === "user");
+		const users = built.requests[0]!.messages.filter((message) => message.role === "user");
 		expect(users).toHaveLength(4);
 		expect(textOf(users[2]!.content)).toContain("Nested instructions.");
 		expect(textOf(users[3]!.content).trim()).toBe("apply other");
-		const rows = built.manager.getEntries().filter(entry => entry.type === "custom_message" && entry.customType === "skill");
+		const rows = built.manager.getEntries().filter((entry) => entry.type === "custom_message" && entry.customType === "skill");
 		expect(rows).toHaveLength(3);
-	} finally { built.cleanup(); }
+	} finally {
+		built.cleanup();
+	}
 });

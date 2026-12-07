@@ -74,9 +74,7 @@ function makeFakePi(cwd: string, commands: SlashCommandInfo[]) {
 				let current = payload as ToolResultEvent;
 				let modified = false;
 				for (const handler of handlers.get(event) ?? []) {
-					const result = (await handler(current, ctx)) as
-						| { content?: TextBlock[]; details?: unknown; isError?: boolean; usage?: unknown }
-						| undefined;
+					const result = (await handler(current, ctx)) as { content?: TextBlock[]; details?: unknown; isError?: boolean; usage?: unknown } | undefined;
 					if (!result) continue;
 					if (result.content !== undefined) {
 						current = { ...current, content: result.content };
@@ -100,9 +98,7 @@ function makeFakePi(cwd: string, commands: SlashCommandInfo[]) {
 				let currentMessage = (payload as { message: PersistedMessage }).message;
 				let modified = false;
 				for (const handler of handlers.get(event) ?? []) {
-					const result = (await handler({ ...(payload as object), message: currentMessage }, ctx)) as
-						| { message?: PersistedMessage }
-						| undefined;
+					const result = (await handler({ ...(payload as object), message: currentMessage }, ctx)) as { message?: PersistedMessage } | undefined;
 					if (!result?.message) continue;
 					currentMessage = result.message;
 					modified = true;
@@ -170,10 +166,8 @@ function toolResult(toolName: string, input: Record<string, unknown>, text = "to
 
 async function deliverToolResult(project: { emit: (event: string, payload: unknown) => Promise<unknown> }, event: ToolResultEvent) {
 	const result = await project.emit("tool_result", event);
-	const deliveredContent =
-		(result as { content?: TextBlock[] } | undefined)?.content ?? event.content;
-	const deliveredIsError =
-		(result as { isError?: boolean } | undefined)?.isError ?? event.isError;
+	const deliveredContent = (result as { content?: TextBlock[] } | undefined)?.content ?? event.content;
+	const deliveredIsError = (result as { isError?: boolean } | undefined)?.isError ?? event.isError;
 	await project.emit("message_end", {
 		type: "message_end",
 		message: {
@@ -192,9 +186,7 @@ function resultText(result: unknown): string {
 	if (typeof result !== "object" || result === null || !Array.isArray((result as { content?: unknown }).content)) {
 		return "";
 	}
-	return ((result as { content: TextBlock[] }).content ?? [])
-		.map((block) => block.text)
-		.join("\n");
+	return ((result as { content: TextBlock[] }).content ?? []).map((block) => block.text).join("\n");
 }
 
 const WIDGET_SKILL = `---
@@ -227,10 +219,7 @@ describe("globs auto-injection via arbitrary tools", () => {
 			"src/Button.widget": "button content",
 		});
 		try {
-			const result = await deliverToolResult(
-				project,
-				toolResult("mcp__fs__view", { file: "Button.widget", workdir: join(project.root, "src") }),
-			);
+			const result = await deliverToolResult(project, toolResult("mcp__fs__view", { file: "Button.widget", workdir: join(project.root, "src") }));
 			expect(resultText(result)).toContain("Widget body marker.");
 		} finally {
 			project.cleanup();
@@ -452,9 +441,7 @@ describe("globs auto-injection via arbitrary tools", () => {
 
 			// Real compaction that keeps the delivered result itself.
 			const manager = project.ctx.sessionManager;
-			const cutoff = manager
-				.getEntries()
-				.find((entry) => entry.type === "message" && "message" in entry && entry.message.role === "toolResult")?.id;
+			const cutoff = manager.getEntries().find((entry) => entry.type === "message" && "message" in entry && entry.message.role === "toolResult")?.id;
 			if (!cutoff) throw new Error("no toolResult entry for compaction cutoff");
 			manager.appendCompaction("Summary that keeps the delivered result.", cutoff, 1000);
 			await project.emit("session_compact", {});
@@ -472,10 +459,7 @@ describe("globs auto-injection via arbitrary tools", () => {
 			"src/Button.widget": "button content",
 		});
 		try {
-			const result = await deliverToolResult(
-				project,
-				toolResult("mcp__fs__read_multiple_files", { paths: ["README.md", "src/Button.widget"] }),
-			);
+			const result = await deliverToolResult(project, toolResult("mcp__fs__read_multiple_files", { paths: ["README.md", "src/Button.widget"] }));
 			expect(resultText(result)).toContain("Widget body marker.");
 		} finally {
 			project.cleanup();
@@ -500,7 +484,7 @@ describe("globs auto-injection via arbitrary tools", () => {
 						join(project.root, ".pi/skills/widget-patterns/SKILL.md") +
 						'">\nReferences are relative to ' +
 						join(project.root, ".pi/skills/widget-patterns") +
-						'.\n\nWidget body marker.\n</skill>\n\nbuild the button',
+						".\n\nWidget body marker.\n</skill>\n\nbuild the button",
 				},
 			});
 
@@ -611,7 +595,7 @@ describe("globs auto-injection via arbitrary tools", () => {
 						join(project.root, ".pi/skills/widget-patterns/SKILL.md") +
 						'">\nReferences are relative to ' +
 						join(project.root, ".pi/skills/widget-patterns") +
-						'.\n\nWidget body marker.\n</skill>',
+						".\n\nWidget body marker.\n</skill>",
 					timestamp: Date.now(),
 				},
 			]);
@@ -727,7 +711,7 @@ globs: "Dockerfile*"
 
 Docker tips marker.
 `,
-			"Dockerfile": "FROM node:22",
+			Dockerfile: "FROM node:22",
 		});
 		try {
 			const viaCommand = await deliverToolResult(project, toolResult("exec_command", { command: "cat Dockerfile" }));
@@ -764,8 +748,12 @@ describe("parallel final message delivery", () => {
 		const firstEvent = toolResult("read", { path: "src/Button.widget" });
 		let unblock = () => {};
 		let reached = () => {};
-		const blocked = new Promise<void>((resolve) => { unblock = resolve; });
-		const handlerReached = new Promise<void>((resolve) => { reached = resolve; });
+		const blocked = new Promise<void>((resolve) => {
+			unblock = resolve;
+		});
+		const handlerReached = new Promise<void>((resolve) => {
+			reached = resolve;
+		});
 		project.pi.on("message_end", async (event) => {
 			const message = (event as { message: { toolCallId?: string } }).message;
 			if (message.toolCallId === firstEvent.toolCallId) {
@@ -895,7 +883,10 @@ describe("skill references in multi-block tool results", () => {
 	};
 	const notebookRepeat = (first: ToolResultEvent) => {
 		const event = toolResult("exec", first.input);
-		event.content = [{ type: "text", text: "Script completed" }, { type: "text", text: notebookParent }];
+		event.content = [
+			{ type: "text", text: "Script completed" },
+			{ type: "text", text: notebookParent },
+		];
 		return event;
 	};
 
@@ -945,7 +936,8 @@ describe("skill references in multi-block tool results", () => {
 	// A whole body counts for a call that names no path even when it is shorter than the six lines a partial run
 	// needs: the load is attributed, so its reference index is delivered.
 	it("lists the references of a short whole body from a call that names no path", async () => {
-		const shortParent = "---\nname: short-parent\ndescription: Short parent guide\n---\n\n# Short parent guide\nUse `/attributed-child`.\nFinish with a checklist for this task.\n";
+		const shortParent =
+			"---\nname: short-parent\ndescription: Short parent guide\n---\n\n# Short parent guide\nUse `/attributed-child`.\nFinish with a checklist for this task.\n";
 		const project = await setupProject({
 			".pi/skills/short-parent/SKILL.md": shortParent,
 			".pi/skills/attributed-child/SKILL.md": attributedChild,
@@ -1154,9 +1146,7 @@ describe("reference settings problems", () => {
 			expect(notes).toEqual([]);
 			await project.emit("before_agent_start", { type: "before_agent_start", prompt: "go", systemPrompt: "" });
 			await project.emit("before_agent_start", { type: "before_agent_start", prompt: "again", systemPrompt: "" });
-			expect(notes).toEqual([
-				["pi-better-skills: " + settingsPath + ': "references.exclude" names skills that are not loaded: ghost-skill', "warning"],
-			]);
+			expect(notes).toEqual([["pi-better-skills: " + settingsPath + ': "references.exclude" names skills that are not loaded: ghost-skill', "warning"]]);
 		} finally {
 			project.cleanup();
 		}

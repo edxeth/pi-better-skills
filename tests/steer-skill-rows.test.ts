@@ -3,8 +3,14 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
-	createAgentSession, DefaultResourceLoader, initTheme, ModelRuntime, SessionManager, SettingsManager,
-	type AgentSession, type ExtensionAPI,
+	createAgentSession,
+	DefaultResourceLoader,
+	initTheme,
+	ModelRuntime,
+	SessionManager,
+	SettingsManager,
+	type AgentSession,
+	type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxProviderHandle, type TranscriptContext } from "@earendil-works/pi-ai";
 import extension, { parseSplitPrompt, splitPromptDisplay } from "../src/index";
@@ -43,7 +49,9 @@ type Harness = {
 
 function deferred() {
 	let resolve!: () => void;
-	const promise = new Promise<void>((done) => { resolve = done; });
+	const promise = new Promise<void>((done) => {
+		resolve = done;
+	});
 	return { promise, resolve };
 }
 
@@ -98,7 +106,10 @@ async function startSession(options: {
 		let deliver: Harness["deliver"] = () => undefined;
 		const testTools = (pi: ExtensionAPI) => {
 			pi.registerTool({
-				name: "hold", label: "hold", description: "Wait until the test releases it.", parameters: { type: "object", properties: {} } as never,
+				name: "hold",
+				label: "hold",
+				description: "Wait until the test releases it.",
+				parameters: { type: "object", properties: {} } as never,
 				execute: async () => {
 					holding.resolve();
 					await released.promise;
@@ -107,42 +118,90 @@ async function startSession(options: {
 			});
 			deliver = (name) => {
 				let reply: SkillApiDeliverReply | undefined;
-				pi.events.emit(SKILL_API_CHANNEL, { version: 1, operation: "deliver", names: [name], reply: (value: SkillApiDeliverReply) => { reply = value; } });
+				pi.events.emit(SKILL_API_CHANNEL, {
+					version: 1,
+					operation: "deliver",
+					names: [name],
+					reply: (value: SkillApiDeliverReply) => {
+						reply = value;
+					},
+				});
 				return reply;
 			};
 			// Registered after the extension, so these handlers run after its own.
-			if (options.onTurnStart) pi.on("turn_start", async () => { await options.onTurnStart!(session!); });
-			if (options.onTurnEnd) pi.on("turn_end", async () => { await options.onTurnEnd!(); });
+			if (options.onTurnStart)
+				pi.on("turn_start", async () => {
+					await options.onTurnStart!(session!);
+				});
+			if (options.onTurnEnd)
+				pi.on("turn_end", async () => {
+					await options.onTurnEnd!();
+				});
 			if (options.onMessageEnd) pi.on("message_end", async (event) => options.onMessageEnd!(event as never) as never);
 		};
 		const faux = fauxProvider();
 		const runtime = await ModelRuntime.create({ authPath: join(agentDir, "auth.json"), modelsPath: null, refreshOnCreate: false, allowModelNetwork: false });
 		runtime.registerNativeProvider(faux.provider);
 		const settingsManager = SettingsManager.inMemory({
-			compaction: { enabled: false }, retry: { enabled: false }, cacheWarming: "off",
-			steeringMode: options.queueMode, followUpMode: options.queueMode,
+			compaction: { enabled: false },
+			retry: { enabled: false },
+			cacheWarming: "off",
+			steeringMode: options.queueMode,
+			followUpMode: options.queueMode,
 		});
-		const loader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, noExtensions: true, noContextFiles: true, noPromptTemplates: true, noThemes: true, extensionFactories: [extension, testTools] });
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager,
+			noExtensions: true,
+			noContextFiles: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			extensionFactories: [extension, testTools],
+		});
 		await loader.reload();
-		const { session: created } = await createAgentSession({ cwd, agentDir, settingsManager, resourceLoader: loader, sessionManager: SessionManager.inMemory(cwd), modelRuntime: runtime, model: faux.getModel(), thinkingLevel: "off", tools: ["hold"] });
+		const { session: created } = await createAgentSession({
+			cwd,
+			agentDir,
+			settingsManager,
+			resourceLoader: loader,
+			sessionManager: SessionManager.inMemory(cwd),
+			modelRuntime: runtime,
+			model: faux.getModel(),
+			thinkingLevel: "off",
+			tools: ["hold"],
+		});
 		session = created;
 		const errors: unknown[] = [];
 		await created.bindExtensions({ onError: (error) => errors.push(error) });
 		return {
-			session: created, faux, requests: [], holding: holding.promise, release: released.resolve, deliver: (name) => deliver(name),
+			session: created,
+			faux,
+			requests: [],
+			holding: holding.promise,
+			release: released.resolve,
+			deliver: (name) => deliver(name),
 			cleanup: () => {
-				try { expect(errors).toEqual([]); } finally { cleanup(); }
+				try {
+					expect(errors).toEqual([]);
+				} finally {
+					cleanup();
+				}
 			},
 		};
 	} catch (error) {
-		try { cleanup(); } finally { throw error; }
+		try {
+			cleanup();
+		} finally {
+			throw error;
+		}
 	}
 }
 
 function textOf(content: unknown): string {
 	if (typeof content === "string") return content;
 	if (!Array.isArray(content)) return "";
-	return content.map((block: { type?: string; text?: string }) => (block.type === "text" ? block.text ?? "" : "")).join("");
+	return content.map((block: { type?: string; text?: string }) => (block.type === "text" ? (block.text ?? "") : "")).join("");
 }
 
 /** A user message's text after the Markdown transformers that the extensions registered, as Pi's TUI draws it. */
@@ -201,7 +260,10 @@ function hasRows(session: AgentSession): boolean {
 async function busyRun(h: Harness, replies: string[], whileBusy: () => Promise<void>): Promise<void> {
 	h.faux.setResponses([
 		() => fauxAssistantMessage([fauxToolCall("hold", {})]),
-		...replies.map((reply) => (context: TranscriptContext) => { h.requests.push(structuredClone(context)); return fauxAssistantMessage(reply); }),
+		...replies.map((reply) => (context: TranscriptContext) => {
+			h.requests.push(structuredClone(context));
+			return fauxAssistantMessage(reply);
+		}),
 	]);
 	const run = h.session.prompt("start");
 	await h.holding;
@@ -211,11 +273,15 @@ async function busyRun(h: Harness, replies: string[], whileBusy: () => Promise<v
 }
 
 describe("split prompts (pure)", () => {
-	const block = (name: string) => `<skill name="${name}" location="/skills/${name}/SKILL.md">\nReferences are relative to /skills/${name}.\n\n${name} body\n</skill>`;
+	const block = (name: string) =>
+		`<skill name="${name}" location="/skills/${name}/SKILL.md">\nReferences are relative to /skills/${name}.\n\n${name} body\n</skill>`;
 
 	it("reads every leading block and the prompt text after them", () => {
 		const split = parseSplitPrompt(`\n${block("a")}\n\n${block("b")}\n\nDo the thing.`);
-		expect(split?.skills.map((skill) => [skill.name, skill.filePath])).toEqual([["a", "/skills/a/SKILL.md"], ["b", "/skills/b/SKILL.md"]]);
+		expect(split?.skills.map((skill) => [skill.name, skill.filePath])).toEqual([
+			["a", "/skills/a/SKILL.md"],
+			["b", "/skills/b/SKILL.md"],
+		]);
 		expect(split?.skills[1]?.content).toBe("References are relative to /skills/b.\n\nb body");
 		expect(split?.prompt).toBe("Do the thing.");
 		expect(splitPromptDisplay(`\n${block("a")}\n\n${block("b")}\n\nDo the thing.`)).toBe("Do the thing.");
@@ -238,18 +304,21 @@ describe("split prompts (pure)", () => {
 	});
 });
 
-test.each(["one-at-a-time", "all"] as const)("a steer that names two skills shows one row per skill and the clean prompt, and reaches the model as one message (queue mode %s)", async (queueMode) => {
-	const h = await startSession({ queueMode });
-	try {
-		await busyRun(h, ["OK"], () => h.session.prompt(PROMPT, { streamingBehavior: "steer" }));
+test.each(["one-at-a-time", "all"] as const)(
+	"a steer that names two skills shows one row per skill and the clean prompt, and reaches the model as one message (queue mode %s)",
+	async (queueMode) => {
+		const h = await startSession({ queueMode });
+		try {
+			await busyRun(h, ["OK"], () => h.session.prompt(PROMPT, { streamingBehavior: "steer" }));
 
-		expect(shownLayout(h.session)).toEqual(["user:start", "assistant:", "toolResult", ROWS, "user:" + CLEAN, "assistant:OK"]);
-		expect(h.requests).toHaveLength(1);
-		expect(skillsOnlyInPrompt(h.requests[0]!)).toBe(true);
-	} finally {
-		h.cleanup();
-	}
-});
+			expect(shownLayout(h.session)).toEqual(["user:start", "assistant:", "toolResult", ROWS, "user:" + CLEAN, "assistant:OK"]);
+			expect(h.requests).toHaveLength(1);
+			expect(skillsOnlyInPrompt(h.requests[0]!)).toBe(true);
+		} finally {
+			h.cleanup();
+		}
+	},
+);
 
 test("the TUI draws the rows entry as one [skill] row per skill and leaves assistant text alone", async () => {
 	const h = await startSession({ queueMode: "one-at-a-time" });
@@ -259,9 +328,20 @@ test("the TUI draws the rows entry as one [skill] row per skill and leaves assis
 		const entry = h.session.sessionManager.getBranch().find((candidate) => candidate.type === "custom" && candidate.customType === "skill-rows");
 		const renderer = h.session.extensionRunner.getEntryRenderer("skill-rows");
 		initTheme(undefined, false);
-		const drawn = renderer?.(entry as never, { expanded: false }, undefined as never)?.render(100).join("\n") ?? "";
+		const drawn =
+			renderer?.(entry as never, { expanded: false }, undefined as never)
+				?.render(100)
+				.join("\n") ?? "";
 		expect(inOrder(drawn, "[skill]", "alpha-skill", "[skill]", "beta-skill")).toBe(true);
-		const split = textOf((h.session.sessionManager.getBranch().find((candidate) => candidate.type === "message" && candidate.message.role === "user" && textOf(candidate.message.content).includes(ALPHA)) as { message: { content: unknown } }).message.content);
+		const split = textOf(
+			(
+				h.session.sessionManager
+					.getBranch()
+					.find((candidate) => candidate.type === "message" && candidate.message.role === "user" && textOf(candidate.message.content).includes(ALPHA)) as {
+					message: { content: unknown };
+				}
+			).message.content,
+		);
 		const asAssistant = h.session.extensionRunner
 			.getMarkdownTransformers()
 			.reduce((markdown, transform) => transform(markdown, { messageType: "assistant", isStreaming: false, availableWidth: 80 }), split);
@@ -297,7 +377,12 @@ test("a steer that Pi delivers before the turn's first response shows its rows t
 		},
 	});
 	try {
-		h.faux.setResponses([(context) => { h.requests.push(structuredClone(context)); return fauxAssistantMessage("OK"); }]);
+		h.faux.setResponses([
+			(context) => {
+				h.requests.push(structuredClone(context));
+				return fauxAssistantMessage("OK");
+			},
+		]);
 		await h.session.prompt("start");
 
 		expect(shownLayout(h.session)).toEqual(["user:start", ROWS, "user:" + CLEAN, "assistant:OK"]);
@@ -316,7 +401,14 @@ test("with an earlier plain steer queued in one-at-a-time mode, the rows come wi
 		});
 
 		expect(shownLayout(h.session)).toEqual([
-			"user:start", "assistant:", "toolResult", "user:earlier plain steer", "assistant:A", ROWS, "user:" + CLEAN, "assistant:B",
+			"user:start",
+			"assistant:",
+			"toolResult",
+			"user:earlier plain steer",
+			"assistant:A",
+			ROWS,
+			"user:" + CLEAN,
+			"assistant:B",
 		]);
 		expect(JSON.stringify(h.requests[0]!.messages)).not.toContain(ALPHA);
 		expect(skillsOnlyInPrompt(h.requests[1]!)).toBe(true);
@@ -393,7 +485,10 @@ test("a steer taken back out of the queue while a later turn_end handler runs le
 	try {
 		h.faux.setResponses([
 			() => fauxAssistantMessage([fauxToolCall("hold", {})]),
-			(context) => { h.requests.push(structuredClone(context)); return fauxAssistantMessage("DONE"); },
+			(context) => {
+				h.requests.push(structuredClone(context));
+				return fauxAssistantMessage("DONE");
+			},
 		]);
 		const run = h.session.prompt("start");
 		await h.holding;
@@ -438,7 +533,15 @@ test("two identical steers in one-at-a-time mode each show their own rows", asyn
 		});
 
 		expect(shownLayout(h.session)).toEqual([
-			"user:start", "assistant:", "toolResult", ROWS, "user:" + CLEAN, "assistant:A", ROWS, "user:" + CLEAN, "assistant:B",
+			"user:start",
+			"assistant:",
+			"toolResult",
+			ROWS,
+			"user:" + CLEAN,
+			"assistant:A",
+			ROWS,
+			"user:" + CLEAN,
+			"assistant:B",
 		]);
 		for (const request of h.requests) expect(inOrder(userTexts(request).at(-1) ?? "", ALPHA, BETA, CLEAN)).toBe(true);
 	} finally {
@@ -446,23 +549,26 @@ test("two identical steers in one-at-a-time mode each show their own rows", asyn
 	}
 });
 
-test.each(["alpha", "beta"] as const)("a steer whose %s skill shows its own closing </skill> line keeps Pi's display, and the model gets every skill intact", async (holder) => {
-	const h = await startSession({ queueMode: "one-at-a-time", extraBody: { [holder]: CLOSING_TAG_EXAMPLE } });
-	try {
-		await busyRun(h, ["OK"], () => h.session.prompt(PROMPT, { streamingBehavior: "steer" }));
+test.each(["alpha", "beta"] as const)(
+	"a steer whose %s skill shows its own closing </skill> line keeps Pi's display, and the model gets every skill intact",
+	async (holder) => {
+		const h = await startSession({ queueMode: "one-at-a-time", extraBody: { [holder]: CLOSING_TAG_EXAMPLE } });
+		try {
+			await busyRun(h, ["OK"], () => h.session.prompt(PROMPT, { streamingBehavior: "steer" }));
 
-		// Not split: Pi draws the first block itself, and no rows entry exists.
-		expect(hasRows(h.session)).toBe(false);
-		const stored = h.session.sessionManager.getBranch().flatMap((entry) =>
-			entry.type === "message" && entry.message.role === "user" ? [textOf((entry.message as { content: unknown }).content)] : [],
-		);
-		expect(stored.at(-1)?.startsWith('<skill name="alpha-skill"')).toBe(true);
-		// The example stays whole inside the skill that shows it.
-		const last = userTexts(h.requests[0]!).at(-1) ?? "";
-		const [first, second] = holder === "alpha" ? [ALPHA, BETA] : [BETA, CLEAN];
-		expect(inOrder(last, first, "Demo body.", "</skill>", second)).toBe(true);
-		expect(inOrder(last, ALPHA, BETA, CLEAN)).toBe(true);
-	} finally {
-		h.cleanup();
-	}
-});
+			// Not split: Pi draws the first block itself, and no rows entry exists.
+			expect(hasRows(h.session)).toBe(false);
+			const stored = h.session.sessionManager
+				.getBranch()
+				.flatMap((entry) => (entry.type === "message" && entry.message.role === "user" ? [textOf((entry.message as { content: unknown }).content)] : []));
+			expect(stored.at(-1)?.startsWith('<skill name="alpha-skill"')).toBe(true);
+			// The example stays whole inside the skill that shows it.
+			const last = userTexts(h.requests[0]!).at(-1) ?? "";
+			const [first, second] = holder === "alpha" ? [ALPHA, BETA] : [BETA, CLEAN];
+			expect(inOrder(last, first, "Demo body.", "</skill>", second)).toBe(true);
+			expect(inOrder(last, ALPHA, BETA, CLEAN)).toBe(true);
+		} finally {
+			h.cleanup();
+		}
+	},
+);

@@ -1,11 +1,4 @@
-import {
-	DefaultResourceLoader,
-	SettingsManager,
-	getAgentDir,
-	loadSkills,
-	type Skill,
-	type SlashCommandInfo,
-} from "@earendil-works/pi-coding-agent";
+import { DefaultResourceLoader, SettingsManager, getAgentDir, loadSkills, type Skill, type SlashCommandInfo } from "@earendil-works/pi-coding-agent";
 import { join } from "node:path";
 
 type SkillCommandOptions = {

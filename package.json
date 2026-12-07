@@ -1,43 +1,58 @@
 {
-  "name": "pi-better-skills",
-  "version": "1.4.1",
-  "description": "`pi-better-skills` makes Pi skills resolve their bundled files from the skill directory, not from whatever project you are working in.",
-  "main": "index.js",
-  "directories": {
-    "test": "tests"
-  },
-  "scripts": {
-    "test": "bun test",
-    "build": "bun build src/index.ts --target=node --external @earendil-works/pi-coding-agent --external @earendil-works/pi-tui --outdir=."
-  },
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/edxeth/pi-better-skills.git"
-  },
-  "keywords": [
-    "pi-package"
-  ],
-  "pi": {
-    "extensions": [
-      "./src/index.ts"
-    ]
-  },
-  "author": "",
-  "license": "ISC",
-  "type": "commonjs",
-  "bugs": {
-    "url": "https://github.com/edxeth/pi-better-skills/issues"
-  },
-  "homepage": "https://github.com/edxeth/pi-better-skills#readme",
-  "dependencies": {
-    "picomatch": "^4.0.4"
-  },
-  "devDependencies": {
-    "@earendil-works/pi-coding-agent": ">=1.7.0",
-    "@earendil-works/pi-tui": ">=1.7.0"
-  },
-  "peerDependencies": {
-    "@earendil-works/pi-coding-agent": ">=1.7.0",
-    "@earendil-works/pi-tui": ">=1.7.0"
-  }
+	"name": "pi-better-skills",
+	"version": "1.4.1",
+	"description": "`pi-better-skills` makes Pi skills resolve their bundled files from the skill directory, not from whatever project you are working in.",
+	"keywords": [
+		"pi-package"
+	],
+	"homepage": "https://github.com/edxeth/pi-better-skills#readme",
+	"bugs": {
+		"url": "https://github.com/edxeth/pi-better-skills/issues"
+	},
+	"license": "ISC",
+	"author": "",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/edxeth/pi-better-skills.git"
+	},
+	"directories": {
+		"test": "tests"
+	},
+	"type": "commonjs",
+	"main": "index.js",
+	"scripts": {
+		"test": "bun test",
+		"build": "bun build src/index.ts --target=node --external @earendil-works/pi-coding-agent --external @earendil-works/pi-tui --outdir=.",
+		"typecheck": "tsrs -p .",
+		"lint": "oxlint --deny-warnings",
+		"format": "oxfmt",
+		"format:check": "oxfmt --check",
+		"fallow": "fallow",
+		"landmines": "landmine scan",
+		"check": "bun run typecheck && bun run lint && bun run format:check && bun run fallow && bun test"
+	},
+	"dependencies": {
+		"picomatch": "^4.0.4"
+	},
+	"devDependencies": {
+		"@earendil-works/pi-ai": ">=1.7.0",
+		"@earendil-works/pi-coding-agent": ">=1.7.0",
+		"@earendil-works/pi-tui": ">=1.7.0",
+		"@types/bun": "^1.4.5",
+		"@types/picomatch": "^4.0.3",
+		"fallow": "^3.54.0",
+		"landmines": "^0.2.2",
+		"oxfmt": "^0.81.0",
+		"oxlint": "^1.96.0",
+		"tsrs": "^7.1.0-rc.1"
+	},
+	"peerDependencies": {
+		"@earendil-works/pi-coding-agent": ">=1.7.0",
+		"@earendil-works/pi-tui": ">=1.7.0"
+	},
+	"pi": {
+		"extensions": [
+			"./src/index.ts"
+		]
+	}
 }

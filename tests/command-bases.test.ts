@@ -244,7 +244,15 @@ it("answers unknown for a cd after the command assigns HOME or CDPATH, or under 
 	const previous = process.env.CDPATH;
 	delete process.env.CDPATH;
 	try {
-		for (const prefix of ["HOME=/elsewhere; ", "export HOME=/elsewhere; ", "export HOME; ", "env HOME=/x true; ", "CDPATH=/elsewhere; ", "export CDPATH=/elsewhere && ", "unset CDPATH; "]) {
+		for (const prefix of [
+			"HOME=/elsewhere; ",
+			"export HOME=/elsewhere; ",
+			"export HOME; ",
+			"env HOME=/x true; ",
+			"CDPATH=/elsewhere; ",
+			"export CDPATH=/elsewhere && ",
+			"unset CDPATH; ",
+		]) {
 			expect([prefix, baseFor(`${prefix}cd a && cat x`, "cat x")]).toEqual([prefix, undefined]);
 		}
 		expect(baseFor("HOME=/elsewhere; cd ~ && cat x", "cat x")).toBeUndefined();
@@ -309,15 +317,15 @@ describe("plainWordSpans", () => {
 	/** The span text joined with `|`: a readable rendering of the scan. */
 	function plain(command: string): string {
 		return plainWordSpans(command)
-			.map(span => command.slice(span.start, span.end))
+			.map((span) => command.slice(span.start, span.end))
 			.join("|");
 	}
 
 	/** The text of eligible words only: what the rewriter may touch. */
 	function eligibleWords(command: string): string[] {
 		return plainWordSpans(command)
-			.filter(span => span.eligible)
-			.map(span => command.slice(span.start, span.end));
+			.filter((span) => span.eligible)
+			.map((span) => command.slice(span.start, span.end));
 	}
 
 	it("collects plain words and drops operators", () => {
@@ -364,7 +372,7 @@ describe("plainWordSpans", () => {
 		expect(eligibleWords("(cat a/b); c/d")).toEqual(["cat", "a/b", "c/d"]);
 		expect(eligibleWords('echo "$(cat a/b)"')).toEqual(["echo"]);
 		expect(eligibleWords("printf '%s' ''$(printf '%s' x/y)")).toEqual(["printf"]);
-		expect(eligibleWords("printf \"%s\" \"$(printf '%s' '\"')\"; c/d")).toEqual(["printf", "c/d"]);
+		expect(eligibleWords('printf "%s" "$(printf \'%s\' \'"\')"; c/d')).toEqual(["printf", "c/d"]);
 	});
 
 	it("treats a backslash-newline as zero width and preserves boundaries", () => {
@@ -589,7 +597,7 @@ describe("isRewritableToken", () => {
 			"cat <(ls a/b) | xargs rm",
 			"(cat a/b; rm x)",
 			"if true; then cat a/b; else rm x; fi",
-			"echo \"$(rm x)\"; cat a/b",
+			'echo "$(rm x)"; cat a/b',
 			"awk '{print > FILENAME}' a/b",
 			"awk -f prog a/b",
 			"for f in a/b; do cat $f; done",
@@ -600,7 +608,7 @@ describe("isRewritableToken", () => {
 			"cp x $(ls a/b)",
 			"sort -o $F x; cat a/b",
 			"uniq x `ls a/b`",
-			"sed -n \"w $F\" a/b",
+			'sed -n "w $F" a/b',
 			"diff --output=$(ls c/d) a/b x",
 			"bash a/b --wipe $(ls c/d)",
 			"./run.sh $(cat a/b)",
@@ -637,7 +645,10 @@ describe("isRewritableToken", () => {
 	});
 
 	it("marks script words that must themselves be rewritten", () => {
-		const scripts = (command: string) => plainWordSpans(command).filter((span) => span.script).map((span) => command.slice(span.start, span.end));
+		const scripts = (command: string) =>
+			plainWordSpans(command)
+				.filter((span) => span.script)
+				.map((span) => command.slice(span.start, span.end));
 		expect(scripts("a/b x | head")).toEqual(["a/b"]);
 		expect(scripts("python3 tool.py; bash c/d.sh")).toEqual(["tool.py", "c/d.sh"]);
 		expect(scripts("source a/b c/d")).toEqual(["a/b"]);

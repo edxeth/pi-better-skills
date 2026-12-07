@@ -2,10 +2,15 @@ import { describe, expect, it } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type AgentSession } from "@earendil-works/pi-coding-agent";
 import {
-	createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type AgentSession,
-} from "@earendil-works/pi-coding-agent";
-import { fauxAssistantMessage, fauxProvider, fauxToolCall, getCurrentSystemPrompt, type FauxProviderHandle, type TranscriptContext } from "@earendil-works/pi-ai";
+	fauxAssistantMessage,
+	fauxProvider,
+	fauxToolCall,
+	getCurrentSystemPrompt,
+	type FauxProviderHandle,
+	type TranscriptContext,
+} from "@earendil-works/pi-ai";
 import registerExtension, { type ExtensionAPI } from "../src/index";
 import { piDocsSkillFilePath } from "../src/pi-docs";
 
@@ -46,7 +51,7 @@ interface Fixture {
 	cleanup: () => void;
 }
 
-async function fixture(options?: { extensionFactories?: typeof registerExtension[]; piDocsEnabled?: boolean }): Promise<Fixture> {
+async function fixture(options?: { extensionFactories?: (typeof registerExtension)[]; piDocsEnabled?: boolean }): Promise<Fixture> {
 	const root = mkdtempSync(join(tmpdir(), "agent-skills-"));
 	const agentDir = join(root, "agent");
 	const cwd = join(root, "workspace");
@@ -80,23 +85,46 @@ async function fixture(options?: { extensionFactories?: typeof registerExtension
 		runtime.registerNativeProvider(faux.provider);
 		const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false }, cacheWarming: "off" });
 		const loader = new DefaultResourceLoader({
-			cwd, agentDir, settingsManager, noExtensions: true, noContextFiles: true, noPromptTemplates: true, noThemes: true,
-			skillsOverride: result => ({ ...result, skills: result.skills.filter(skill => skill.filePath.startsWith(agentDir + "/")) }),
+			cwd,
+			agentDir,
+			settingsManager,
+			noExtensions: true,
+			noContextFiles: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			skillsOverride: (result) => ({ ...result, skills: result.skills.filter((skill) => skill.filePath.startsWith(agentDir + "/")) }),
 			extensionFactories: options?.extensionFactories ?? [registerExtension],
 		});
 		await loader.reload();
 		const manager = SessionManager.inMemory(cwd);
-		const { session: activeSession } = await createAgentSession({ cwd, agentDir, settingsManager, resourceLoader: loader, sessionManager: manager, modelRuntime: runtime, model: faux.getModel(), thinkingLevel: "off", tools: ["read", "bash"] });
+		const { session: activeSession } = await createAgentSession({
+			cwd,
+			agentDir,
+			settingsManager,
+			resourceLoader: loader,
+			sessionManager: manager,
+			modelRuntime: runtime,
+			model: faux.getModel(),
+			thinkingLevel: "off",
+			tools: ["read", "bash"],
+		});
 		session = activeSession;
 		const errors: unknown[] = [];
-		await activeSession.bindExtensions({ onError: error => errors.push(error) });
+		await activeSession.bindExtensions({ onError: (error) => errors.push(error) });
 		const requests: TranscriptContext[] = [];
 		const record = (context: TranscriptContext) => {
 			requests.push(structuredClone(context));
 			return fauxAssistantMessage("OK");
 		};
 		return {
-			session: activeSession, faux, manager, requests, agentDir, cwd, skillDir, skillPath,
+			session: activeSession,
+			faux,
+			manager,
+			requests,
+			agentDir,
+			cwd,
+			skillDir,
+			skillPath,
 			cleanup() {
 				try {
 					expect(readFileSync(skillPath, "utf8")).toBe(original);
@@ -107,7 +135,11 @@ async function fixture(options?: { extensionFactories?: typeof registerExtension
 			},
 		};
 	} catch (error) {
-		try { cleanup(); } finally { throw error; }
+		try {
+			cleanup();
+		} finally {
+			throw error;
+		}
 	}
 }
 
@@ -146,7 +178,7 @@ it("delivers general skill guidance in the system prompt of every request across
 		await driveLifecycle(built);
 
 		expect(built.requests).toHaveLength(4);
-		const prompts = built.requests.map(request => getCurrentSystemPrompt(request.messages));
+		const prompts = built.requests.map((request) => getCurrentSystemPrompt(request.messages));
 		for (const prompt of prompts) {
 			// Exactly once per request, carrying the workspace-first path policy.
 			expect(countOccurrences(prompt, AGENT_SKILLS_TAG)).toBe(1);
@@ -259,7 +291,10 @@ it("pi-level head still ships a forced whole prompt verbatim; wire-level re-asse
 function textOf(message: { content: unknown }): string {
 	if (typeof message.content === "string") return message.content;
 	if (!Array.isArray(message.content)) return "";
-	return message.content.filter(block => block.type === "text").map(block => block.text).join("\n");
+	return message.content
+		.filter((block) => block.type === "text")
+		.map((block) => block.text)
+		.join("\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -271,7 +306,8 @@ import { AGENT_SKILLS_SECTION, reassertAgentSkillsSection, registerAgentSkillsPa
 
 describe("reassertAgentSkillsSection (payload stage)", () => {
 	it("appends the section to a pi-derived forced prompt that lost it", () => {
-		const forced = "<rules>\n- Be concise\n</rules>\n\n<skills>\n<available_skills>\n</available_skills>\n</skills>\n\n<task_policy_probe>suffix</task_policy_probe>";
+		const forced =
+			"<rules>\n- Be concise\n</rules>\n\n<skills>\n<available_skills>\n</available_skills>\n</skills>\n\n<task_policy_probe>suffix</task_policy_probe>";
 		expect(reassertAgentSkillsSection(forced)).toBe(`${forced}\n\n${AGENT_SKILLS_SECTION}`);
 	});
 
