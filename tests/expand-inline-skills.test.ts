@@ -43,7 +43,6 @@ describe("extractInlineSkillDisplays leading skill", () => {
 
 describe("extractInlineSkillDisplays visible prompt cleanup", () => {
 	it("strips the leading declaration when the extension owns a multi-skill prompt", () => {
-		const extract = harness(["torpathy", "ask-matt"]);
 		const result = extractInlineSkillDisplays(
 			"/skill:torpathy what's the best architecture? /skill:ask-matt",
 			(name) => (["torpathy", "ask-matt"].includes(name) ? ref(name) : undefined),
@@ -57,7 +56,6 @@ describe("extractInlineSkillDisplays visible prompt cleanup", () => {
 	});
 
 	it("strips a leading declaration entirely, like pi core's own expansion", () => {
-		const extract = harness(["skill-creator"]);
 		const result = extractInlineSkillDisplays(
 			"/skill:skill-creator create me a skill for agentsmd",
 			(name) => (name === "skill-creator" ? ref(name) : undefined),
@@ -71,7 +69,6 @@ describe("extractInlineSkillDisplays visible prompt cleanup", () => {
 	});
 
 	it("strips a leading declaration preceded only by whitespace", () => {
-		const extract = harness(["a", "b"]);
 		const result = extractInlineSkillDisplays(
 			"  /skill:a hi /skill:b",
 			(name) => (name === "a" || name === "b" ? ref(name) : undefined),
@@ -84,7 +81,6 @@ describe("extractInlineSkillDisplays visible prompt cleanup", () => {
 	});
 
 	it("leaves only the skill blocks when a bare leading invocation has no arguments", () => {
-		const extract = harness(["composite"]);
 		const result = extractInlineSkillDisplays(
 			"/skill:composite",
 			(name) => (name === "composite" ? ref(name) : undefined),
@@ -98,7 +94,6 @@ describe("extractInlineSkillDisplays visible prompt cleanup", () => {
 	});
 
 	it("keeps the bare name when stripping would expose a leading slash command", () => {
-		const extract = harness(["composite", "b"]);
 		const result = extractInlineSkillDisplays(
 			"/skill:composite /tmp/foo /skill:b",
 			(name) => (["composite", "b"].includes(name) ? ref(name) : undefined),
@@ -423,7 +418,6 @@ describe("isOrdinarySingleLeadingSkillCommand (deferral grammar mirrors core)", 
 	});
 
 	it("extension-owned whitespace-prefixed commands strip the declaration", () => {
-		const extract = harness(["a"]);
 		const result = extractInlineSkillDisplays(
 			"  /skill:a hello",
 			(name) => (name === "a" ? ref(name) : undefined),

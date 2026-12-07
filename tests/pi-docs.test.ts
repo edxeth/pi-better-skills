@@ -1,4 +1,4 @@
-import { createEventBus } from "@earendil-works/pi-coding-agent";
+import { createEventBus, createSyntheticSourceInfo, type SlashCommandInfo, type SlashCommandSource } from "@earendil-works/pi-coding-agent";
 import { describe, it, expect } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -262,7 +262,20 @@ describe("piDocsFeatureEnabled", () => {
 // returns the discover callback the extension's resources_discover handler uses.
 // ---------------------------------------------------------------------------
 
-type FakeCommand = { name: string; source: string; sourceInfo?: { path: string } };
+/** The slice of a pi.getCommands() entry that the pi-docs gate reads. */
+type LoadedCommand = Pick<SlashCommandInfo, "name" | "source" | "sourceInfo">;
+
+/** A getCommands() entry as pi projects a loaded resource; the gate reads only name, source kind and sourceInfo.path. */
+function loadedCommand(name: string, source: SlashCommandSource, path: string): LoadedCommand {
+	return { name, source, sourceInfo: createSyntheticSourceInfo(path, { source: "local" }) };
+}
+
+/** An entry whose host left sourceInfo out at runtime, which the gate must reject rather than crash on. */
+function commandWithoutSourceInfo(name: string, source: SlashCommandSource): LoadedCommand {
+	const command = loadedCommand(name, source, "");
+	Reflect.deleteProperty(command, "sourceInfo");
+	return command;
+}
 
 /**
  * One extension instance's wiring, at the same seam the extension factory uses:
@@ -271,7 +284,7 @@ type FakeCommand = { name: string; source: string; sourceInfo?: { path: string }
 function registeredStripFixture(agentDir: string) {
 	const contextHandlers: Array<(...args: unknown[]) => unknown> = [];
 	const payloadHandlers: Array<(...args: unknown[]) => unknown> = [];
-	let loaded: FakeCommand[] = [];
+	let loaded: LoadedCommand[] = [];
 	const discover = registerPiDocsRequestStrip(
 		{
 			on(event: string, handler: (...args: unknown[]) => unknown) {
@@ -291,9 +304,9 @@ function registeredStripFixture(agentDir: string) {
 		/** Fire the before_provider_request handler the registration installed. */
 		strippedPayload: async (payload: unknown) => (await payloadHandlers[0]?.({ type: "before_provider_request", payload }, {})) as unknown,
 		load: () => {
-			loaded = [{ name: "skill:pi-docs", source: "skill", sourceInfo: { path: piDocsSkillFilePath(agentDir) } }];
+			loaded = [loadedCommand("skill:pi-docs", "skill", piDocsSkillFilePath(agentDir))];
 		},
-		setLoaded: (commands: FakeCommand[]) => {
+		setLoaded: (commands: LoadedCommand[]) => {
 			loaded = commands;
 		},
 	};
@@ -406,25 +419,20 @@ describe("hasLoadedPiDocsCommand (authoritative getCommands projection)", () => 
 		const { hasLoadedPiDocsCommand } = await import("../src/pi-docs");
 		const agentDir = "/tmp/pi-docs-cmd-agent";
 		const ourPath = piDocsSkillFilePath(agentDir);
-		const loadedAtOurPath = [{ name: "skill:pi-docs", source: "skill", sourceInfo: { path: ourPath } }];
+		const loadedAtOurPath = [loadedCommand("skill:pi-docs", "skill", ourPath)];
 		expect(hasLoadedPiDocsCommand(loadedAtOurPath, agentDir)).toBe(true);
 
 		// Name-only or path-only matches are not enough; a user's own pi-docs
 		// winning the first-wins collision stands us down.
-		expect(
-			hasLoadedPiDocsCommand([{ name: "skill:pi-docs", source: "skill", sourceInfo: { path: "/home/x/.pi/agent/skills/pi-docs/SKILL.md" } }], agentDir),
-		).toBe(false);
-		expect(hasLoadedPiDocsCommand([{ name: "skill:other", source: "skill", sourceInfo: { path: ourPath } }], agentDir)).toBe(false);
-		expect(hasLoadedPiDocsCommand([{ name: "skill:pi-docs", source: "extension", sourceInfo: { path: ourPath } }], agentDir)).toBe(false);
-		expect(hasLoadedPiDocsCommand([{ name: "skill:pi-docs", source: "skill" }], agentDir)).toBe(false);
+		expect(hasLoadedPiDocsCommand([loadedCommand("skill:pi-docs", "skill", "/home/x/.pi/agent/skills/pi-docs/SKILL.md")], agentDir)).toBe(false);
+		expect(hasLoadedPiDocsCommand([loadedCommand("skill:other", "skill", ourPath)], agentDir)).toBe(false);
+		expect(hasLoadedPiDocsCommand([loadedCommand("skill:pi-docs", "extension", ourPath)], agentDir)).toBe(false);
+		expect(hasLoadedPiDocsCommand([commandWithoutSourceInfo("skill:pi-docs", "skill")], agentDir)).toBe(false);
 
 		// Equivalent paths resolve to the same SKILL.md (relative agentDir spellings).
-		expect(
-			hasLoadedPiDocsCommand(
-				[{ name: "skill:pi-docs", source: "skill", sourceInfo: { path: `${agentDir}/cache/../cache/pi-better-skills/pi-docs/SKILL.md` } }],
-				agentDir,
-			),
-		).toBe(true);
+		expect(hasLoadedPiDocsCommand([loadedCommand("skill:pi-docs", "skill", `${agentDir}/cache/../cache/pi-better-skills/pi-docs/SKILL.md`)], agentDir)).toBe(
+			true,
+		);
 	});
 });
 
@@ -452,7 +460,7 @@ describe("stripPiDocsFromRequestMessages", () => {
 		expect(stripped).toBeDefined();
 		expect(stripped).toHaveLength(2);
 		// Non-system messages pass through unchanged.
-		expect(stripped![1]).toEqual(request[1]);
+		expect<unknown>(stripped![1]).toEqual(request[1]);
 		const head = stripped![0] as { sections: Record<string, string>; toolsAdded: unknown[]; toolsRemoved: unknown[]; timestamp: number };
 		expect(head.sections).toEqual({ preamble: "You are pi.", cwd: "/tmp" });
 		expect(head.toolsAdded).toEqual([toolDeclaration()]);
@@ -520,7 +528,7 @@ describe("applyPiDocsRequestStrip (per-request gate)", () => {
 		const { applyPiDocsRequestStrip } = await import("../src/pi-docs");
 		const request = [sectionedDocsMessage(REAL_BLOCK), { role: "user", content: "hi", timestamp: 2 }];
 		const agentDir = "/tmp/pi-docs-req-strip-agent";
-		const loadedAtOurPath = [{ name: "skill:pi-docs", source: "skill", sourceInfo: { path: piDocsSkillFilePath(agentDir) } }];
+		const loadedAtOurPath = [loadedCommand("skill:pi-docs", "skill", piDocsSkillFilePath(agentDir))];
 		const savedOptOut = process.env.PI_BETTER_SKILLS_NO_PI_DOCS;
 		try {
 			// No captured block: stand down even with the skill "loaded".
@@ -532,12 +540,7 @@ describe("applyPiDocsRequestStrip (per-request gate)", () => {
 			// Loaded-set missing or collided: stand down.
 			expect(applyPiDocsRequestStrip(request as never, REAL_BLOCK, [], agentDir)).toBeUndefined();
 			expect(
-				applyPiDocsRequestStrip(
-					request as never,
-					REAL_BLOCK,
-					[{ name: "skill:pi-docs", source: "skill", sourceInfo: { path: "/home/x/.pi/agent/skills/pi-docs/SKILL.md" } }],
-					agentDir,
-				),
+				applyPiDocsRequestStrip(request as never, REAL_BLOCK, [loadedCommand("skill:pi-docs", "skill", "/home/x/.pi/agent/skills/pi-docs/SKILL.md")], agentDir),
 			).toBeUndefined();
 
 			// Env opt-out beats everything.
@@ -570,7 +573,7 @@ describe("registerPiDocsRequestStrip", () => {
 
 			// The projection is consulted per request, so a mid-session collision
 			// (user's pi-docs wins) flips the handler back to stock without re-registration.
-			fixture.setLoaded([{ name: "skill:pi-docs", source: "skill", sourceInfo: { path: "/home/x/.pi/agent/skills/pi-docs/SKILL.md" } }]);
+			fixture.setLoaded([loadedCommand("skill:pi-docs", "skill", "/home/x/.pi/agent/skills/pi-docs/SKILL.md")]);
 			expect(await fixture.strippedRequest(request)).toBeUndefined();
 		} finally {
 			cleanup();
@@ -660,7 +663,7 @@ describe("pi-docs extension wiring (src/index.ts)", () => {
 		const { tmpdir } = await import("node:os");
 		const { join } = await import("node:path");
 		const handlers = new Map<string, Array<(...args: unknown[]) => unknown>>();
-		let loaded: Array<{ name: string; source: string; sourceInfo: { path: string } }> = [];
+		let loaded: LoadedCommand[] = [];
 		const extension = {
 			events: createEventBus(),
 			on(event: string, handler: (...args: unknown[]) => unknown) {
@@ -693,7 +696,7 @@ describe("pi-docs extension wiring (src/index.ts)", () => {
 			const registration = await discoverHandler?.({}, context);
 			expect(registration).toEqual({ skillPaths: [piDocsSkillDirPath(agentDir)] });
 
-			loaded = [{ name: "skill:pi-docs", source: "skill", sourceInfo: { path: piDocsSkillFilePath(agentDir) } }];
+			loaded = [loadedCommand("skill:pi-docs", "skill", piDocsSkillFilePath(agentDir))];
 			const stripHandler = handlers.get("context_with_system")![0];
 			const request = [
 				{ role: "system", content: "", sections: { docs: `<docs>\n${REAL_BLOCK}\n</docs>`, cwd: "/tmp" }, timestamp: 1 },
@@ -726,8 +729,8 @@ describe("pi-docs extension wiring (src/index.ts)", () => {
 
 const FORCED_SUFFIX = "\n\n<task_policy_probe>forcing-extension policy suffix</task_policy_probe>";
 
-function loadedPiDocsCommands(agentDir: string): FakeCommand[] {
-	return [{ name: "skill:pi-docs", source: "skill", sourceInfo: { path: piDocsSkillFilePath(agentDir) } }];
+function loadedPiDocsCommands(agentDir: string): LoadedCommand[] {
+	return [loadedCommand("skill:pi-docs", "skill", piDocsSkillFilePath(agentDir))];
 }
 
 describe("payloadSystemSlots (bounded pi-ai carrier map)", () => {

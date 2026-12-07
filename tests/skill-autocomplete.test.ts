@@ -9,6 +9,7 @@ import {
 	type TUI,
 } from "@earendil-works/pi-tui";
 import { setupSkillAutocomplete, type SkillAutocompleteSkill } from "../src/skill-autocomplete";
+import { visibleTerminalText } from "./support/terminal-text";
 
 /**
  * `setupSkillAutocomplete` installs two things on `ctx.ui`:
@@ -303,7 +304,6 @@ describe("skill autocomplete applyCompletion token bounds", () => {
 describe("skill ghost editor render", () => {
 	const APC_BLOCK = "\x1b_pi:fc\x07 \x1b_pi:/fc\x07";
 	const LEGACY_BLOCK = "\x1b[7m \x1b[0m";
-	const strip = (text: string) => text.replace(/\x1b(?:\[[0-9;]*m|_pi:[^\x07]*\x07)/g, "");
 
 	/** The extension's real editor, typed into "use /smoke-u" with one matching skill (ghost "nique"). */
 	function typedEditor(text = "use /smoke-u"): CustomEditor {
@@ -351,7 +351,7 @@ describe("skill ghost editor render", () => {
 		const editor = typedEditor();
 		const line = cursorLine(editor.render(80));
 
-		expect(strip(line)).toContain("use /smoke-unique");
+		expect(visibleTerminalText(line)).toContain("use /smoke-unique");
 		// The first ghost character takes over the cursor cell in the format the host drew.
 		expect(line).toContain("\x1b_pi:fc\x07n\x1b_pi:/fc\x07");
 		expect(line).not.toContain("\x1b[7m");
@@ -367,7 +367,7 @@ describe("skill ghost editor render", () => {
 
 		// The host drew the legacy cell, so the editor must find it and answer in the same format.
 		expect(line).toContain("\x1b[7mn\x1b[0m");
-		expect(strip(line)).toContain("use /smoke-unique");
+		expect(visibleTerminalText(line)).toContain("use /smoke-unique");
 		expect(line).not.toContain("_pi:fc");
 	});
 
@@ -380,7 +380,7 @@ describe("skill ghost editor render", () => {
 
 		expect(cursorLine(host)).toContain(unknown);
 		expect(rendered).toEqual(host);
-		expect(strip(cursorLine(rendered))).not.toContain("use /smoke-unique");
+		expect(visibleTerminalText(cursorLine(rendered))).not.toContain("use /smoke-unique");
 	});
 
 	// pi 1.6.0: render output is read-only; built-in components return the same cached array while unchanged.
@@ -398,7 +398,7 @@ describe("skill ghost editor render", () => {
 		const first = withHostRender(cache, () => editor.render(80));
 		const second = withHostRender(cache, () => editor.render(80));
 
-		expect(strip(cursorLine(first))).toContain("use /smoke-unique");
+		expect(visibleTerminalText(cursorLine(first))).toContain("use /smoke-unique");
 		expect(cached).toEqual(snapshot);
 		expect(second).toEqual(first);
 	});

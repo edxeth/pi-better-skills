@@ -34,34 +34,55 @@ function* sequences(length: number): Generator<Op[]> {
 	for (const prefix of sequences(length - 1)) for (const op of OPS) yield [...prefix, op];
 }
 
+type Residency = ReturnType<typeof createSkillResidency>;
+/** The independent model: the names each tool result holds. */
+type Model = Map<string, Set<string>>;
+
+function modelHeld(model: Model): Set<string> {
+	return new Set([...model.values()].flatMap((names) => [...names]));
+}
+
+/** Store one result's names in the residency the way delivery does, and in the model. */
+function store(residency: Residency, model: Model, op: Extract<Op, { kind: "store" }>): void {
+	// As delivery does: reserve each name, then store the names it got for this result.
+	const claimed = new Set(op.names.filter((name) => residency.reserve(name)));
+	if (claimed.size > 0) residency.persistReservations(op.id, claimed);
+	const held = modelHeld(model);
+	const gained = op.names.filter((name) => !held.has(name));
+	if (gained.length > 0) model.set(op.id, new Set([...(model.get(op.id) ?? []), ...gained]));
+}
+
+/** Apply one op to the residency and to the model. */
+function apply(residency: Residency, model: Model, op: Op): void {
+	if (op.kind === "store") {
+		store(residency, model, op);
+	} else if (op.kind === "release") {
+		residency.releaseToolCall(op.id);
+		model.delete(op.id);
+	} else {
+		residency.releaseAll();
+		model.clear();
+	}
+}
+
+/** The first name the residency and the model disagree on, or undefined. */
+function disagreement(residency: Residency, model: Model): string | undefined {
+	const held = modelHeld(model);
+	return NAMES.find((name) => residency.hasKnown(name) !== held.has(name));
+}
+
 describe("tool-result reservations", () => {
 	it("hold every name a result reserved, across repeated stores, until that result is released", () => {
 		let checked = 0;
 		for (let length = 1; length <= MAX_LENGTH; length++) {
 			for (const sequence of sequences(length)) {
 				const residency = createSkillResidency(createSkillCatalog());
-				const model = new Map<string, Set<string>>();
-				const modelHeld = () => new Set([...model.values()].flatMap((names) => [...names]));
+				const model: Model = new Map();
 				for (const [step, op] of sequence.entries()) {
-					if (op.kind === "store") {
-						// As delivery does: reserve each name, then store the names it got for this result.
-						const claimed = new Set(op.names.filter((name) => residency.reserve(name)));
-						if (claimed.size > 0) residency.persistReservations(op.id, claimed);
-						const held = modelHeld();
-						const gained = op.names.filter((name) => !held.has(name));
-						if (gained.length > 0) model.set(op.id, new Set([...(model.get(op.id) ?? []), ...gained]));
-					} else if (op.kind === "release") {
-						residency.releaseToolCall(op.id);
-						model.delete(op.id);
-					} else {
-						residency.releaseAll();
-						model.clear();
-					}
-					const held = modelHeld();
-					for (const name of NAMES) {
-						if (residency.hasKnown(name) !== held.has(name)) {
-							throw new Error("after step " + step + " of " + JSON.stringify(sequence) + ": " + name + " reserved=" + residency.hasKnown(name));
-						}
+					apply(residency, model, op);
+					const name = disagreement(residency, model);
+					if (name !== undefined) {
+						throw new Error("after step " + step + " of " + JSON.stringify(sequence) + ": " + name + " reserved=" + residency.hasKnown(name));
 					}
 				}
 				checked++;

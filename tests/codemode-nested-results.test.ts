@@ -16,6 +16,7 @@ import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxProviderHand
 import registerExtension from "../src/index";
 import { INJECT_REFERENCES_ENV } from "../src/reference-settings";
 import { withEnv, withInjectedReferences } from "./support/env";
+import { cleanupAndRethrow } from "./support/cleanup";
 
 // Calls a codemode script makes reach the extension's tool_call and tool_result hooks
 // (pi docs/extensions.md, ctx.executeTool), but their results are program values: the
@@ -118,11 +119,7 @@ async function fixture(skills: Record<string, string> = {}, options: FixtureOpti
 			},
 		};
 	} catch (error) {
-		try {
-			cleanup();
-		} finally {
-			throw error;
-		}
+		cleanupAndRethrow(cleanup, error);
 	}
 }
 

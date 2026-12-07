@@ -6,6 +6,8 @@ import {
 	createAgentSession,
 	DefaultResourceLoader,
 	initTheme,
+	keyHint,
+	keyText,
 	ModelRuntime,
 	SessionManager,
 	SettingsManager,
@@ -15,6 +17,7 @@ import {
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxProviderHandle, type TranscriptContext } from "@earendil-works/pi-ai";
 import extension, { parseSplitPrompt, splitPromptDisplay } from "../src/index";
 import { SKILL_API_CHANNEL, type SkillApiDeliverReply } from "../src/skill-events";
+import { cleanupAndRethrow } from "./support/cleanup";
 
 /**
  * A prompt that names several skills while the agent runs (a steer, or a
@@ -190,11 +193,7 @@ async function startSession(options: {
 			},
 		};
 	} catch (error) {
-		try {
-			cleanup();
-		} finally {
-			throw error;
-		}
+		cleanupAndRethrow(cleanup, error);
 	}
 }
 
@@ -329,7 +328,7 @@ test("the TUI draws the rows entry as one [skill] row per skill and leaves assis
 		const renderer = h.session.extensionRunner.getEntryRenderer("skill-rows");
 		initTheme(undefined, false);
 		const drawn =
-			renderer?.(entry as never, { expanded: false }, undefined as never)
+			renderer?.(entry as never, { expanded: false, keyText, keyHint }, undefined as never)
 				?.render(100)
 				.join("\n") ?? "";
 		expect(inOrder(drawn, "[skill]", "alpha-skill", "[skill]", "beta-skill")).toBe(true);

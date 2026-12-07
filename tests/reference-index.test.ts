@@ -17,12 +17,12 @@ describe("directSkillReferences", () => {
 	const resolve = (name: string) => known.get(name);
 
 	it("lists each resolvable reference once, in first-mention order, in both token forms", () => {
-		const refs = directSkillReferences("parent", "Use \`/prototype\`, then \`/skill:grilling\`, then \`/prototype\` again.", resolve);
+		const refs = directSkillReferences("parent", "Use `/prototype`, then `/skill:grilling`, then `/prototype` again.", resolve);
 		expect(refs.map((skill) => skill.name)).toEqual(["prototype", "grilling"]);
 	});
 
 	it("skips the skill itself, unknown names, paths, commands and unquoted mentions", () => {
-		const text = "See \`/parent\`, \`/typo\`, \`/usr/bin/env\`, \`git status\`, and /grilling without backticks.";
+		const text = "See `/parent`, `/typo`, `/usr/bin/env`, `git status`, and /grilling without backticks.";
 		expect(directSkillReferences("parent", text, resolve)).toEqual([]);
 	});
 });

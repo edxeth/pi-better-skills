@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, createAgentSession, type AgentSession } from "@earendil-works/pi-coding-agent";
+import { cleanupAndRethrow } from "./support/cleanup";
 
 /**
  * Wire-level tests for the payload stage of the pi-docs strip and the
@@ -198,11 +199,7 @@ async function startWireSession(options: {
 		expect(errors).toEqual([]);
 		return { session, bodies, cleanup };
 	} catch (error) {
-		try {
-			cleanup();
-		} finally {
-			throw error;
-		}
+		cleanupAndRethrow(cleanup, error);
 	}
 }
 
@@ -235,7 +232,7 @@ describe("pi-docs payload strip + agent_skills re-assertion (wire level)", () =>
 			await built.session.waitForIdle();
 
 			expect(built.bodies).toHaveLength(3);
-			for (const [index, body] of built.bodies.entries()) {
+			for (const body of built.bodies) {
 				const content = leadingSystemContent(body);
 				expect(content).not.toContain(DOCS_MARKER);
 				expect(content).not.toContain("<docs>");

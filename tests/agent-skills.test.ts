@@ -2,7 +2,15 @@ import { describe, expect, it } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type AgentSession } from "@earendil-works/pi-coding-agent";
+import {
+	createAgentSession,
+	DefaultResourceLoader,
+	ModelRuntime,
+	SessionManager,
+	SettingsManager,
+	type AgentSession,
+	type ExtensionAPI,
+} from "@earendil-works/pi-coding-agent";
 import {
 	fauxAssistantMessage,
 	fauxProvider,
@@ -11,8 +19,9 @@ import {
 	type FauxProviderHandle,
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
-import registerExtension, { type ExtensionAPI } from "../src/index";
+import registerExtension from "../src/index";
 import { piDocsSkillFilePath } from "../src/pi-docs";
+import { cleanupAndRethrow } from "./support/cleanup";
 
 // The general skill guidance must ride in the system prompt of EVERY model
 // request (normal prompt, tool continuation, idle-triggered turn, next user
@@ -112,10 +121,6 @@ async function fixture(options?: { extensionFactories?: (typeof registerExtensio
 		const errors: unknown[] = [];
 		await activeSession.bindExtensions({ onError: (error) => errors.push(error) });
 		const requests: TranscriptContext[] = [];
-		const record = (context: TranscriptContext) => {
-			requests.push(structuredClone(context));
-			return fauxAssistantMessage("OK");
-		};
 		return {
 			session: activeSession,
 			faux,
@@ -135,11 +140,7 @@ async function fixture(options?: { extensionFactories?: (typeof registerExtensio
 			},
 		};
 	} catch (error) {
-		try {
-			cleanup();
-		} finally {
-			throw error;
-		}
+		cleanupAndRethrow(cleanup, error);
 	}
 }
 

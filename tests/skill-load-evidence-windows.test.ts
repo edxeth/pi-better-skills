@@ -40,25 +40,43 @@ const numberings: Record<string, (line: string, index: number) => string> = {
 	"single space": (line, index) => `${index + 1} ${line}`,
 };
 
+type WindowEvidence = { head: boolean; complete: boolean };
+
+/** Every window of consecutive file lines, as inclusive [from, to] line indexes. */
+function* fileWindows(): Generator<[number, number]> {
+	for (let from = 0; from <= LAST; from++) {
+		for (let to = from; to <= LAST; to++) yield [from, to];
+	}
+}
+
+/** The independent model of the rule for the window of file lines from..to. */
+function modelEvidence(from: number, to: number): WindowEvidence {
+	const window = FILE.slice(from, to + 1);
+	const chars = window.reduce((sum, line) => sum + line.length, 0);
+	return {
+		head: (from === 0 || from === BODY_START) && window.length >= 6 && chars >= 200,
+		complete: to === LAST && from <= BODY_START,
+	};
+}
+
+/** What skillLoadEvidence reports for the window of file lines from..to, printed with `number`. */
+function reportedEvidence(from: number, to: number, number: (line: string, index: number) => string): WindowEvidence {
+	const window = FILE.slice(from, to + 1);
+	const evidence = skillLoadEvidence(doc, outputViews(window.map((line, index) => number(line, from + index)).join("\n")));
+	return { head: evidence?.head ?? false, complete: evidence?.complete ?? false };
+}
+
 describe("tier B evidence over every window of a skill file", () => {
 	it("calls a window the file's start exactly when the model does, and whole exactly when it covers the body", () => {
 		let checked = 0;
 		for (const [numbering, number] of Object.entries(numberings)) {
-			for (let from = 0; from <= LAST; from++) {
-				for (let to = from; to <= LAST; to++) {
-					const window = FILE.slice(from, to + 1);
-					const chars = window.reduce((sum, line) => sum + line.length, 0);
-					const expected = {
-						head: (from === 0 || from === BODY_START) && window.length >= 6 && chars >= 200,
-						complete: to === LAST && from <= BODY_START,
-					};
-					const evidence = skillLoadEvidence(doc, outputViews(window.map((line, index) => number(line, from + index)).join("\n")));
-					const actual = { head: evidence?.head ?? false, complete: evidence?.complete ?? false };
-					if (actual.head !== expected.head || actual.complete !== expected.complete) {
-						throw new Error(`${numbering} window ${from}..${to}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
-					}
-					checked++;
+			for (const [from, to] of fileWindows()) {
+				const expected = modelEvidence(from, to);
+				const actual = reportedEvidence(from, to, number);
+				if (actual.head !== expected.head || actual.complete !== expected.complete) {
+					throw new Error(`${numbering} window ${from}..${to}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
 				}
+				checked++;
 			}
 		}
 		expect(checked).toBe(3 * ((FILE.length * (FILE.length + 1)) / 2));

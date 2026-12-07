@@ -19,6 +19,7 @@ import extension from "../src/index";
 import { projectSkillCommands } from "./support/skill-commands";
 import { withInjectedReferences } from "./support/env";
 import { SKILL_API_CHANNEL, type SkillApiDeliverReply, type SkillApiProbeReply, type SkillApiSuggestReply } from "../src/skill-events";
+import { cleanupAndRethrow } from "./support/cleanup";
 
 const PARENT = `---\nname: parent\ndescription: parent\n---\n\nParent instructions. Read \`/skill:child\`.\n`;
 const CHILD = `---\nname: child\ndescription: child\n---\n\nChild instructions.\n`;
@@ -524,10 +525,11 @@ async function realSession(
 				execute: async () => ({ content: [{ type: "text", text: JSON.stringify(deliver()) }], details: {} }),
 			});
 			// Registered after the provider, so this handler runs after its turn_end flush.
-			if (hookEvent)
-				pi.on(hookEvent, async () => {
-					hookOutcomes.push(deliver()?.outcomes);
-				});
+			const recordOutcomes = async () => {
+				hookOutcomes.push(deliver()?.outcomes);
+			};
+			if (hookEvent === "turn_end") pi.on("turn_end", recordOutcomes);
+			if (hookEvent === "agent_end") pi.on("agent_end", recordOutcomes);
 		};
 		const faux = fauxProvider();
 		const runtime = await ModelRuntime.create({ authPath: join(agentDir, "auth.json"), modelsPath: null, refreshOnCreate: false, allowModelNetwork: false });
@@ -574,11 +576,7 @@ async function realSession(
 			},
 		};
 	} catch (error) {
-		try {
-			cleanup();
-		} finally {
-			throw error;
-		}
+		cleanupAndRethrow(cleanup, error);
 	}
 }
 

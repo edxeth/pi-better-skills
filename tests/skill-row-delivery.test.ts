@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type AgentSession } from "@earendil-works/pi-coding-agent";
 import { fauxAssistantMessage, fauxProvider, type FauxProviderHandle, type TranscriptContext } from "@earendil-works/pi-ai";
 import registerExtension from "../src/index";
+import { cleanupAndRethrow } from "./support/cleanup";
 
 // Skills remain distinct messages; later system updates must not rewrite their prefix.
 
@@ -117,11 +118,7 @@ async function fixture(injectReferences = false): Promise<Fixture> {
 			},
 		};
 	} catch (error) {
-		try {
-			cleanup();
-		} finally {
-			throw error;
-		}
+		cleanupAndRethrow(cleanup, error);
 	}
 }
 

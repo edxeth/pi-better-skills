@@ -13,6 +13,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, getCurrentSystemPrompt, type TranscriptContext } from "@earendil-works/pi-ai";
 import registerExtension from "../src/index";
+import { cleanupAndRethrow } from "./support/cleanup";
 
 // Contract (guidance split): every delivered skill body carries a dirs-only
 // <skill_context> (skill_dir + workspace_dir) and NOT the general rules; the
@@ -128,18 +129,15 @@ async function fixture(body = BODY) {
 			},
 		};
 	} catch (error) {
-		try {
-			cleanup();
-		} finally {
-			throw error;
-		}
+		cleanupAndRethrow(cleanup, error);
 	}
 }
 
-function textOf(message: { content: unknown }): string {
-	if (typeof message.content === "string") return message.content;
-	if (!Array.isArray(message.content)) return "";
-	return message.content
+function textOf(message: object): string {
+	const content = "content" in message ? message.content : undefined;
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content
 		.filter((block) => block.type === "text")
 		.map((block) => block.text)
 		.join("\n");

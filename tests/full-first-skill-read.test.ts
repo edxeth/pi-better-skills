@@ -133,23 +133,24 @@ async function setup(files: Record<string, string>, options: { sessionManager?: 
 		return { id, toolName, original: input, args, blocked: Boolean(decision?.block), reason: decision?.reason, command };
 	}
 
+	/** The tool's own result: an error for a blocked or failing call, else the real tool's output. */
+	async function execute(call: Call, options: RunOptions): Promise<{ content: Block[]; details: any; isError: boolean }> {
+		if (call.blocked || options.failWith) {
+			return { content: [{ type: "text", text: options.failWith ?? call.reason ?? "blocked" }], details: undefined, isError: true };
+		}
+		const result =
+			call.toolName === "read" || call.toolName === "bash"
+				? await (tools[call.toolName] as any).execute(call.id, call.args)
+				: await tools.bash.execute(call.id, { command: call.command! });
+		return { content: result.content, details: result.details, isError: false };
+	}
+
 	/** Execute with the real tool, run the tool_result chain, and return the final model-facing content. */
 	async function finish(call: Call, options: RunOptions = {}): Promise<{ content: Block[]; details: any; isError: boolean }> {
-		let content: Block[];
-		let details: any;
-		let isError = false;
-		if (call.blocked || options.failWith) {
-			content = [{ type: "text", text: options.failWith ?? call.reason ?? "blocked" }];
-			isError = true;
-		} else {
-			const result =
-				call.toolName === "read" || call.toolName === "bash"
-					? await (tools[call.toolName] as any).execute(call.id, call.args)
-					: await tools.bash.execute(call.id, { command: call.command! });
-			content = result.content;
-			details = result.details;
-		}
-		let current = content;
+		const executed = await execute(call, options);
+		let { details } = executed;
+		const { isError } = executed;
+		let current = executed.content;
 		for (const handler of handlers.get("tool_result") ?? []) {
 			const replaced = (await handler(
 				{ type: "tool_result", toolName: call.toolName, toolCallId: call.id, input: call.args, content: current, details, isError },
@@ -1885,7 +1886,8 @@ describe("first-read state over a real session", () => {
 		firstRead.prepareRead(read, ctx);
 
 		expect(viewer.input).toEqual({ path: skillPath, offset: 5, limit: 10 });
-		expect(read.input).toEqual({ path: skillPath });
+		// prepareRead deletes the range fields in place, so the literal type of `read.input` no longer holds.
+		expect<unknown>(read.input).toEqual({ path: skillPath });
 	});
 
 	// loadedSkill parses the file; the completion step looks the document up again a few statements later.

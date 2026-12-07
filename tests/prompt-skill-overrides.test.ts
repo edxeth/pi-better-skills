@@ -14,6 +14,7 @@ import {
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxProviderHandle, type TranscriptContext } from "@earendil-works/pi-ai";
 import extension from "../src/index";
 import { withInjectedReferences } from "./support/env";
+import { cleanupAndRethrow } from "./support/cleanup";
 
 /**
  * README "Model and thinking overrides" for skills a prompt invokes by name:
@@ -168,11 +169,7 @@ async function startSession(options: { queueMode?: "one-at-a-time" | "all"; temp
 			},
 		};
 	} catch (error) {
-		try {
-			cleanup();
-		} finally {
-			throw error;
-		}
+		cleanupAndRethrow(cleanup, error);
 	}
 }
 

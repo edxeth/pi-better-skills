@@ -103,6 +103,33 @@ function makeFakePi(cwd: string, commands: SlashCommandInfo[]) {
 			calls.push(`thinking:${level}`);
 		},
 	};
+	/** Chain the tool_result content patches; the final content, or undefined when no handler patched it. */
+	const emitToolResult = async (payload: unknown) => {
+		let current = payload as ToolResultEvent;
+		let modified = false;
+		for (const handler of handlers.get("tool_result") ?? []) {
+			const result = (await handler(current, ctx)) as { content?: TextBlock[] } | undefined;
+			if (!result?.content) continue;
+			current = { ...current, content: result.content };
+			modified = true;
+		}
+		return modified ? { content: current.content } : undefined;
+	};
+	/** Chain the message_end handlers and persist the final message. */
+	const emitMessageEnd = async (payload: unknown) => {
+		let currentMessage = (payload as { message: PersistedMessage }).message;
+		for (const handler of handlers.get("message_end") ?? []) {
+			const result = (await handler({ ...(payload as object), message: currentMessage }, ctx)) as { message?: PersistedMessage } | undefined;
+			if (result?.message) currentMessage = result.message;
+		}
+		sessionManager.appendMessage(currentMessage);
+	};
+	/** Any other event: every handler runs; the last result wins. */
+	const emitUnchained = async (event: string, payload: unknown) => {
+		let result: unknown;
+		for (const handler of handlers.get(event) ?? []) result = await handler(payload, ctx);
+		return result;
+	};
 	return {
 		pi,
 		ctx,
@@ -112,29 +139,9 @@ function makeFakePi(cwd: string, commands: SlashCommandInfo[]) {
 			for (const message of messages) sessionManager.appendMessage(message as PersistedMessage);
 		},
 		emit: async (event: string, payload: unknown) => {
-			if (event === "tool_result") {
-				let current = payload as ToolResultEvent;
-				let modified = false;
-				for (const handler of handlers.get(event) ?? []) {
-					const result = (await handler(current, ctx)) as { content?: TextBlock[] } | undefined;
-					if (!result?.content) continue;
-					current = { ...current, content: result.content };
-					modified = true;
-				}
-				return modified ? { content: current.content } : undefined;
-			}
-			if (event === "message_end") {
-				let currentMessage = (payload as { message: PersistedMessage }).message;
-				for (const handler of handlers.get(event) ?? []) {
-					const result = (await handler({ ...(payload as object), message: currentMessage }, ctx)) as { message?: PersistedMessage } | undefined;
-					if (result?.message) currentMessage = result.message;
-				}
-				sessionManager.appendMessage(currentMessage);
-				return;
-			}
-			let result: unknown;
-			for (const handler of handlers.get(event) ?? []) result = await handler(payload, ctx);
-			return result;
+			if (event === "tool_result") return emitToolResult(payload);
+			if (event === "message_end") return emitMessageEnd(payload);
+			return emitUnchained(event, payload);
 		},
 	};
 }

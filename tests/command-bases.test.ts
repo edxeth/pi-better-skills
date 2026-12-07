@@ -14,7 +14,7 @@ let dirB: string;
 let dirNested: string;
 let dirSpace: string;
 
-function baseFor(command: string, token: string): string {
+function baseFor(command: string, token: string): string | undefined {
 	const lookup = commandBaseLookup(command, root);
 	// The temp fixture path can contain the selector itself: resolve to the
 	// last occurrence, which is always the intended operand in these tests.

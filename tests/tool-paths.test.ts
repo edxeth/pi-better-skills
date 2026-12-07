@@ -117,7 +117,7 @@ describe("extractPathCandidates (notebook and bounded compatibility)", () => {
 	});
 
 	it("limits visited entries even when none produces a candidate", () => {
-		const input = Object.fromEntries(Array.from({ length: 512 }, (_, index) => [String(index), null]));
+		const input: Record<string, string | null> = Object.fromEntries(Array.from({ length: 512 }, (_, index) => [String(index), null]));
 		input.path = "src/late.ts";
 		expect(extractPathCandidates(input, "/repo")).toEqual([]);
 	});

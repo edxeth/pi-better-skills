@@ -7,6 +7,7 @@ import { DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, c
 import type { TranscriptContext } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, getCurrentSystemPrompt, getCurrentTools, type FauxProviderHandle } from "@earendil-works/pi-ai";
 import { piDocsSkillFilePath, piDocsSkillDirPath } from "../src/pi-docs";
+import { cleanupAndRethrow } from "./support/cleanup";
 
 /**
  * Real-Pi lifecycle tests for the pi-docs skill. Docs trimming must hold for
@@ -168,11 +169,7 @@ async function buildSession(extensionCode: string, prepareAgentDir?: (agentDir: 
 		harness = await startSession(agentDir, cwd, sessionDir);
 		return { ...harness, agentDir, cwd, sessionDir, cleanup };
 	} catch (error) {
-		try {
-			cleanup();
-		} finally {
-			throw error;
-		}
+		cleanupAndRethrow(cleanup, error);
 	}
 }
 
@@ -219,18 +216,21 @@ async function driveFourRequests(harness: SessionHarness): Promise<void> {
 	await session.prompt("normal two");
 }
 
+/** A faux response that records the request it answers, then replies with fixed text. */
+function recordedReply(requests: CapturedRequest[], reply: string): (context: TranscriptContext) => ReturnType<typeof fauxAssistantMessage> {
+	return (context) => {
+		requests.push({
+			systemPrompt: getCurrentSystemPrompt(context.messages),
+			messages: structuredClone(context.messages),
+		});
+		return fauxAssistantMessage(reply);
+	};
+}
+
 /** Drive exactly one normal-prompt request through a session. */
 async function singleRequest(harness: SessionHarness): Promise<void> {
 	const { session, faux, requests } = harness;
-	faux.setResponses([
-		(context) => {
-			requests.push({
-				systemPrompt: getCurrentSystemPrompt(context.messages),
-				messages: structuredClone(context.messages),
-			});
-			return fauxAssistantMessage("reply");
-		},
-	]);
+	faux.setResponses([recordedReply(requests, "reply")]);
 	await session.prompt("ping");
 	await session.waitForIdle();
 }
@@ -518,43 +518,12 @@ export default function (pi) {
 			resumed = await resumeSession(built);
 			// Idle-first after resume: the first post-resume model request is an
 			// idle-triggered turn, which fires before_agent_start since pi 1.3.0.
-			resumed.faux.setResponses([
-				(context) => {
-					resumed.requests.push({
-						systemPrompt: getCurrentSystemPrompt(context.messages),
-						messages: structuredClone(context.messages),
-					});
-					return fauxAssistantMessage("idle-first reply");
-				},
-				(context) => {
-					resumed.requests.push({
-						systemPrompt: getCurrentSystemPrompt(context.messages),
-						messages: structuredClone(context.messages),
-					});
-					return fauxAssistantMessage("post-resume reply");
-				},
-				(context) => {
-					resumed.requests.push({
-						systemPrompt: getCurrentSystemPrompt(context.messages),
-						messages: structuredClone(context.messages),
-					});
-					return fauxAssistantMessage("compaction summary");
-				},
-				(context) => {
-					resumed.requests.push({
-						systemPrompt: getCurrentSystemPrompt(context.messages),
-						messages: structuredClone(context.messages),
-					});
-					return fauxAssistantMessage("compaction summary two");
-				},
-				(context) => {
-					resumed.requests.push({
-						systemPrompt: getCurrentSystemPrompt(context.messages),
-						messages: structuredClone(context.messages),
-					});
-					return fauxAssistantMessage("post-compact reply");
-				},
-			]);
+			const resumedRequests = resumed.requests;
+			resumed.faux.setResponses(
+				["idle-first reply", "post-resume reply", "compaction summary", "compaction summary two", "post-compact reply"].map((reply) =>
+					recordedReply(resumedRequests, reply),
+				),
+			);
 			await resumed.session.sendCustomMessage({ customType: "note", content: "idle ping", display: false }, { triggerTurn: true });
 			await resumed.session.waitForIdle();
 			await resumed.session.prompt("post-resume prompt");

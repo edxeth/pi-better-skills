@@ -136,7 +136,7 @@ describe("quoted and partly quoted shell words pass through untouched", () => {
 		["quoted piece before an assignment-style token", `printf '%s' 'p'=../fixture/references/guide.md`],
 		["ANSI-C quoted literal", `printf '%s' $'it\\'s references/guide.md'`],
 		["nested double quotes inside a substitution", `printf '%s' "$(printf '%s' "say references/guide.md")"`],
-		["nested quotes inside a parameter expansion", 'unset GUARD_UNSET; printf \'%s\' "\${GUARD_UNSET:-"say references/guide.md"}"'],
+		["nested quotes inside a parameter expansion", 'unset GUARD_UNSET; printf \'%s\' "${GUARD_UNSET:-"say references/guide.md"}"'],
 		["quoted substitution in a parameter default", "unset GUARD_UNSET; printf '%s' ${GUARD_UNSET:-\"$(printf '%s' references/guide.md)\"}"],
 		["quoted parameter piece before a substitution", "printf '%s' ${GUARD_UNSET:-'prefix'}$(printf '%s' references/guide.md)"],
 		["partly quoted word containing a substitution", `printf '%s' ''$(printf '%s' references/guide.md)`],

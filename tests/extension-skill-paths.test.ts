@@ -22,6 +22,7 @@ import extension from "../src/index";
 import { SKILL_API_CHANNEL, type SkillApiDeliverReply, type SkillApiSuggestReply } from "../src/skill-events";
 import { piDocsSkillFilePath } from "../src/pi-docs";
 import { withInjectedReferences } from "./support/env";
+import { visibleTerminalText } from "./support/terminal-text";
 
 /**
  * Skills that extensions contribute through `resources_discover\`.skillPaths` reach
@@ -336,11 +337,7 @@ describe("extension skillPaths before the first turn (real pi session)", () => {
 			const editor = newest(started.editorFactories, "editor component")(tui, theme, keybindings) as CustomEditor;
 			editor.focused = true;
 			for (const char of "use /extension-p") editor.handleInput(char);
-			const visibleText = () =>
-				editor
-					.render(80)
-					.join("\n")
-					.replace(/\x1b(?:\[[0-9;]*m|_pi:[^\x07]*\x07)/g, "");
+			const visibleText = () => visibleTerminalText(editor.render(80).join("\n"));
 
 			// Rendering never reads pi: the cache is still empty, so there is no ghost yet.
 			expect(visibleText()).not.toContain("use /extension-pro");

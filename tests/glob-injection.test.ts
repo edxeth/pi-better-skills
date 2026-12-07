@@ -35,6 +35,16 @@ type FakeContext = {
 	sessionManager: SessionManager;
 };
 type Handler = (event: unknown, ctx: FakeContext) => unknown | Promise<unknown>;
+type ToolResultPatch = { content?: TextBlock[]; details?: unknown; isError?: boolean; usage?: unknown };
+
+/** One tool_result handler's patch applied to the event, as pi chains them; the same event when it patches nothing. */
+function applyToolResultPatch(current: ToolResultEvent, patch: ToolResultPatch): ToolResultEvent {
+	let next = current;
+	if (patch.content !== undefined) next = { ...next, content: patch.content };
+	if (patch.details !== undefined) next = { ...next, details: patch.details } as ToolResultEvent;
+	if (patch.isError !== undefined) next = { ...next, isError: patch.isError };
+	return next;
+}
 
 async function loadExtension() {
 	return (await import("../src/index")).default;
@@ -62,6 +72,38 @@ function makeFakePi(cwd: string, commands: SlashCommandInfo[]) {
 			sessionManager.appendCustomMessageEntry(message.customType, message.content, message.display, message.details);
 		},
 	};
+	/** Chain the tool_result handlers: each sees the previous patches; the merged patch, or undefined when none patched. */
+	const emitToolResult = async (payload: unknown) => {
+		let current = payload as ToolResultEvent;
+		let modified = false;
+		for (const handler of handlers.get("tool_result") ?? []) {
+			const result = (await handler(current, ctx)) as ToolResultPatch | undefined;
+			if (!result) continue;
+			const next = applyToolResultPatch(current, result);
+			if (next !== current) modified = true;
+			current = next;
+		}
+		return modified ? { content: current.content, details: (current as ToolResultEvent & { details?: unknown }).details, isError: current.isError } : undefined;
+	};
+	/** Chain the message_end handlers and persist the final message, as pi does. */
+	const emitMessageEnd = async (payload: unknown) => {
+		let currentMessage = (payload as { message: PersistedMessage }).message;
+		let modified = false;
+		for (const handler of handlers.get("message_end") ?? []) {
+			const result = (await handler({ ...(payload as object), message: currentMessage }, ctx)) as { message?: PersistedMessage } | undefined;
+			if (!result?.message) continue;
+			currentMessage = result.message;
+			modified = true;
+		}
+		sessionManager.appendMessage(currentMessage);
+		return modified ? { message: currentMessage } : undefined;
+	};
+	/** Any other event: every handler runs; the last result wins. */
+	const emitUnchained = async (event: string, payload: unknown) => {
+		let result: unknown;
+		for (const handler of handlers.get(event) ?? []) result = await handler(payload, ctx);
+		return result;
+	};
 	return {
 		pi,
 		ctx,
@@ -70,46 +112,9 @@ function makeFakePi(cwd: string, commands: SlashCommandInfo[]) {
 			for (const message of messages) sessionManager.appendMessage(message as PersistedMessage);
 		},
 		emit: async (event: string, payload: unknown) => {
-			if (event === "tool_result") {
-				let current = payload as ToolResultEvent;
-				let modified = false;
-				for (const handler of handlers.get(event) ?? []) {
-					const result = (await handler(current, ctx)) as { content?: TextBlock[]; details?: unknown; isError?: boolean; usage?: unknown } | undefined;
-					if (!result) continue;
-					if (result.content !== undefined) {
-						current = { ...current, content: result.content };
-						modified = true;
-					}
-					if (result.details !== undefined) {
-						current = { ...current, details: result.details } as ToolResultEvent;
-						modified = true;
-					}
-					if (result.isError !== undefined) {
-						current = { ...current, isError: result.isError };
-						modified = true;
-					}
-				}
-				return modified
-					? { content: current.content, details: (current as ToolResultEvent & { details?: unknown }).details, isError: current.isError }
-					: undefined;
-			}
-
-			if (event === "message_end") {
-				let currentMessage = (payload as { message: PersistedMessage }).message;
-				let modified = false;
-				for (const handler of handlers.get(event) ?? []) {
-					const result = (await handler({ ...(payload as object), message: currentMessage }, ctx)) as { message?: PersistedMessage } | undefined;
-					if (!result?.message) continue;
-					currentMessage = result.message;
-					modified = true;
-				}
-				sessionManager.appendMessage(currentMessage);
-				return modified ? { message: currentMessage } : undefined;
-			}
-
-			let result: unknown;
-			for (const handler of handlers.get(event) ?? []) result = await handler(payload, ctx);
-			return result;
+			if (event === "tool_result") return emitToolResult(payload);
+			if (event === "message_end") return emitMessageEnd(payload);
+			return emitUnchained(event, payload);
 		},
 	};
 }
@@ -779,9 +784,9 @@ describe("parallel final message delivery", () => {
 });
 
 describe("skill references in multi-block tool results", () => {
-	const parentBody = "---\nname: parent\ndescription: Parent guidance\n---\nParent marker. See \`/child\`.\n";
+	const parentBody = "---\nname: parent\ndescription: Parent guidance\n---\nParent marker. See `/child`.\n";
 	const childBody = "---\nname: child\ndescription: Child guidance\n---\nChild marker.\n";
-	const globbyBody = '---\nname: globby\ndescription: Glob guidance\nglobs: ["**/*.md"]\n---\nGlob marker. See \`/child\`.\n';
+	const globbyBody = '---\nname: globby\ndescription: Glob guidance\nglobs: ["**/*.md"]\n---\nGlob marker. See `/child`.\n';
 	const sharedChildProject = (options?: ProjectOptions) =>
 		setupProject(
 			{
@@ -846,7 +851,7 @@ describe("skill references in multi-block tool results", () => {
 
 	it("with the restore switch, injects no referenced body for an excluded skill", async () => {
 		await withInjectedReferences(async () => {
-			const otherBody = "---\nname: other\ndescription: Other guidance\n---\nOther marker. See \`/child\`.\n";
+			const otherBody = "---\nname: other\ndescription: Other guidance\n---\nOther marker. See `/child`.\n";
 			const project = await setupProject(
 				{
 					".pi/skills/parent/SKILL.md": parentBody,
