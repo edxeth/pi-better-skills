@@ -3,3 +3,4 @@ bun.lock
 node_modules
 
 .landmine/
+/index.js
