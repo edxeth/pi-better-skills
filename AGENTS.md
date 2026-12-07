@@ -10,7 +10,7 @@ Pi extension that makes skills resolve their bundled files from the skill direct
 
 | Command | What it does |
 | --- | --- |
-| `bunx -p typescript@5 tsc --noEmit --module NodeNext --moduleResolution NodeNext --target ES2022 --skipLibCheck src/index.ts` | Typecheck; there is no tsconfig. Run it before handoff. TypeScript 7 reports errors in existing code |
+| `bun run check` | Full check: types (tsrs), oxlint, oxfmt, fallow, tests. Run before handoff |
 | `bun run build` | Checks bundling, not types. Delete the uncommitted `index.js` it leaves in the repo root |
 
 ## Live checks with `pi -p`
