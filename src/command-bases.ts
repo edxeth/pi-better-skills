@@ -1319,112 +1319,129 @@ const GREP: OptionTable = {
 	pattern: ["-e", "-f", "--regexp", "--file"],
 };
 /** Tools whose first positional is the pattern or program unless an option gave it. */
-const PATTERN_TOOLS: Record<string, OptionTable> = {
-	grep: GREP,
-	egrep: GREP,
-	fgrep: GREP,
-	rg: {
-		flags: [
-			"-i",
-			"-v",
-			"-n",
-			"-N",
-			"-l",
-			"-c",
-			"-o",
-			"-q",
-			"-w",
-			"-x",
-			"-F",
-			"-P",
-			"-s",
-			"-S",
-			"-u",
-			"-H",
-			"-I",
-			"-U",
-			"--ignore-case",
-			"--invert-match",
-			"--line-number",
-			"--no-line-number",
-			"--files-with-matches",
-			"--count",
-			"--only-matching",
-			"--quiet",
-			"--word-regexp",
-			"--line-regexp",
-			"--fixed-strings",
-			"--case-sensitive",
-			"--smart-case",
-			"--hidden",
-			"--no-ignore",
-			"--with-filename",
-			"--no-filename",
-			"--multiline",
-			"--follow",
-			"--no-heading",
-			"--heading",
-		],
-		values: [
-			"-e",
-			"-m",
-			"-A",
-			"-B",
-			"-C",
-			"-g",
-			"-t",
-			"-T",
-			"--regexp",
-			"--max-count",
-			"--after-context",
-			"--before-context",
-			"--context",
-			"--glob",
-			"--iglob",
-			"--type",
-			"--type-not",
-		],
-		files: ["-f", "--file"],
-		pattern: ["-e", "-f", "--regexp", "--file"],
-	},
-	sed: {
-		flags: ["-n", "-E", "-r", "-s", "-u", "-z", "--quiet", "--silent", "--regexp-extended", "--separate", "--unbuffered", "--null-data", "--posix", "--debug"],
-		values: ["-e", "--expression"],
-		files: ["-f", "--file"],
-		pattern: ["-e", "-f", "--expression", "--file"],
-	},
-	jq: {
-		flags: [
-			"-r",
-			"-j",
-			"-c",
-			"-n",
-			"-e",
-			"-s",
-			"-S",
-			"-C",
-			"-M",
-			"-a",
-			"-R",
-			"--raw-output",
-			"--join-output",
-			"--compact-output",
-			"--null-input",
-			"--exit-status",
-			"--slurp",
-			"--sort-keys",
-			"--color-output",
-			"--monochrome-output",
-			"--ascii-output",
-			"--raw-input",
-			"--tab",
-		],
-		values: ["--indent"],
-		files: ["-f", "--from-file"],
-		pattern: ["-f", "--from-file"],
-		pairs: ["--arg", "--argjson"],
-	},
-};
+const PATTERN_TOOLS = new Map<string, OptionTable>(
+	Object.entries({
+		grep: GREP,
+		egrep: GREP,
+		fgrep: GREP,
+		rg: {
+			flags: [
+				"-i",
+				"-v",
+				"-n",
+				"-N",
+				"-l",
+				"-c",
+				"-o",
+				"-q",
+				"-w",
+				"-x",
+				"-F",
+				"-P",
+				"-s",
+				"-S",
+				"-u",
+				"-H",
+				"-I",
+				"-U",
+				"--ignore-case",
+				"--invert-match",
+				"--line-number",
+				"--no-line-number",
+				"--files-with-matches",
+				"--count",
+				"--only-matching",
+				"--quiet",
+				"--word-regexp",
+				"--line-regexp",
+				"--fixed-strings",
+				"--case-sensitive",
+				"--smart-case",
+				"--hidden",
+				"--no-ignore",
+				"--with-filename",
+				"--no-filename",
+				"--multiline",
+				"--follow",
+				"--no-heading",
+				"--heading",
+			],
+			values: [
+				"-e",
+				"-m",
+				"-A",
+				"-B",
+				"-C",
+				"-g",
+				"-t",
+				"-T",
+				"--regexp",
+				"--max-count",
+				"--after-context",
+				"--before-context",
+				"--context",
+				"--glob",
+				"--iglob",
+				"--type",
+				"--type-not",
+			],
+			files: ["-f", "--file"],
+			pattern: ["-e", "-f", "--regexp", "--file"],
+		},
+		sed: {
+			flags: [
+				"-n",
+				"-E",
+				"-r",
+				"-s",
+				"-u",
+				"-z",
+				"--quiet",
+				"--silent",
+				"--regexp-extended",
+				"--separate",
+				"--unbuffered",
+				"--null-data",
+				"--posix",
+				"--debug",
+			],
+			values: ["-e", "--expression"],
+			files: ["-f", "--file"],
+			pattern: ["-e", "-f", "--expression", "--file"],
+		},
+		jq: {
+			flags: [
+				"-r",
+				"-j",
+				"-c",
+				"-n",
+				"-e",
+				"-s",
+				"-S",
+				"-C",
+				"-M",
+				"-a",
+				"-R",
+				"--raw-output",
+				"--join-output",
+				"--compact-output",
+				"--null-input",
+				"--exit-status",
+				"--slurp",
+				"--sort-keys",
+				"--color-output",
+				"--monochrome-output",
+				"--ascii-output",
+				"--raw-input",
+				"--tab",
+			],
+			values: ["--indent"],
+			files: ["-f", "--from-file"],
+			pattern: ["-f", "--from-file"],
+			pairs: ["--arg", "--argjson"],
+		},
+	}),
+);
 /** cp reads every operand but the last; any option outside these flags rewrites nothing. */
 const CP: OptionTable = { flags: ["-r", "-R", "-a", "-p", "-f", "-v", "-n"] };
 /**
@@ -1437,17 +1454,19 @@ type Interpreter = { flags?: RegExp; pipefail?: boolean; words?: string[] };
 const SHELL: Interpreter = { flags: /^-[eulxn]+$/, pipefail: true };
 const PYTHON: Interpreter = { flags: /^-[uBOEsS]+$/ };
 /** `source` and `.` run their script operand like an interpreter; later arguments are data. */
-const INTERPRETERS: Record<string, Interpreter> = {
-	bash: SHELL,
-	sh: SHELL,
-	zsh: SHELL,
-	python: PYTHON,
-	python3: PYTHON,
-	node: {},
-	bun: { words: ["run"] },
-	source: {},
-	".": {},
-};
+const INTERPRETERS = new Map<string, Interpreter>(
+	Object.entries({
+		bash: SHELL,
+		sh: SHELL,
+		zsh: SHELL,
+		python: PYTHON,
+		python3: PYTHON,
+		node: {},
+		bun: { words: ["run"] },
+		source: {},
+		".": {},
+	}),
+);
 /** Builtins that only print their arguments: they create no file, so their arguments are not created paths. */
 const PRINTERS = new Set(["echo", "printf", ":", "true", "false"]);
 /** Options whose value names an output: never a position of a reader, in either form (`--output=PATH`, `-o PATH`). */
@@ -1641,10 +1660,10 @@ function filterPositions(program: string, args: readonly Arg[], created: Array<{
  * `created` receives the arguments that may name a file the command creates.
  */
 function argumentPositions(program: string, args: readonly Arg[], created: Array<{ text: string; start: number }>): Reading | undefined {
-	const tool = PATTERN_TOOLS[program];
+	const tool = PATTERN_TOOLS.get(program);
 	if (tool) return patternToolPositions(program, tool, args);
 	if (program === "cp") return copyPositions(args, created);
-	const interpreter = INTERPRETERS[program];
+	const interpreter = INTERPRETERS.get(program);
 	if (interpreter) return interpreterPositions(interpreter, args);
 	if (READERS.has(program)) return readerPositions(args);
 	if (TESTS.has(program)) return testPositions(args);
@@ -1659,16 +1678,18 @@ function argumentPositions(program: string, args: readonly Arg[], created: Array
  * positional operands (`timeout`'s duration), and `NAME=value` words.
  */
 type Wrapper = { values?: string[]; stop?: string[]; positional?: number; assignments?: boolean };
-const WRAPPERS: Record<string, Wrapper> = {
-	sudo: { values: ["-u", "-g", "-p", "-C", "-h", "-r", "-t", "-T", "-U"], stop: ["-i", "-s", "-D", "--login", "--shell", "--chdir"] },
-	env: { values: ["-u", "--unset"], stop: ["-C", "--chdir", "-S", "--split-string"], assignments: true },
-	time: {},
-	nice: { values: ["-n"] },
-	nohup: {},
-	command: { stop: ["-v", "-V"] },
-	exec: { values: ["-a"] },
-	timeout: { values: ["-s", "-k", "--signal", "--kill-after"], positional: 1 },
-};
+const WRAPPERS = new Map<string, Wrapper>(
+	Object.entries({
+		sudo: { values: ["-u", "-g", "-p", "-C", "-h", "-r", "-t", "-T", "-U"], stop: ["-i", "-s", "-D", "--login", "--shell", "--chdir"] },
+		env: { values: ["-u", "--unset"], stop: ["-C", "--chdir", "-S", "--split-string"], assignments: true },
+		time: {},
+		nice: { values: ["-n"] },
+		nohup: {},
+		command: { stop: ["-v", "-V"] },
+		exec: { values: ["-a"] },
+		timeout: { values: ["-s", "-k", "--signal", "--kill-after"], positional: 1 },
+	}),
+);
 
 /**
  * Skip a wrapper's options, assignments, and leading operands from `start`.
@@ -1718,7 +1739,7 @@ function commandWordIndex(argv: readonly Arg[]): number | "stop" | undefined {
 			k++;
 			continue;
 		}
-		const wrapper = WRAPPERS[name];
+		const wrapper = WRAPPERS.get(name);
 		if (!wrapper) return k;
 		const next = skipWrapperArgs(name, wrapper, argv, k + 1);
 		if (typeof next !== "number") return next;

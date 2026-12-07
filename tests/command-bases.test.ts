@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { commandBaseLookup, isRewritableToken, plainWordSpans } from "../src/command-bases";
+import { commandBaseLookup, isRewritableToken, plainWordSpans, withoutShellComments } from "../src/command-bases";
 
 // Pins the cd-aware base resolution the command rewriter relies on: a
 // `cd <dir>` segment changes the base for later segments only, and subshell,
@@ -665,5 +665,38 @@ describe("isRewritableToken", () => {
 		expect(isRewritableToken("test -r a/b && cat a/b", plainWordSpans("test -r a/b && cat a/b"), 8, 11)).toBe(true);
 		expect(allowed("[ a/b = c ] && cat a/b", "a/b")).toBe(true);
 		expect(isRewritableToken("[ a/b = c ] && cat a/b", plainWordSpans("[ a/b = c ] && cat a/b"), 2, 5)).toBe(false);
+	});
+});
+
+// Defect: a command word naming a built-in object property (`constructor`, `toString`, ...)
+// matched the wrapper and program tables and crashed the scan. It is an unknown program.
+describe("prototype property names as command words", () => {
+	const names = ["constructor", "toString", "valueOf", "hasOwnProperty", "__proto__", "isPrototypeOf"];
+	const templates = [
+		(name: string) => `${name} -x a/b`,
+		(name: string) => `${name} a/b`,
+		(name: string) => `cat a/b; ${name} c/d`,
+		(name: string) => `sudo ${name} a/b`,
+		(name: string) => `env ${name} a/b`,
+		(name: string) => `timeout 5 ${name} a/b # note`,
+		(name: string) => `${name} x; cd a && cat a/b`,
+	];
+
+	it("treats each such word like an unknown program of the same length in every exported function", () => {
+		for (const name of names) {
+			const unknown = "q".repeat(name.length);
+			for (const template of templates) {
+				const command = template(name);
+				const control = template(unknown);
+				const spans = plainWordSpans(command);
+				expect([command, spans]).toEqual([command, plainWordSpans(control)]);
+				expect(withoutShellComments(command)).toBe(withoutShellComments(control).replace(unknown, name));
+				const lookup = commandBaseLookup(command, root);
+				const controlLookup = commandBaseLookup(control, root);
+				for (let offset = 0; offset <= command.length; offset++) expect([command, offset, lookup(offset)]).toEqual([command, offset, controlLookup(offset)]);
+				const at = command.lastIndexOf("a/b");
+				expect([command, isRewritableToken(command, spans, at, at + 3)]).toEqual([command, false]);
+			}
+		}
 	});
 });
