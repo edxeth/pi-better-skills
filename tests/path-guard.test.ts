@@ -338,6 +338,20 @@ describe("bash guard still blocks strong evidence", () => {
 			blocked(`cd ~/elsewhere && cat ${S("references/guide.md")}`, "references/guide.md", elsewhere),
 		);
 	});
+
+	// With several rewritten tokens in one command, the block names the first of them in the command, with its own directory.
+	it("names the first rewritten token of the command in the block", async () => {
+		const elsewhere = join(home, "elsewhere");
+		expect(await decide("cat references/guide.md examples/a.txt")).toEqual(
+			blocked(`cat ${S("references/guide.md")} ${S("examples/a.txt")}`, "references/guide.md", root),
+		);
+		expect(await decide("cat notes.md examples/a.txt; cd ~/elsewhere && cat references/guide.md")).toEqual(
+			blocked(`cat notes.md ${S("examples/a.txt")}; cd ~/elsewhere && cat ${S("references/guide.md")}`, "examples/a.txt", root),
+		);
+		expect(await decide("cd ~/elsewhere && cat references/guide.md examples/a.txt")).toEqual(
+			blocked(`cd ~/elsewhere && cat ${S("references/guide.md")} ${S("examples/a.txt")}`, "references/guide.md", elsewhere),
+		);
+	});
 });
 
 // Item 7: with no active skill, $PI_SKILL_DIR keeps its block (runs before any activation).
