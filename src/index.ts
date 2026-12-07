@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionContext, ToolCallEvent, ToolCallEventResult } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ToolCallEvent, ToolCallEventResult, ToolResultEvent } from "@earendil-works/pi-coding-agent";
 import { getAgentDir, SkillInvocationMessageComponent } from "@earendil-works/pi-coding-agent";
 import { Container, Spacer } from "@earendil-works/pi-tui";
 import { isAbsolute } from "node:path";
@@ -287,22 +287,40 @@ type ResolvedInlineSkillMatch = {
  * of the same length). A `/skill:` token inside them is literal text.
  */
 function codeSpans(text: string): Array<[number, number]> {
+	const fences = fencedBlockSpans(text);
+	return [...fences, ...inlineCodeSpans(text, fences)];
+}
+
+type OpenFence = { char: string; length: number; start: number };
+
+/** A closing fence repeats the opening character at least as often and holds nothing else. */
+function closesFence(line: string, marker: string | undefined, open: OpenFence): boolean {
+	return marker !== undefined && marker[0] === open.char && marker.length >= open.length && line.trim() === marker;
+}
+
+/** The spans of fenced code blocks; an unclosed fence runs to the end. */
+function fencedBlockSpans(text: string): Array<[number, number]> {
 	const fences: Array<[number, number]> = [];
-	let open: { char: string; length: number; start: number } | undefined;
+	let open: OpenFence | undefined;
 	let offset = 0;
 	for (const line of text.split("\n")) {
 		const end = offset + line.length;
 		const marker = line.match(/^ {0,3}(`{3,}|~{3,})/)?.[1];
-		if (open) {
-			if (marker && marker[0] === open.char && marker.length >= open.length && line.trim() === marker) {
-				fences.push([open.start, end]);
-				open = undefined;
-			}
-		} else if (marker) open = { char: marker[0]!, length: marker.length, start: offset };
+		if (!open) {
+			if (marker) open = { char: marker[0]!, length: marker.length, start: offset };
+		} else if (closesFence(line, marker, open)) {
+			fences.push([open.start, end]);
+			open = undefined;
+		}
 		offset = end + 1;
 	}
 	if (open) fences.push([open.start, text.length]);
-	const spans = [...fences];
+	return fences;
+}
+
+/** The inline code spans outside the fences: a run of backticks up to the next run of the same length. */
+function inlineCodeSpans(text: string, fences: Array<[number, number]>): Array<[number, number]> {
+	const spans: Array<[number, number]> = [];
 	const runs = [...text.matchAll(/`+/g)].filter((run) => !fences.some(([start, end]) => run.index! >= start && run.index! < end));
 	// Each run's index among the runs of its length; cursors only move forward, so this stays linear.
 	const byLength = new Map<number, number[]>();
@@ -452,6 +470,32 @@ function maybeQuote(path: string, original: string): string {
 	return /\s/.test(path) && !/^["']/.test(original) ? shellQuote(path) : path;
 }
 
+function notifyWarning(ctx: ExtensionContext, message: string): void {
+	if (ctx.hasUI) ctx.ui.notify(message, "warning");
+}
+
+function errorMessage(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+const PI_SKILL_DIR_REF = /\$\{PI_SKILL_DIR\}|\$PI_SKILL_DIR\b/;
+const PI_PATH_VAR_REF = /\$\{PI_WORKSPACE\}|\$PI_WORKSPACE\b|\$\{PI_SKILL_DIR\}|\$PI_SKILL_DIR\b/;
+
+/** One skill-relative token of a command and its replacement. */
+type CommandEdit = { end: number; text: string; path: string; dir: string };
+
+/** The text with each edited token replaced, in text order. */
+function applyCommandEdits(text: string, edits: Map<number, CommandEdit>): string {
+	let rewritten = "";
+	let cursor = 0;
+	for (const start of [...edits.keys()].sort((a, b) => a - b)) {
+		const edit = edits.get(start)!;
+		rewritten += text.slice(cursor, start) + edit.text;
+		cursor = edit.end;
+	}
+	return rewritten + text.slice(cursor);
+}
+
 export default function skillRelativePaths(pi: ExtensionAPI) {
 	// Catalog, residency, and delivery instances. The catalog change hook
 	// invalidates residency's reconciliation fast path; it is late-bound so
@@ -526,27 +570,10 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		if (!ctx || (turnFlushed && !ctx.isIdle())) return names.map((name) => ({ name, status: "unknown" }));
 		catalog.syncFromPi();
 		residency.reconcile(ctx);
-		const outcomes: SkillDeliveryOutcome[] = [];
 		const staged = residency.stagedNames;
 		const direct: InlineSkillDisplay[] = [];
 		const injectReferences = references.injectBodies();
-		for (const name of names) {
-			const skill = catalog.skills.get(name);
-			const doc = skill && skillDocument(skill.filePath);
-			if (!skill || !doc) {
-				outcomes.push({ name, status: "unknown" });
-			} else if (staged.has(name)) {
-				outcomes.push({ name, status: "already-resident" });
-			} else {
-				outcomes.push({ name, status: "delivered" });
-				staged.add(name);
-				// Same decoration as an inline /skill: invocation: passive placeholders,
-				// <skill_context>, and the reference index unless the restore switch is set.
-				const body = neutralizeDynamicPlaceholders(doc.body);
-				const referenceIndex = injectReferences ? "" : delivery.referenceIndex(skill.name, body);
-				direct.push(formatInlineSkillDisplay(skill, withReferenceIndex(insertSkillContext(body, skill, ctx.cwd), referenceIndex)));
-			}
-		}
+		const outcomes = names.map((name) => stageRequestedSkill(name, { staged, direct, injectReferences, cwd: ctx.cwd }));
 		if (direct.length === 0) return outcomes;
 		const batch = injectReferences ? commitRefExpansion(direct, delivery.refDeps(ctx.cwd), staged) : direct;
 		for (const skill of batch) residency.reserveQueued(skill.name);
@@ -557,6 +584,24 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 			residency.reconcile(ctx);
 		} else pendingApiSkills.push(...batch);
 		return outcomes;
+	}
+
+	/** One requested skill's outcome. A skill not yet in context is staged and its display joins `direct`. */
+	function stageRequestedSkill(
+		name: string,
+		request: { staged: Set<string>; direct: InlineSkillDisplay[]; injectReferences: boolean; cwd: string },
+	): SkillDeliveryOutcome {
+		const skill = catalog.skills.get(name);
+		const doc = skill && skillDocument(skill.filePath);
+		if (!skill || !doc) return { name, status: "unknown" };
+		if (request.staged.has(name)) return { name, status: "already-resident" };
+		request.staged.add(name);
+		// Same decoration as an inline /skill: invocation: passive placeholders,
+		// <skill_context>, and the reference index unless the restore switch is set.
+		const body = neutralizeDynamicPlaceholders(doc.body);
+		const referenceIndex = request.injectReferences ? "" : delivery.referenceIndex(skill.name, body);
+		request.direct.push(formatInlineSkillDisplay(skill, withReferenceIndex(insertSkillContext(body, skill, request.cwd), referenceIndex)));
+		return { name, status: "delivered" };
 	}
 
 	/** Send streaming API deliveries that no persisted result has supplied meanwhile. */
@@ -651,19 +696,34 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 	/** The model switched to, or undefined when the switch was skipped or failed. */
 	async function applyModelOverride(modelStr: string, ctx: ExtensionContext): Promise<ModelRef | undefined> {
 		if (!modelStr.includes("/")) return undefined;
+		const model = overrideTarget(modelStr, ctx);
+		if (!model) return undefined;
 
+		let switched: boolean;
+		try {
+			switched = await pi.setModel(model as any);
+		} catch (error) {
+			// Pi's setModel throws when the provider's auth check fails: skipped like missing auth.
+			notifyWarning(ctx, `Skill wants model ${modelStr} but the switch failed: ${errorMessage(error)}`);
+			return undefined;
+		}
+		return switched ? modelRef(model) : undefined;
+	}
+
+	/** The model a skill names, or undefined after a warning when it is unknown, lacks auth, or cannot hold the context. */
+	function overrideTarget(modelStr: string, ctx: ExtensionContext) {
 		const slashIndex = modelStr.indexOf("/");
 		const provider = modelStr.slice(0, slashIndex);
 		const modelId = modelStr.slice(slashIndex + 1);
 		const model = ctx.modelRegistry.find(provider, modelId);
 
 		if (!model) {
-			if (ctx.hasUI) ctx.ui.notify(`Skill references unknown model: ${modelStr}`, "warning");
+			notifyWarning(ctx, `Skill references unknown model: ${modelStr}`);
 			return undefined;
 		}
 
 		if (!ctx.modelRegistry.hasConfiguredAuth(model)) {
-			if (ctx.hasUI) ctx.ui.notify(`Skill wants model ${modelStr} but auth is not configured`, "warning");
+			notifyWarning(ctx, `Skill wants model ${modelStr} but auth is not configured`);
 			return undefined;
 		}
 
@@ -671,21 +731,10 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		const currentModel = ctx.model;
 		const usage = ctx.getContextUsage();
 		if (currentModel && usage?.tokens != null && usage.tokens > model.contextWindow) {
-			if (ctx.hasUI) {
-				ctx.ui.notify(`Skill wants model ${modelStr} but context (${usage.tokens} tokens) exceeds its window (${model.contextWindow}). Skipping.`, "warning");
-			}
+			notifyWarning(ctx, `Skill wants model ${modelStr} but context (${usage.tokens} tokens) exceeds its window (${model.contextWindow}). Skipping.`);
 			return undefined;
 		}
-
-		let switched: boolean;
-		try {
-			switched = await pi.setModel(model as any);
-		} catch (error) {
-			// Pi's setModel throws when the provider's auth check fails: skipped like missing auth.
-			if (ctx.hasUI) ctx.ui.notify(`Skill wants model ${modelStr} but the switch failed: ${error instanceof Error ? error.message : String(error)}`, "warning");
-			return undefined;
-		}
-		return switched ? modelRef(model) : undefined;
+		return model;
 	}
 
 	/**
@@ -713,9 +762,7 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 					const before = pi.getThinkingLevel();
 					pi.setThinkingLevel(thinkingStr as any);
 					noteThinking(before, true);
-				} else if (ctx.hasUI) {
-					ctx.ui.notify(`Skill references invalid thinking level: ${thinkingStr}`, "warning");
-				}
+				} else notifyWarning(ctx, `Skill references invalid thinking level: ${thinkingStr}`);
 			}
 		});
 	}
@@ -745,25 +792,31 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 			thinkingChange = undefined;
 			if (!model && !thinking) return;
 			const thinkingNow = pi.getThinkingLevel();
-			if (model?.original && sameModel(modelRef(ctx.model), model.applied)) {
-				const original = ctx.modelRegistry.find(model.original.provider, model.original.id);
-				if (original) {
-					try {
-						await pi.setModel(original as any);
-					} catch (error) {
-						if (ctx.hasUI)
-							ctx.ui.notify(
-								`Could not restore model ${model.original.provider}/${model.original.id}: ${error instanceof Error ? error.message : String(error)}`,
-								"warning",
-							);
-					}
-				}
-			}
+			if (model?.original && sameModel(modelRef(ctx.model), model.applied)) await restoreModel(model.original, ctx);
 			if (thinking && thinkingNow === thinking.applied) pi.setThinkingLevel(thinking.original as any);
 			// A model restore applies that model's default level; keep the level the user chose.
 			else if (pi.getThinkingLevel() !== thinkingNow) pi.setThinkingLevel(thinkingNow as any);
 		});
 	}
+
+	/** Switch back to the model the run started with, when the registry still has it. */
+	async function restoreModel(original: ModelRef, ctx: ExtensionContext): Promise<void> {
+		const model = ctx.modelRegistry.find(original.provider, original.id);
+		if (!model) return;
+		try {
+			await pi.setModel(model as any);
+		} catch (error) {
+			notifyWarning(ctx, `Could not restore model ${original.provider}/${original.id}: ${errorMessage(error)}`);
+		}
+	}
+
+	/** A command under rewrite: its text, where each token runs, and the edits so far by token start offset. */
+	type CommandRewrite = {
+		text: string;
+		baseAt: (offset: number) => string | undefined;
+		tokenAllowed: (start: number, end: number) => boolean;
+		edits: Map<number, CommandEdit>;
+	};
 
 	/**
 	 * The command with skill-relative tokens resolved, and the first token that
@@ -771,72 +824,79 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 	 */
 	function rewriteCommand(command: string, cwd: string): { command: string; missing?: { path: string; dir: string } } {
 		const substituted = substitutePiPathVars(command, cwd, residency.activeSkill);
-		// A `cd <dir> && ...` prefix already resolves its relative tokens: judge
-		// them against the directory the command itself enters, not the session
-		// cwd, so correct commands are not blocked. Where that directory is
-		// unknown, the token runs as written (src/command-bases.ts).
-		const baseAt = commandBaseLookup(substituted, cwd);
 		// Quoted or partly quoted shell words, command substitutions inside double
 		// quotes, comments, and heredoc bodies are data, not path invocations:
 		// only plain unquoted tokens in a read or execute position of a command
 		// line the guard understands as a whole are rewritten (src/command-bases.ts).
 		const spans = plainWordSpans(substituted);
-		const tokenAllowed = (start: number, end: number) => isRewritableToken(substituted, spans, start, end);
 		// Both passes read the same text; each edit replaces one token, by its start offset.
-		type Edit = { end: number; text: string; path: string; dir: string };
-		const edits = new Map<number, Edit>();
-		const order: number[] = [];
-		const record = (start: number, end: number, edit: Omit<Edit, "end">) => {
-			edits.set(start, { ...edit, end });
-			order.push(start);
+		const rewrite: CommandRewrite = {
+			text: substituted,
+			// A `cd <dir> && ...` prefix already resolves its relative tokens: judge
+			// them against the directory the command itself enters, not the session
+			// cwd, so correct commands are not blocked. Where that directory is
+			// unknown, the token runs as written (src/command-bases.ts).
+			baseAt: commandBaseLookup(substituted, cwd),
+			tokenAllowed: (start, end) => isRewritableToken(substituted, spans, start, end),
+			edits: new Map(),
 		};
-
-		// Fix sibling-skill references commonly used by composite skills, e.g.
-		// ../exa/scripts/exa.sh from deep-research.
-		for (const match of substituted.matchAll(/(^|[\s"'(=;|&])\.\.\/([a-z0-9-]+)\/([^\s"'`;|&<>)]*)/g)) {
-			const [token, prefix, skillName, rest] = match as unknown as [string, string, string, string];
-			const start = match.index + prefix.length;
-			const end = match.index + token.length;
-			if (!tokenAllowed(start, end)) continue;
-			const originalRelPath = `../${skillName}/${rest}`;
-			const base = baseAt(start);
-			if (base === undefined || cwdPathExists(base, originalRelPath)) continue;
-			const skill = catalog.skills.get(skillName);
-			if (!skill) continue;
-			const candidate = catalog.resolveRelativeResource(rest, skill);
-			if (candidate) record(start, end, { text: maybeQuote(candidate, token), path: originalRelPath, dir: base });
-		}
-
-		// Resolve missing workspace paths against the active skill root.
-		// Existing workspace paths win collisions, and bare commands
-		// like git/bun/rg are untouched because they contain no slash.
-		const relativePathRegex = /(^|[\s"'(=;|&])((?:\.\/)?[^\s"'`;|&<>)]*\/[^\s"'`;|&<>)]*)/g;
-		for (const match of substituted.matchAll(relativePathRegex)) {
-			const [token, prefix, relPath] = match as unknown as [string, string, string];
-			const start = match.index + prefix.length;
-			const end = match.index + token.length;
-			if (edits.has(start) || !tokenAllowed(start, end)) continue;
-			const base = baseAt(start);
-			if (base === undefined || cwdPathExists(base, relPath)) continue;
-			const resolved =
-				catalog.resolveRelativeResource(relPath, residency.activeSkill) ?? (residency.activeSkill ? undefined : catalog.resolveRelativeResource(relPath));
-			if (resolved) record(start, end, { text: maybeQuote(resolved, token), path: relPath, dir: base });
-		}
+		resolveSiblingSkillTokens(rewrite);
+		resolveActiveSkillTokens(rewrite);
 
 		// A program run by path, or an interpreter's script, may write what the line names:
 		// only a skill script that is itself rewritten is understood. Otherwise the line runs as written.
-		if (spans.some((span) => span.script && edits.get(span.start)?.end !== span.end)) return { command: substituted };
+		if (spans.some((span) => span.script && rewrite.edits.get(span.start)?.end !== span.end)) return { command: substituted };
 
-		let rewritten = "";
-		let cursor = 0;
-		for (const start of [...edits.keys()].sort((a, b) => a - b)) {
-			const edit = edits.get(start)!;
-			rewritten += substituted.slice(cursor, start) + edit.text;
-			cursor = edit.end;
+		// The Map keeps insertion order: the first edit is the first token recorded.
+		const first = rewrite.edits.values().next().value;
+		return { command: applyCommandEdits(substituted, rewrite.edits), missing: first && { path: first.path, dir: first.dir } };
+	}
+
+	/** The directory a token runs in, when the token may be rewritten and its path is missing there. */
+	function missingTokenDir(rewrite: CommandRewrite, start: number, end: number, relPath: string): string | undefined {
+		if (!rewrite.tokenAllowed(start, end)) return undefined;
+		const base = rewrite.baseAt(start);
+		if (base === undefined || cwdPathExists(base, relPath)) return undefined;
+		return base;
+	}
+
+	// Fix sibling-skill references commonly used by composite skills, e.g.
+	// ../exa/scripts/exa.sh from deep-research.
+	function resolveSiblingSkillTokens(rewrite: CommandRewrite): void {
+		for (const match of rewrite.text.matchAll(/(^|[\s"'(=;|&])\.\.\/([a-z0-9-]+)\/([^\s"'`;|&<>)]*)/g)) {
+			const [token, prefix, skillName, rest] = match as unknown as [string, string, string, string];
+			const start = match.index + prefix.length;
+			const end = match.index + token.length;
+			const originalRelPath = `../${skillName}/${rest}`;
+			const dir = missingTokenDir(rewrite, start, end, originalRelPath);
+			if (dir === undefined) continue;
+			const skill = catalog.skills.get(skillName);
+			if (!skill) continue;
+			const candidate = catalog.resolveRelativeResource(rest, skill);
+			if (candidate) rewrite.edits.set(start, { end, text: maybeQuote(candidate, token), path: originalRelPath, dir });
 		}
-		rewritten += substituted.slice(cursor);
-		const first = order.length > 0 ? edits.get(order[0]!)! : undefined;
-		return { command: rewritten, missing: first && { path: first.path, dir: first.dir } };
+	}
+
+	// Resolve missing workspace paths against the active skill root.
+	// Existing workspace paths win collisions, and bare commands
+	// like git/bun/rg are untouched because they contain no slash.
+	function resolveActiveSkillTokens(rewrite: CommandRewrite): void {
+		const relativePathRegex = /(^|[\s"'(=;|&])((?:\.\/)?[^\s"'`;|&<>)]*\/[^\s"'`;|&<>)]*)/g;
+		for (const match of rewrite.text.matchAll(relativePathRegex)) {
+			const [token, prefix, relPath] = match as unknown as [string, string, string];
+			const start = match.index + prefix.length;
+			const end = match.index + token.length;
+			if (rewrite.edits.has(start)) continue;
+			const dir = missingTokenDir(rewrite, start, end, relPath);
+			if (dir === undefined) continue;
+			const resolved = resolveForActiveSkill(relPath);
+			if (resolved) rewrite.edits.set(start, { end, text: maybeQuote(resolved, token), path: relPath, dir });
+		}
+	}
+
+	/** A missing relative path inside the active skill, or inside any skill while none is active. */
+	function resolveForActiveSkill(relPath: string): string | undefined {
+		return catalog.resolveRelativeResource(relPath, residency.activeSkill) ?? (residency.activeSkill ? undefined : catalog.resolveRelativeResource(relPath));
 	}
 
 	// ---------------------------------------------------------------------------
@@ -962,8 +1022,34 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		catalog.syncFromPi();
 		residency.reconcile(ctx);
 		const injectReferences = references.injectBodies();
-		const result = extractInlineSkillDisplays(
-			event.text,
+		const result = extractPromptSkills(event.text, ctx.cwd, injectReferences);
+		if (!result) return;
+		const streaming = Boolean(event.streamingBehavior);
+		const invocation = startPromptInvocation(result.skills, streaming);
+		const queueUserText = (text: string) => {
+			if (streaming) queuedInvocations.push({ role: "user", text, ...invocation });
+			return text;
+		};
+		if (keepsCoreLayout(event.text, result.skills, injectReferences)) {
+			return { action: "transform" as const, text: queueUserText(inlineSkillsIntoText(result.text, result.skills)) };
+		}
+
+		// This local set prevents duplicate references within the transformed
+		// prompt without claiming that the prompt was actually delivered.
+		const batch = injectReferences ? commitRefExpansion(result.skills, delivery.refDeps(ctx.cwd), residency.stagedNames) : result.skills;
+
+		const plan = planInlineSkillDelivery({ text: result.text, skills: batch }, streaming);
+		const { messages } = plan;
+		const text = promptTextToSend(plan, batch, result.text, streaming);
+		sendSkillMessages(messages, invocation, event.streamingBehavior);
+
+		return { action: "transform" as const, text: messages.length === 0 ? queueUserText(text) : text };
+	});
+
+	/** The resolvable `/skill:` tokens of a prompt, with bodies decorated as on a SKILL.md read. */
+	function extractPromptSkills(text: string, cwd: string, injectReferences: boolean): { text: string; skills: InlineSkillDisplay[] } | undefined {
+		return extractInlineSkillDisplays(
+			text,
 			(name) => catalog.skills.get(name),
 			(skill) => {
 				// Throw on unreadable/invalid-YAML skills: the extractor leaves
@@ -977,66 +1063,66 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 			// when a SKILL.md is read, so relative-path resolution applies to these
 			// multi-skill invocations too (core's own leading-skill block lacks it).
 			// The reference index follows the body inside the same block.
-			(body, skill) => withReferenceIndex(insertSkillContext(body, skill, ctx.cwd), injectReferences ? "" : delivery.referenceIndex(skill.name, body)),
+			(body, skill) => withReferenceIndex(insertSkillContext(body, skill, cwd), injectReferences ? "" : delivery.referenceIndex(skill.name, body)),
 			{ includeLeading: true },
 		);
-		if (!result) return;
-		// The one skill a prompt invokes is the skill in use: $PI_SKILL_DIR and
-		// skill-relative paths resolve against it, as after a read of its
-		// SKILL.md. A prompt that invokes several skills leaves none in use, so
-		// an earlier skill's directory cannot stand in for the ones now invoked.
-		// A queued prompt changes it only when Pi delivers it (message_start).
-		const invoked = result.skills.flatMap((display) => {
+	}
+
+	/**
+	 * The skills a prompt invokes. The one skill a prompt invokes is the skill in use: $PI_SKILL_DIR and
+	 * skill-relative paths resolve against it, as after a read of its
+	 * SKILL.md. A prompt that invokes several skills leaves none in use, so
+	 * an earlier skill's directory cannot stand in for the ones now invoked.
+	 * A queued prompt changes it only when Pi delivers it (message_start).
+	 */
+	function startPromptInvocation(displays: InlineSkillDisplay[], streaming: boolean): PromptInvocation {
+		const invoked = displays.flatMap((display) => {
 			const skill = catalog.skills.get(display.name);
 			return skill ? [skill] : [];
 		});
-		const active = result.skills.length === 1 ? catalog.skills.get(result.skills[0]!.name) : undefined;
-		const streaming = Boolean(event.streamingBehavior);
+		const active = displays.length === 1 ? catalog.skills.get(displays[0]!.name) : undefined;
 		if (!streaming) {
 			residency.activeSkill = active;
 			idleInvocation = { skills: invoked, active };
 			// Idle, Pi has no queued prompt left: earlier entries were taken back (Alt+Up).
 			queuedInvocations = [];
 		}
-		const queueUserText = (text: string) => {
-			if (streaming) queuedInvocations.push({ role: "user", text, skills: invoked, active });
-			return text;
-		};
-		if (isOrdinarySingleLeadingSkillCommand(event.text, result.skills)) {
-			// Keep core's layout without letting its expansion bypass the guidance.
-			// Only injected referenced bodies need rows of their own.
-			const parent = result.skills[0];
-			const injectsBodies = injectReferences && references.expands(parent.name) && hasResolvableReference(parent.content, (name) => catalog.skills.get(name));
-			if (!injectsBodies) {
-				return { action: "transform" as const, text: queueUserText(inlineSkillsIntoText(result.text, result.skills)) };
-			}
-		}
+		return { skills: invoked, active };
+	}
 
-		// This local set prevents duplicate references within the transformed
-		// prompt without claiming that the prompt was actually delivered.
-		const batch = injectReferences ? commitRefExpansion(result.skills, delivery.refDeps(ctx.cwd), residency.stagedNames) : result.skills;
+	/** An ordinary single leading `/skill:` command keeps core's layout, unless it injects referenced bodies. */
+	function keepsCoreLayout(text: string, displays: InlineSkillDisplay[], injectReferences: boolean): boolean {
+		if (!isOrdinarySingleLeadingSkillCommand(text, displays)) return false;
+		// Keep core's layout without letting its expansion bypass the guidance.
+		// Only injected referenced bodies need rows of their own.
+		const parent = displays[0];
+		const injectsBodies = injectReferences && references.expands(parent.name) && hasResolvableReference(parent.content, (name) => catalog.skills.get(name));
+		return !injectsBodies;
+	}
 
-		const plan = planInlineSkillDelivery({ text: result.text, skills: batch }, Boolean(event.streamingBehavior));
-		const { messages } = plan;
-		// Several blocks inline in a prompt sent while the agent runs: split it,
-		// unless the split would not parse back losslessly; then Pi's own display stays.
+	/**
+	 * Several blocks inline in a prompt sent while the agent runs: split it,
+	 * unless the split would not parse back losslessly; then Pi's own display stays.
+	 */
+	function promptTextToSend(plan: { text: string; messages: InlineSkillDisplay[] }, batch: InlineSkillDisplay[], prompt: string, streaming: boolean): string {
 		const splitText = SPLIT_PROMPT_PREFIX + plan.text;
-		const split =
-			splitPrompts && Boolean(event.streamingBehavior) && messages.length === 0 && batch.length > 1 && splitsLosslessly(splitText, batch, result.text);
-		const text = split ? splitText : plan.text;
-		const options = event.streamingBehavior ? { deliverAs: event.streamingBehavior } : undefined;
+		const split = splitPrompts && streaming && plan.messages.length === 0 && batch.length > 1 && splitsLosslessly(splitText, batch, prompt);
+		return split ? splitText : plan.text;
+	}
+
+	/** Send the skills a prompt delivers as their own `[skill]` messages. */
+	function sendSkillMessages(messages: InlineSkillDisplay[], invocation: PromptInvocation, streamingBehavior: "steer" | "followUp" | undefined): void {
+		const options = streamingBehavior ? { deliverAs: streamingBehavior } : undefined;
 		for (const skill of messages) {
 			const message = inlineSkillMessage([skill]);
 			// Separately queued skills (a prompt that starts with a template) start at their own delivery.
-			if (streaming) {
-				const skills = invoked.filter((candidate) => candidate.name === skill.name);
-				queuedInvocations.push({ role: "custom", text: message.content, skills, active });
+			if (streamingBehavior) {
+				const skills = invocation.skills.filter((candidate) => candidate.name === skill.name);
+				queuedInvocations.push({ role: "custom", text: message.content, skills, active: invocation.active });
 			}
 			pi.sendMessage(message, options);
 		}
-
-		return { action: "transform" as const, text: messages.length === 0 ? queueUserText(text) : text };
-	});
+	}
 
 	const discoverPiDocsSkill = registerPiDocsRequestStrip(pi);
 	// General skill guidance rides in the system prompt of every request; the
@@ -1091,56 +1177,62 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 	 */
 	function guardToolCall(event: ToolCallEvent, ctx: ExtensionContext, topLevel: boolean): ToolCallEventResult | undefined {
 		const input = event.input as Record<string, unknown>;
-		if (event.toolName === "bash" && typeof input.command === "string") {
-			const original = input.command;
-			process.env.PI_WORKSPACE = ctx.cwd;
-			if (residency.activeSkill) process.env.PI_SKILL_DIR = residency.activeSkill.baseDir;
-			else delete process.env.PI_SKILL_DIR;
-			if (/\$\{PI_SKILL_DIR\}|\$PI_SKILL_DIR\b/.test(original) && !residency.activeSkill) {
-				return {
-					block: true,
-					reason: "Blocked PI_SKILL_DIR use because no active skill is known yet. Read the relevant SKILL.md first, or use an absolute skill path.",
-				};
-			}
+		if (event.toolName === "bash" && typeof input.command === "string") return guardBashCommand(input.command, ctx);
+		if (event.toolName === "read" && typeof input.path === "string") return guardRead(event, input, input.path, ctx, topLevel);
+		return undefined;
+	}
 
-			// Let the shell expand explicit PI_* variables from process.env. This avoids
-			// an unnecessary block/retry for commands like $PI_WORKSPACE/scripts/build.sh.
-			if (/\$\{PI_WORKSPACE\}|\$PI_WORKSPACE\b|\$\{PI_SKILL_DIR\}|\$PI_SKILL_DIR\b/.test(original)) return;
+	/** The block for a PI_SKILL_DIR use while no skill is active. */
+	function unknownSkillDirBlock(text: string): ToolCallEventResult | undefined {
+		if (!PI_SKILL_DIR_REF.test(text) || residency.activeSkill) return undefined;
+		return {
+			block: true,
+			reason: "Blocked PI_SKILL_DIR use because no active skill is known yet. Read the relevant SKILL.md first, or use an absolute skill path.",
+		};
+	}
 
-			const { command: rewritten, missing } = rewriteCommand(original, ctx.cwd);
-			if (rewritten !== original) {
-				// Name the missing path, so a model that meant the workspace can tell.
-				const where = missing ? ` ("${missing.path}" does not exist in ${missing.dir}.)` : "";
-				return {
-					block: true,
-					reason: `Blocked unresolved skill-relative resource path. Retry with the resolved command: ${rewritten}${where}`,
-				};
+	function guardBashCommand(original: string, ctx: ExtensionContext): ToolCallEventResult | undefined {
+		process.env.PI_WORKSPACE = ctx.cwd;
+		if (residency.activeSkill) process.env.PI_SKILL_DIR = residency.activeSkill.baseDir;
+		else delete process.env.PI_SKILL_DIR;
+		const blocked = unknownSkillDirBlock(original);
+		if (blocked) return blocked;
+
+		// Let the shell expand explicit PI_* variables from process.env. This avoids
+		// an unnecessary block/retry for commands like $PI_WORKSPACE/scripts/build.sh.
+		if (PI_PATH_VAR_REF.test(original)) return undefined;
+
+		const { command: rewritten, missing } = rewriteCommand(original, ctx.cwd);
+		if (rewritten === original) return undefined;
+		// Name the missing path, so a model that meant the workspace can tell.
+		const where = missing ? ` ("${missing.path}" does not exist in ${missing.dir}.)` : "";
+		return {
+			block: true,
+			reason: `Blocked unresolved skill-relative resource path. Retry with the resolved command: ${rewritten}${where}`,
+		};
+	}
+
+	function guardRead(
+		event: ToolCallEvent,
+		input: Record<string, unknown>,
+		path: string,
+		ctx: ExtensionContext,
+		topLevel: boolean,
+	): ToolCallEventResult | undefined {
+		const blocked = unknownSkillDirBlock(path);
+		if (blocked) return blocked;
+		if (PI_PATH_VAR_REF.test(path)) {
+			// The form the system prompt recommends: substitute and let the read run.
+			input.path = substitutePiPathVars(path, ctx.cwd, residency.activeSkill);
+		} else if (!isAbsolute(path) && !cwdPathExists(ctx.cwd, path)) {
+			const resolved = resolveForActiveSkill(path);
+			if (resolved) {
+				input.path = resolved;
+				// Only a top-level result reaches the model; tool_result adds the note.
+				if (topLevel) redirectedReads.set(event.toolCallId, { original: path, resolved });
 			}
-			return;
 		}
-
-		if (event.toolName === "read" && typeof input.path === "string") {
-			if (/\$\{PI_SKILL_DIR\}|\$PI_SKILL_DIR\b/.test(input.path) && !residency.activeSkill) {
-				return {
-					block: true,
-					reason: "Blocked PI_SKILL_DIR use because no active skill is known yet. Read the relevant SKILL.md first, or use an absolute skill path.",
-				};
-			}
-			if (/\$\{PI_WORKSPACE\}|\$PI_WORKSPACE\b|\$\{PI_SKILL_DIR\}|\$PI_SKILL_DIR\b/.test(input.path)) {
-				// The form the system prompt recommends: substitute and let the read run.
-				input.path = substitutePiPathVars(input.path, ctx.cwd, residency.activeSkill);
-			} else if (!isAbsolute(input.path) && !cwdPathExists(ctx.cwd, input.path)) {
-				const original = input.path;
-				const resolved =
-					catalog.resolveRelativeResource(original, residency.activeSkill) ?? (residency.activeSkill ? undefined : catalog.resolveRelativeResource(original));
-				if (resolved) {
-					input.path = resolved;
-					// Only a top-level result reaches the model; tool_result adds the note.
-					if (topLevel) redirectedReads.set(event.toolCallId, { original, resolved });
-				}
-			}
-			if (topLevel) firstRead.prepareRead(event as Parameters<typeof firstRead.prepareRead>[0], ctx);
-		}
+		if (topLevel) firstRead.prepareRead(event as Parameters<typeof firstRead.prepareRead>[0], ctx);
 		return undefined;
 	}
 
@@ -1152,10 +1244,7 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 			// pi drop that value. Only the script's own result reaches the model, and
 			// completion and delivery act there. A skill read still makes that skill
 			// active, so the script's later commands can use $PI_SKILL_DIR.
-			if (!event.isError) {
-				const skill = delivery.skillLoadedBy(event as unknown as DeliveryEvent, ctx);
-				if (skill) residency.activeSkill = skill;
-			}
+			if (!event.isError) noteNestedSkillLoad(event, ctx);
 			return;
 		}
 		const related = takeNestedCalls(event.toolCallId);
@@ -1169,12 +1258,62 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 			firstRead.completeResult(event as unknown as DeliveryEvent, ctx);
 			return;
 		}
-		// v1 explicit ownership: the producing tool owns raw reads and skill loading (see README).
+		if (ownsSkillLoading(event)) return;
+		const result = await deliverToolResult(event, ctx, related);
+		// A read the guard redirected into a skill folder says so, after all other handling.
+		const final = redirected ? withRedirectNote(result, event.content, redirected) : result;
+		// The turn-end check keeps this result's loads only while the persisted result holds this text.
+		firstRead.noteDelivered(event.toolCallId, final?.content ?? event.content);
+		return final;
+	});
+
+	/** v1 explicit ownership: the producing tool owns raw reads and skill loading (see README). */
+	function ownsSkillLoading(event: ToolResultEvent): boolean {
 		const owner = (event as { details?: { piBetterSkills?: { version?: unknown; handling?: unknown } } }).details?.piBetterSkills;
-		if (owner?.version === 1 && owner.handling === "explicit") return;
+		return owner?.version === 1 && owner.handling === "explicit";
+	}
+
+	function noteNestedSkillLoad(event: ToolResultEvent, ctx: ExtensionContext): void {
+		const skill = delivery.skillLoadedBy(event as unknown as DeliveryEvent, ctx);
+		if (skill) residency.activeSkill = skill;
+	}
+
+	/** The history rebuild takes the skill from this note (skill-first-read.ts redirectTarget). */
+	function withRedirectNote(
+		result: Awaited<ReturnType<typeof deliverToolResult>>,
+		original: ToolResultEvent["content"],
+		redirected: { original: string; resolved: string },
+	) {
+		const note = {
+			type: "text" as const,
+			text: `[pi-better-skills: "${redirected.original}" is not in the workspace; this is ${redirected.resolved}]`,
+		};
+		return { ...result, content: [...(result?.content ?? original), note] };
+	}
+
+	/** Completion and delivery for a successful top-level result; undefined when the result stays as it is. */
+	async function deliverToolResult(event: ToolResultEvent, ctx: ExtensionContext, related: RelatedCall[]) {
 		// A call that names several SKILL.md files (a script that reads several) gets nothing added.
 		const severalNamed = firstRead.namesSeveralSkills(event.toolName, event.input as Record<string, unknown>, related, ctx.cwd);
-		// A first SKILL.md load becomes complete before delivery decorates it.
+		const { completed, wholeLoads, notDirect } = completeFirstLoad(event, ctx, related, severalNamed);
+		const toolEvent = { ...event, content: completed?.content ?? event.content } as unknown as DeliveryEvent;
+		// Skills this result shows whole are in context before any of its references expand.
+		delivery.reserveShownWhole(toolEvent, wholeLoads);
+		const wholeKeys = new Set(wholeLoads.map((skill) => realpathOrResolve(skill.filePath)));
+		const plan = delivery.buildDeliveryPlan(toolEvent, ctx, notDirect, related, severalNamed, (skill) => wholeKeys.has(realpathOrResolve(skill.filePath)));
+		const delivered = plan ? await delivery.applyDeliveryPlan(toolEvent, plan, ctx) : undefined;
+		// Every other skill shown whole, for example inside a JSON string, still gets its references.
+		const base = delivered?.content ?? toolEvent.content;
+		const content: any[] = delivery.deliverWholeLoads(toolEvent, base, wholeLoads, plan, ctx);
+		if (completed) return { content, details: completed.details };
+		return content === base ? delivered : { content };
+	}
+
+	/**
+	 * A first SKILL.md load becomes complete before delivery decorates it. Returns the
+	 * completion, the skills the result shows whole, and which skills are not its direct skill.
+	 */
+	function completeFirstLoad(event: ToolResultEvent, ctx: ExtensionContext, related: RelatedCall[], severalNamed: boolean) {
 		const {
 			completion: completed,
 			laterLoad,
@@ -1185,7 +1324,10 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		} = firstRead.completeResult(event as unknown as DeliveryEvent, ctx, related, severalNamed);
 		// A later load stays native, but it still names the skill in use.
 		if (laterLoad) residency.activeSkill = laterLoad;
-		const toolEvent = { ...event, content: completed?.content ?? event.content } as unknown as DeliveryEvent;
+		return { completed, wholeLoads, notDirect: notDirectFilter(firstLoads, escaped, completedSkill) };
+	}
+
+	function notDirectFilter(firstLoads: SkillRecord[], escaped: SkillRecord[], completedSkill: SkillRecord | undefined): (skill: SkillRecord) => boolean {
 		// Only a skill this result loads for the first time gets delivery's additions.
 		const firstLoadKeys = new Set(firstLoads.map((skill) => realpathOrResolve(skill.filePath)));
 		// A skill shown only inside an escaped string is never the plan's direct skill: decorating
@@ -1194,30 +1336,11 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		// placeholder output, the model/thinking switch and the active skill, while the escaped block stays exact.
 		const completedKey = completedSkill ? realpathOrResolve(completedSkill.filePath) : undefined;
 		const escapedKeys = new Set(escaped.map((skill) => realpathOrResolve(skill.filePath)).filter((key) => key !== completedKey));
-		const notDirect = (skill: SkillRecord) => {
+		return (skill) => {
 			const key = realpathOrResolve(skill.filePath);
 			return escapedKeys.has(key) || (!firstLoadKeys.has(key) && firstRead.isLoaded(skill));
 		};
-		// Skills this result shows whole are in context before any of its references expand.
-		delivery.reserveShownWhole(toolEvent, wholeLoads);
-		const wholeKeys = new Set(wholeLoads.map((skill) => realpathOrResolve(skill.filePath)));
-		const plan = delivery.buildDeliveryPlan(toolEvent, ctx, notDirect, related, severalNamed, (skill) => wholeKeys.has(realpathOrResolve(skill.filePath)));
-		const delivered = plan ? await delivery.applyDeliveryPlan(toolEvent, plan, ctx) : undefined;
-		// Every other skill shown whole, for example inside a JSON string, still gets its references.
-		const base = delivered?.content ?? toolEvent.content;
-		const content: any[] = delivery.deliverWholeLoads(toolEvent, base, wholeLoads, plan, ctx);
-		const result = !completed && content === base ? delivered : completed ? { content, details: completed.details } : { content };
-		// A read the guard redirected into a skill folder says so, after all other handling.
-		// The history rebuild takes the skill from this note (skill-first-read.ts redirectTarget).
-		const note = redirected && {
-			type: "text" as const,
-			text: `[pi-better-skills: "${redirected.original}" is not in the workspace; this is ${redirected.resolved}]`,
-		};
-		const final = note ? { ...result, content: [...(result?.content ?? event.content), note] } : result;
-		// The turn-end check keeps this result's loads only while the persisted result holds this text.
-		firstRead.noteDelivered(event.toolCallId, final?.content ?? event.content);
-		return final;
-	});
+	}
 
 	// Restore original model/thinking when the agent finishes processing a user request.
 	// Sequential skill reads within one agent loop keep the override active until
