@@ -91,38 +91,120 @@ function redirectionEnd(command: string, i: number): number {
 	return next === "&" || next === ">" ? i + 2 : i + 1;
 }
 
-/**
- * Resolve `cd <dir>` segments of `command` against `cwd`.
- *
- * @returns A lookup returning the effective base directory for any offset of
- * `command` — the proven cwd where one is established, `undefined` where no
- * single cwd is proven; offsets at or before a `cd` argument keep the
- * earlier base.
- */
-export function commandBaseLookup(command: string, cwd: string): (offset: number) => string | undefined {
-	const ranges: BaseRange[] = [{ start: 0, base: cwd }];
-	let lastPushedBase: string | undefined = cwd;
+/** At most this many heredocs are tracked per command line. */
+const MAX_PENDING_HEREDOCS = 4;
+const DIR_COMMAND = /^(cd|pushd|popd)(?=$|[\s;|&()<>`"'])/;
+/** A leading ~, $HOME, or ${HOME} (unquoted or double-quoted) is the home directory. */
+const HOME_PREFIX = /^(?:~|"?\$HOME|"?\$\{HOME\})(?=$|[/\s;|&)`"])/;
+/** The builtins whose outcome is constant: `false` fails, the others succeed. */
+const CONSTANT_BUILTINS = new Set(["true", ":", "false"]);
 
-	// One Scope per subshell nesting level; the top level starts with `cwd`.
-	// `states` carries only join-skipped states (empty at chain start);
-	// `exec` lists the cwds that execute the command being scanned;
-	// `listStart` snapshots states for foreground restoration at `&`;
-	// `awaitingOperand` keeps a chain open across continuation newlines and
-	// comments; `overflowed` marks tracking as exhausted (everything unproven);
-	// `heredocs` are the bodies pending on this scope's current command line.
-	type Scope = {
-		states: ChainStates;
-		exec: string[];
-		listStart: ChainStates;
-		awaitingOperand: boolean;
-		overflowed: boolean;
-		pipelinePiped: boolean;
-		pipelineCd: CdEffect;
-		pipelineConst: number | undefined;
-		heredocs: PendingHeredoc[];
-	};
-	const scopes: Scope[] = [];
-	let scope: Scope = {
+/** The first offset at or after `i` that is not a space or tab. */
+function skipBlanks(command: string, i: number): number {
+	let j = i;
+	while (j < command.length && /[ \t]/.test(command[j])) j++;
+	return j;
+}
+
+/**
+ * The text between the quote at `open` and its closing quote, and the offset
+ * just past the closing quote (past the end when it is missing).
+ */
+function readQuoted(command: string, open: number): { text: string; end: number } {
+	const quote = command[open];
+	let i = open + 1;
+	let text = "";
+	while (i < command.length && command[i] !== quote) {
+		text += command[i];
+		i++;
+	}
+	return { text, end: i + 1 };
+}
+
+/** The offset just past the double-quoted text whose opening quote is at `open`. */
+function doubleQuotedEnd(command: string, open: number): number {
+	let i = open + 1;
+	while (i < command.length && command[i] !== '"') {
+		if (command[i] === "\\") i++;
+		i++;
+	}
+	return i + 1;
+}
+
+/**
+ * Read a heredoc header from just past its `<<`: the `-` tab-stripping
+ * flag and the delimiter, a quote-aware word bounded by operators.
+ */
+function readHeredocHeader(command: string, start: number): { heredoc: PendingHeredoc; end: number } {
+	let i = start;
+	const stripTabs = command[i] === "-";
+	if (stripTabs) i++;
+	i = skipBlanks(command, i);
+	let delimiter = "";
+	while (i < command.length) {
+		const c = command[i];
+		if (c === "'" || c === '"') {
+			const quoted = readQuoted(command, i);
+			delimiter += quoted.text;
+			i = quoted.end;
+			continue;
+		}
+		if (c === "\\") {
+			delimiter += command[i + 1] ?? "";
+			i += 2;
+			continue;
+		}
+		if (DELIMITER_STOP.test(c) || /\s/.test(c)) break;
+		delimiter += c;
+		i++;
+	}
+	return { heredoc: { delimiter, stripTabs }, end: i };
+}
+
+/**
+ * Skip the bodies of `heredocs`, starting at `start` (just past the newline
+ * that ends the header line), through each delimiter line.
+ *
+ * @returns The offset after the last body.
+ */
+function skipHeredocBodies(command: string, start: number, heredocs: readonly PendingHeredoc[]): number {
+	let i = start;
+	for (const heredoc of heredocs) {
+		while (i < command.length) {
+			let lineEnd = command.indexOf("\n", i);
+			if (lineEnd === -1) lineEnd = command.length;
+			const line = heredoc.stripTabs ? command.slice(i, lineEnd).replace(/^\t+/, "") : command.slice(i, lineEnd);
+			i = lineEnd + 1;
+			if (line === heredoc.delimiter) break;
+		}
+	}
+	return i;
+}
+
+/**
+ * The scan state of one subshell nesting level; the top level starts with
+ * `cwd`. `states` carries only join-skipped states (empty at chain start);
+ * `exec` lists the cwds that execute the command being scanned;
+ * `listStart` snapshots states for foreground restoration at `&`;
+ * `awaitingOperand` keeps a chain open across continuation newlines and
+ * comments; `overflowed` marks tracking as exhausted (everything unproven);
+ * `heredocs` are the bodies pending on this scope's current command line.
+ */
+type Scope = {
+	states: ChainStates;
+	exec: string[];
+	listStart: ChainStates;
+	awaitingOperand: boolean;
+	overflowed: boolean;
+	pipelinePiped: boolean;
+	pipelineCd: CdEffect;
+	pipelineConst: number | undefined;
+	heredocs: PendingHeredoc[];
+};
+
+/** A fresh scope whose only state is `cwd`, with either outcome. */
+function newScope(cwd: string): Scope {
+	return {
 		states: new Map(),
 		exec: [cwd],
 		listStart: new Map([[cwd, SUCCESS | FAILURE]]),
@@ -133,438 +215,513 @@ export function commandBaseLookup(command: string, cwd: string): (offset: number
 		pipelineConst: undefined,
 		heredocs: [],
 	};
-	const subshells: SubshellContext[] = [];
-	let atCommandStart = true;
-	const length = command.length;
-	let i = 0;
+}
 
-	const pushRange = (start: number, view: string | null) => {
-		const base = view ?? undefined;
-		if (base !== lastPushedBase) {
-			ranges.push({ start, base });
-			lastPushedBase = base;
+function addOutcomes(states: ChainStates, base: string, outcomes: number): void {
+	states.set(base, (states.get(base) ?? 0) | outcomes);
+}
+
+/** The directory a `cd` run from `base` moves to, when it is known statically. */
+function cdTarget(base: string, cd: NonNullable<CdEffect>): string | undefined {
+	if (cd.dynamic) return undefined;
+	if (isAbsolute(cd.arg)) return cd.arg;
+	return base === UNKNOWN ? undefined : resolve(base, cd.arg);
+}
+
+/** Add the states that a `cd` run from `base` can end in. */
+function addCdOutcomes(states: ChainStates, base: string, cd: NonNullable<CdEffect>): void {
+	const target = cdTarget(base, cd);
+	if (target === undefined || !isDirectory(target)) {
+		// A target that is unknown or missing now may exist when the
+		// command runs: success lands in an unknown cwd, failure stays.
+		addOutcomes(states, base, cd.bare ? FAILURE : SUCCESS | FAILURE);
+		addOutcomes(states, UNKNOWN, cd.bare ? SUCCESS : SUCCESS | FAILURE);
+		return;
+	}
+	if (cd.bare) {
+		addOutcomes(states, target, SUCCESS);
+		return;
+	}
+	// Redirections or extra words may fail it first: both cwds stay.
+	addOutcomes(states, base, SUCCESS | FAILURE);
+	addOutcomes(states, target, SUCCESS | FAILURE);
+}
+
+/** What the command being scanned does to the chain: its `cd`, whether it is piped, and a constant outcome. */
+type CommandEffect = { cd: CdEffect; piped: boolean; constant: number | undefined };
+
+/**
+ * The states after a command with `effect` runs from each cwd in `exec`, merged with
+ * the join-skipped `carried` states.
+ */
+function mergeCommandOutcomes(carried: ChainStates, exec: readonly string[], { cd, piped, constant }: CommandEffect): ChainStates {
+	const merged: ChainStates = new Map(carried);
+	if (cd && !piped) {
+		for (const base of exec) addCdOutcomes(merged, base, cd);
+	} else {
+		// The constant builtins `true`, `:`, and `false` pin the outcome.
+		const outcomes = constant !== undefined && !piped ? constant : SUCCESS | FAILURE;
+		for (const base of exec) addOutcomes(merged, base, outcomes);
+	}
+	return merged;
+}
+
+/**
+ * Reads the argument word of `cd`/`pushd`/`popd`: its text without quotes, and
+ * whether its value is unknown statically.
+ */
+class DirArgumentReader {
+	arg = "";
+	// Expansions and globs outside single quotes make the target unknown.
+	dynamic: boolean;
+	homeRelative = false;
+	j: number;
+	private readonly command: string;
+
+	constructor(command: string, start: number, dynamic: boolean) {
+		this.command = command;
+		this.j = start;
+		this.dynamic = dynamic;
+	}
+
+	read(): void {
+		this.readHome();
+		while (this.j < this.command.length && !SEPARATOR.test(this.command[this.j]) && !/[ \t]/.test(this.command[this.j])) {
+			if (!this.readPiece()) break;
 		}
-	};
+		this.markUnresolvable();
+	}
+
+	/** An empty or option argument, or one an inherited CDPATH applies to, is unknown statically. */
+	private markUnresolvable(): void {
+		if (this.arg === "" || this.arg.startsWith("-")) this.dynamic = true;
+		// An inherited CDPATH applies to a relative target that does not start with ./ or ../.
+		if (process.env.CDPATH && !isAbsolute(this.arg) && !/^\.\.?(?:\/|$)/.test(this.arg)) this.dynamic = true;
+	}
+
+	private readHome(): void {
+		const home = HOME_PREFIX.exec(this.command.slice(this.j));
+		this.homeRelative = Boolean(home);
+		if (!home) return;
+		this.arg = homeDirectory();
+		this.j += home[0].length;
+		if (home[0].startsWith('"')) this.readDoubleQuoted();
+	}
+
+	// Reads double-quoted text from just after its opening quote.
+	private readDoubleQuoted(): void {
+		const command = this.command;
+		while (this.j < command.length && command[this.j] !== '"') {
+			if (command[this.j] === "\\") this.j++;
+			if (command[this.j] === "$" || command[this.j] === "`") this.dynamic = true;
+			this.arg += command[this.j] ?? "";
+			this.j++;
+		}
+		this.j++;
+	}
+
+	/** Read one piece of the word; false when the word stops before it. */
+	private readPiece(): boolean {
+		const command = this.command;
+		const c = command[this.j];
+		if (c === "'") {
+			const quoted = readQuoted(command, this.j);
+			this.arg += quoted.text;
+			this.j = quoted.end;
+			return true;
+		}
+		if (c === '"') {
+			this.j++;
+			this.readDoubleQuoted();
+			return true;
+		}
+		if (c === "\\") {
+			this.arg += command[this.j + 1] ?? "";
+			this.j += 2;
+			return true;
+		}
+		if (c === "$" && (command[this.j + 1] === "(" || command[this.j + 1] === "{")) {
+			// A substitution: leave it to the main scan so its scope balances.
+			this.dynamic = true;
+			return false;
+		}
+		if (UNRESOLVABLE_ARG.test(c)) this.dynamic = true;
+		this.arg += c;
+		this.j++;
+		return true;
+	}
+}
+
+/**
+ * The effect of the `cd`/`pushd`/`popd` command `name` whose argument may
+ * start at `start`, whether its target is home-relative, and where its scan ends.
+ */
+function readDirCommand(command: string, start: number, name: string): { effect: NonNullable<CdEffect>; homeRelative: boolean; end: number } {
+	const j = skipBlanks(command, start);
+	if (j >= command.length || SEPARATOR.test(command[j]) || command[j] === "#") {
+		// No argument: `cd` goes home, `pushd` swaps the stack, `popd` pops it.
+		return { effect: { arg: homeDirectory(), bare: true, dynamic: name !== "cd" }, homeRelative: true, end: j };
+	}
+	const reader = new DirArgumentReader(command, j, name === "popd");
+	reader.read();
+	// Bare `cd <arg>` only: trailing words or redirections
+	// can fail the command before the cd runs.
+	const k = skipBlanks(command, reader.j);
+	const bare = k >= command.length || /[\n;|&)`#]/.test(command[k]);
+	return { effect: { arg: reader.arg, bare, dynamic: reader.dynamic }, homeRelative: reader.homeRelative, end: reader.j };
+}
+
+/** The base of the last range that starts at or before `offset`. */
+function baseAt(ranges: readonly BaseRange[], offset: number): string | undefined {
+	let low = 0;
+	let high = ranges.length - 1;
+	while (low < high) {
+		const mid = (low + high + 1) >> 1;
+		if (ranges[mid].start <= offset) low = mid;
+		else high = mid - 1;
+	}
+	return ranges[low].base;
+}
+
+/** The scan behind commandBaseLookup: one step per character class, collecting base ranges. */
+class BaseScan {
+	readonly ranges: BaseRange[];
+	scope: Scope;
+	i = 0;
+	private readonly command: string;
+	private readonly length: number;
+	private lastPushedBase: string | undefined;
+	private readonly scopes: Scope[] = [];
+	private readonly subshells: SubshellContext[] = [];
+	private atCommandStart = true;
+
+	constructor(command: string, cwd: string) {
+		this.command = command;
+		this.length = command.length;
+		this.ranges = [{ start: 0, base: cwd }];
+		this.lastPushedBase = cwd;
+		this.scope = newScope(cwd);
+	}
+
+	run(): BaseRange[] {
+		while (this.i < this.length) this.step();
+		return this.ranges;
+	}
+
+	private step(): void {
+		const ch = this.command[this.i];
+		if (BASE_STEPS.get(ch)?.(this)) return;
+		if (/\s/.test(ch)) {
+			this.i++;
+			return;
+		}
+		const dirCommand = this.atCommandStart ? DIR_COMMAND.exec(this.command.slice(this.i, this.i + 6))?.[1] : undefined;
+		if (dirCommand) this.dirCommand(dirCommand);
+		else this.word();
+	}
+
+	private pushRange(start: number, view: string | null): void {
+		const base = view ?? undefined;
+		if (base !== this.lastPushedBase) {
+			this.ranges.push({ start, base });
+			this.lastPushedBase = base;
+		}
+	}
 
 	// The proven base for a command about to be scanned: certain only when
 	// exactly one cwd executes it.
-	const execView = (): string | null => (scope.overflowed || scope.exec.length !== 1 || scope.exec[0] === UNKNOWN ? null : scope.exec[0]);
+	private execView(): string | null {
+		const scope = this.scope;
+		return scope.overflowed || scope.exec.length !== 1 || scope.exec[0] === UNKNOWN ? null : scope.exec[0];
+	}
+
 	// The proven base for unconditional text after a settle: certain only
 	// when all surviving states share one cwd.
-	const settledView = (): string | null => {
-		if (scope.overflowed || scope.states.size !== 1) return null;
-		const only = [...scope.states.keys()][0];
+	private settledView(): string | null {
+		if (this.scope.overflowed || this.scope.states.size !== 1) return null;
+		const only = [...this.scope.states.keys()][0];
 		return only === UNKNOWN ? null : only;
-	};
-
-	const capStates = () => {
-		if (scope.states.size > MAX_TRACKED_CWDS) scope.overflowed = true;
-	};
+	}
 
 	// Apply the just-completed command to its executing states and merge the
 	// join-skipped states already carried in `scope.states`. Command-local
 	// effect state clears even when nothing executes (dead branch).
-	const finalizeCommand = () => {
-		const cd = scope.pipelineCd;
-		const piped = scope.pipelinePiped;
-		const constant = scope.pipelineConst;
+	private finalizeCommand(): void {
+		const effect = this.takeCommandEffect();
+		const scope = this.scope;
+		if (scope.exec.length === 0 || scope.overflowed) return;
+		scope.states = mergeCommandOutcomes(scope.states, scope.exec, effect);
+		if (scope.states.size > MAX_TRACKED_CWDS) scope.overflowed = true;
+	}
+
+	/** The effects recorded for the command being scanned, which this clears. */
+	private takeCommandEffect(): CommandEffect {
+		const scope = this.scope;
+		const effect = { cd: scope.pipelineCd, piped: scope.pipelinePiped, constant: scope.pipelineConst };
 		scope.pipelineCd = undefined;
 		scope.pipelinePiped = false;
 		scope.pipelineConst = undefined;
-		if (scope.exec.length === 0 || scope.overflowed) return;
-		const merged: ChainStates = new Map(scope.states);
-		const add = (base: string, outcomes: number) => {
-			merged.set(base, (merged.get(base) ?? 0) | outcomes);
-		};
-		if (cd && !piped) {
-			for (const base of scope.exec) {
-				const target = cd.dynamic || (!isAbsolute(cd.arg) && base === UNKNOWN) ? undefined : isAbsolute(cd.arg) ? cd.arg : resolve(base, cd.arg);
-				if (target === undefined || !isDirectory(target)) {
-					// A target that is unknown or missing now may exist when the
-					// command runs: success lands in an unknown cwd, failure stays.
-					add(base, cd.bare ? FAILURE : SUCCESS | FAILURE);
-					add(UNKNOWN, cd.bare ? SUCCESS : SUCCESS | FAILURE);
-					continue;
-				}
-				if (cd.bare) add(target, SUCCESS);
-				else {
-					// Redirections or extra words may fail it first: both cwds stay.
-					add(base, SUCCESS | FAILURE);
-					add(target, SUCCESS | FAILURE);
-				}
-			}
-		} else if (constant !== undefined && !piped) {
-			// The constant builtins `true`, `:`, and `false` pin the outcome.
-			for (const base of scope.exec) add(base, constant);
-		} else {
-			for (const base of scope.exec) add(base, SUCCESS | FAILURE);
-		}
-		scope.states = merged;
-		capStates();
-	};
+		return effect;
+	}
 
 	/** Select the states that execute the next command after a logical join. */
-	const joinChain = (branch: number) => {
-		finalizeCommand();
+	private joinChain(branch: number): void {
+		this.finalizeCommand();
 		const executing: string[] = [];
 		const carried: ChainStates = new Map();
-		for (const [base, outcomes] of scope.states) {
+		for (const [base, outcomes] of this.scope.states) {
 			if (outcomes & branch) executing.push(base);
 			const rest = outcomes & ~branch;
 			if (rest) carried.set(base, rest);
 		}
-		scope.states = carried;
-		scope.exec = executing;
-		scope.awaitingOperand = true;
-	};
+		this.scope.states = carried;
+		this.scope.exec = executing;
+		this.scope.awaitingOperand = true;
+	}
 
 	// Settle the end of a `;`/newline list (or restore the foreground after
 	// a background `&`): unconditional text follows.
-	const settleListBoundary = (start: number, restore: ChainStates | undefined) => {
-		finalizeCommand();
+	private settleListBoundary(start: number, restore: ChainStates | undefined): void {
+		this.finalizeCommand();
+		const scope = this.scope;
 		if (restore) scope.states = new Map(restore);
-		const view = settledView();
+		const view = this.settledView();
 		scope.listStart = new Map(scope.states);
 		scope.exec = [...scope.states.keys()];
 		scope.states = new Map();
 		scope.awaitingOperand = false;
-		pushRange(start, view);
-	};
+		this.pushRange(start, view);
+	}
 
-	// Consume the bodies of this scope's pending heredocs, starting at the
-	// current position (just past the newline that ends the header line).
-	const consumeHeredocBodies = () => {
-		for (const heredoc of scope.heredocs) {
-			while (i < length) {
-				let lineEnd = command.indexOf("\n", i);
-				if (lineEnd === -1) lineEnd = length;
-				const line = heredoc.stripTabs ? command.slice(i, lineEnd).replace(/^\t+/, "") : command.slice(i, lineEnd);
-				i = lineEnd + 1;
-				if (line === heredoc.delimiter) break;
-			}
-		}
-		scope.heredocs = [];
-	};
-
-	const openScope = (tick: boolean) => {
-		subshells.push({ atCommandStart, tick });
-		scopes.push(scope);
+	private openScope(tick: boolean): void {
+		this.subshells.push({ atCommandStart: this.atCommandStart, tick });
+		this.scopes.push(this.scope);
 		// An unproven enclosing cwd is unknown inside the subshell too.
-		const inner = execView() ?? UNKNOWN;
-		scope = {
-			states: new Map(),
-			exec: [inner],
-			listStart: new Map([[inner, SUCCESS | FAILURE]]),
-			awaitingOperand: false,
-			overflowed: false,
-			pipelinePiped: false,
-			pipelineCd: undefined,
-			pipelineConst: undefined,
-			heredocs: [],
-		};
-	};
+		this.scope = newScope(this.execView() ?? UNKNOWN);
+	}
 
-	const closeScope = () => {
-		const marker = subshells.pop();
-		const outer = scopes.pop();
-		if (outer) {
-			// Heredocs pending on the closing scope still start at the next
-			// physical newline, which belongs to the enclosing scope.
-			if (scope.heredocs.length > 0) {
-				outer.heredocs.push(...scope.heredocs.splice(0, 4 - outer.heredocs.length));
-			}
-			scope = outer;
-			if (marker) atCommandStart = marker.atCommandStart;
-			// Publish the enclosing command's view immediately: no later word
-			// may be relied on to repair the range.
-			pushRange(i + 1, execView());
+	private closeScope(): void {
+		const marker = this.subshells.pop();
+		const outer = this.scopes.pop();
+		if (!outer) return;
+		// Heredocs pending on the closing scope still start at the next
+		// physical newline, which belongs to the enclosing scope.
+		if (this.scope.heredocs.length > 0) {
+			outer.heredocs.push(...this.scope.heredocs.splice(0, MAX_PENDING_HEREDOCS - outer.heredocs.length));
 		}
-	};
+		this.scope = outer;
+		if (marker) this.atCommandStart = marker.atCommandStart;
+		// Publish the enclosing command's view immediately: no later word
+		// may be relied on to repair the range.
+		this.pushRange(this.i + 1, this.execView());
+	}
 
-	while (i < length) {
-		const ch = command[i];
+	/** Enter a subshell whose opening operator at the cursor is `width` long. */
+	private enterSubshell(tick: boolean, width: number): boolean {
+		this.openScope(tick);
+		this.i += width;
+		this.atCommandStart = true;
+		return true;
+	}
 
-		// Quoted regions hide separators. A quote that starts a command still
-		// publishes that command's view and consumes a pending join operand.
-		if (ch === "'" || ch === '"') {
-			if (atCommandStart) {
-				pushRange(i, execView());
-				atCommandStart = false;
-				scope.awaitingOperand = false;
-			}
-			if (ch === "'") {
-				const end = command.indexOf("'", i + 1);
-				i = end === -1 ? length : end + 1;
-			} else {
-				i++;
-				while (i < length && command[i] !== '"') {
-					if (command[i] === "\\") i++;
-					i++;
-				}
-				i++;
-			}
-			continue;
-		}
-		if (ch === "\\") {
-			i += 2;
-			continue;
-		}
-		if (ch === "#" && (i === 0 || /[\s\n;|&()]/.test(command[i - 1]))) {
-			// A comment after a logical operator is a continuation.
-			if (!scope.awaitingOperand) settleListBoundary(i, undefined);
-			const end = command.indexOf("\n", i);
-			i = end === -1 ? length : end;
-			continue;
-		}
+	private insideTicks(): boolean {
+		return this.subshells[this.subshells.length - 1]?.tick === true;
+	}
 
-		if (ch === "$" && command[i + 1] === "(") {
-			openScope(false);
-			i += 2;
-			atCommandStart = true;
-			continue;
-		}
-		if (ch === "(") {
-			openScope(false);
-			i++;
-			atCommandStart = true;
-			continue;
-		}
-		if (ch === "`") {
-			if (subshells[subshells.length - 1]?.tick) {
-				closeScope();
-				i++;
-				continue;
-			}
-			openScope(true);
-			i++;
-			atCommandStart = true;
-			continue;
-		}
-		if (ch === ")") {
-			// Unbalanced inside a backtick region: treat as a stray character.
-			if (!subshells[subshells.length - 1]?.tick) closeScope();
-			i++;
-			continue;
-		}
+	/** The command word starts here: publish its view and consume a pending join operand. */
+	private beginCommand(): void {
+		this.pushRange(this.i, this.execView());
+		this.atCommandStart = false;
+		this.scope.awaitingOperand = false;
+	}
 
-		if (ch === "\n") {
-			i++;
-			// A pending heredoc body starts at the next physical newline, even
-			// when the logical chain still awaits its operand; that data line
-			// is not a command.
-			if (scope.heredocs.length > 0) {
-				if (!scope.awaitingOperand) settleListBoundary(i, undefined);
-				consumeHeredocBodies();
-			} else if (!scope.awaitingOperand) {
-				settleListBoundary(i, undefined);
-			}
-			atCommandStart = true;
-			continue;
+	// Quoted regions hide separators. A quote that starts a command still
+	// publishes that command's view and consumes a pending join operand.
+	quote(): boolean {
+		if (this.atCommandStart) this.beginCommand();
+		if (this.command[this.i] === "'") {
+			const end = this.command.indexOf("'", this.i + 1);
+			this.i = end === -1 ? this.length : end + 1;
+		} else {
+			this.i = doubleQuotedEnd(this.command, this.i);
 		}
-		if (ch === ";") {
-			i++;
-			settleListBoundary(i, undefined);
-			atCommandStart = true;
-			continue;
-		}
-		if (ch === "&") {
-			if (command[i + 1] === ">") {
-				// `&>file` and `&>>file` redirect; the target scans as a word.
-				i += command[i + 2] === ">" ? 3 : 2;
-				continue;
-			}
-			if (command[i + 1] === "&") {
-				i += 2;
-				joinChain(SUCCESS);
-			} else {
-				// An asynchronous list runs in a subshell: the foreground
-				// keeps the states the list started with.
-				i++;
-				settleListBoundary(i, scope.listStart);
-			}
-			atCommandStart = true;
-			continue;
-		}
-		if (ch === "|") {
-			if (command[i + 1] === "|") {
-				i += 2;
-				joinChain(FAILURE);
-			} else {
-				// Pipeline stages run in subshells; a cd anywhere in the
-				// pipeline cannot leak to following commands, and only the last
-				// stage's outcome is observable. `|&` is one pipeline operator.
-				i += command[i + 1] === "&" ? 2 : 1;
-				scope.pipelinePiped = true;
-				scope.pipelineCd = undefined;
-				scope.pipelineConst = undefined;
-			}
-			atCommandStart = true;
-			continue;
-		}
+		return true;
+	}
 
+	escape(): boolean {
+		this.i += 2;
+		return true;
+	}
+
+	comment(): boolean {
+		if (this.i > 0 && !/[\s\n;|&()]/.test(this.command[this.i - 1])) return false;
+		// A comment after a logical operator is a continuation.
+		if (!this.scope.awaitingOperand) this.settleListBoundary(this.i, undefined);
+		const end = this.command.indexOf("\n", this.i);
+		this.i = end === -1 ? this.length : end;
+		return true;
+	}
+
+	dollar(): boolean {
+		return this.command[this.i + 1] === "(" && this.enterSubshell(false, 2);
+	}
+
+	openParen(): boolean {
+		return this.enterSubshell(false, 1);
+	}
+
+	backtick(): boolean {
+		if (!this.insideTicks()) return this.enterSubshell(true, 1);
+		this.closeScope();
+		this.i++;
+		return true;
+	}
+
+	closeParen(): boolean {
+		// Unbalanced inside a backtick region: treat as a stray character.
+		if (!this.insideTicks()) this.closeScope();
+		this.i++;
+		return true;
+	}
+
+	newline(): boolean {
+		this.i++;
+		// A pending heredoc body starts at the next physical newline, even
+		// when the logical chain still awaits its operand; that data line
+		// is not a command.
+		if (!this.scope.awaitingOperand) this.settleListBoundary(this.i, undefined);
+		this.i = skipHeredocBodies(this.command, this.i, this.scope.heredocs);
+		this.scope.heredocs = [];
+		this.atCommandStart = true;
+		return true;
+	}
+
+	semicolon(): boolean {
+		this.i++;
+		this.settleListBoundary(this.i, undefined);
+		this.atCommandStart = true;
+		return true;
+	}
+
+	ampersand(): boolean {
+		const next = this.command[this.i + 1];
+		if (next === ">") {
+			// `&>file` and `&>>file` redirect; the target scans as a word.
+			this.i += this.command[this.i + 2] === ">" ? 3 : 2;
+			return true;
+		}
+		if (next === "&") {
+			this.i += 2;
+			this.joinChain(SUCCESS);
+		} else {
+			// An asynchronous list runs in a subshell: the foreground
+			// keeps the states the list started with.
+			this.i++;
+			this.settleListBoundary(this.i, this.scope.listStart);
+		}
+		this.atCommandStart = true;
+		return true;
+	}
+
+	pipe(): boolean {
+		if (this.command[this.i + 1] === "|") {
+			this.i += 2;
+			this.joinChain(FAILURE);
+			this.atCommandStart = true;
+			return true;
+		}
+		// Pipeline stages run in subshells; a cd anywhere in the
+		// pipeline cannot leak to following commands, and only the last
+		// stage's outcome is observable. `|&` is one pipeline operator.
+		this.scope.pipelinePiped = true;
+		this.scope.pipelineCd = undefined;
+		this.scope.pipelineConst = undefined;
+		this.i += this.command[this.i + 1] === "&" ? 2 : 1;
+		this.atCommandStart = true;
+		return true;
+	}
+
+	heredocOperator(): boolean {
+		if (this.command[this.i + 1] !== "<") return false;
 		// A here-string is a word, not a heredoc: keep scanning normally.
-		if (ch === "<" && command[i + 1] === "<" && command[i + 2] === "<") {
-			i += 3;
-			continue;
+		if (this.command[this.i + 2] === "<") {
+			this.i += 3;
+			return true;
 		}
 		// Heredoc: remember the delimiter as a quote-aware word bounded by
 		// operators, keep scanning the header line (it can carry joins and
 		// more commands), and skip the body at the boundary newline.
-		if (ch === "<" && command[i + 1] === "<") {
-			i += 2;
-			const stripTabs = command[i] === "-";
-			if (stripTabs) i++;
-			while (i < length && /[ \t]/.test(command[i])) i++;
-			let delimiter = "";
-			while (i < length) {
-				const c = command[i];
-				if (c === "'" || c === '"') {
-					i++;
-					while (i < length && command[i] !== c) {
-						delimiter += command[i];
-						i++;
-					}
-					i++;
-					continue;
-				}
-				if (c === "\\") {
-					delimiter += command[i + 1] ?? "";
-					i += 2;
-					continue;
-				}
-				if (DELIMITER_STOP.test(c) || /\s/.test(c)) break;
-				delimiter += c;
-				i++;
-			}
-			if (scope.heredocs.length < 4) scope.heredocs.push({ delimiter, stripTabs });
-			continue;
-		}
+		const { heredoc, end } = readHeredocHeader(this.command, this.i + 2);
+		this.i = end;
+		if (this.scope.heredocs.length < MAX_PENDING_HEREDOCS) this.scope.heredocs.push(heredoc);
+		return true;
+	}
 
-		if (/\s/.test(ch)) {
-			i++;
-			continue;
-		}
+	private dirCommand(name: string): void {
+		this.beginCommand();
+		const { effect, homeRelative, end } = readDirCommand(this.command, this.i + name.length, name);
+		// HOME or CDPATH named earlier in this command: a home-relative or relative target is unknown.
+		const varsNamed = (homeRelative || !isAbsolute(effect.arg)) && MENTIONS_DIR_VARS.test(this.command.slice(0, this.i));
+		this.scope.pipelineCd = varsNamed ? { ...effect, dynamic: true } : effect;
+		this.i = Math.max(end, this.i + name.length);
+	}
 
-		const dirCommand = atCommandStart ? /^(cd|pushd|popd)(?=$|[\s;|&()<>`"'])/.exec(command.slice(i, i + 6))?.[1] : undefined;
-		if (dirCommand) {
-			pushRange(i, execView());
-			let j = i + dirCommand.length;
-			while (j < length && /[ \t]/.test(command[j])) j++;
-			// No argument: `cd` goes home, `pushd` swaps the stack, `popd` pops it.
-			let effect: CdEffect = { arg: homeDirectory(), bare: true, dynamic: dirCommand !== "cd" };
-			let homeRelative = true;
-			if (j < length && !SEPARATOR.test(command[j]) && command[j] !== "#") {
-				let arg = "";
-				// Expansions and globs outside single quotes make the target unknown.
-				let dynamic = dirCommand === "popd";
-				// Reads double-quoted text from just after its opening quote.
-				const readDoubleQuoted = () => {
-					while (j < length && command[j] !== '"') {
-						if (command[j] === "\\") j++;
-						if (command[j] === "$" || command[j] === "`") dynamic = true;
-						arg += command[j] ?? "";
-						j++;
-					}
-					j++;
-				};
-				// A leading ~, $HOME, or ${HOME} (unquoted or double-quoted) is the home directory.
-				const home = /^(?:~|"?\$HOME|"?\$\{HOME\})(?=$|[/\s;|&)`"])/.exec(command.slice(j));
-				homeRelative = Boolean(home);
-				if (home) {
-					arg = homeDirectory();
-					j += home[0].length;
-					if (home[0].startsWith('"')) readDoubleQuoted();
-				}
-				while (j < length && !SEPARATOR.test(command[j]) && !/[ \t]/.test(command[j])) {
-					const c = command[j];
-					if (c === "'") {
-						j++;
-						while (j < length && command[j] !== "'") {
-							arg += command[j];
-							j++;
-						}
-						j++;
-						continue;
-					}
-					if (c === '"') {
-						j++;
-						readDoubleQuoted();
-						continue;
-					}
-					if (c === "\\") {
-						arg += command[j + 1] ?? "";
-						j += 2;
-						continue;
-					}
-					if (c === "$" && (command[j + 1] === "(" || command[j + 1] === "{")) {
-						// A substitution: leave it to the main scan so its scope balances.
-						dynamic = true;
-						break;
-					}
-					if (UNRESOLVABLE_ARG.test(c)) dynamic = true;
-					arg += c;
-					j++;
-				}
-				if (arg === "" || arg.startsWith("-")) dynamic = true;
-				// Bare `cd <arg>` only: trailing words or redirections
-				// can fail the command before the cd runs.
-				let k = j;
-				while (k < length && /[ \t]/.test(command[k])) k++;
-				const bare = k >= length || /[\n;|&)`#]/.test(command[k]);
-				// An inherited CDPATH applies to a relative target that does not start with ./ or ../.
-				if (process.env.CDPATH && !isAbsolute(arg) && !/^\.\.?(?:\/|$)/.test(arg)) dynamic = true;
-				effect = { arg, bare, dynamic };
-			}
-			// HOME or CDPATH named earlier in this command: a home-relative or relative target is unknown.
-			if ((homeRelative || !isAbsolute(effect.arg)) && MENTIONS_DIR_VARS.test(command.slice(0, i))) effect = { ...effect, dynamic: true };
-			scope.pipelineCd = effect;
-			atCommandStart = false;
-			scope.awaitingOperand = false;
-			i = Math.max(j, i + dirCommand.length);
-			continue;
-		}
-
-		// Plain word (or redirection target), then a single stray
-		// redirection character if it stopped the word.
-		const wasCommandStart = atCommandStart;
-		if (wasCommandStart) {
-			pushRange(i, execView());
-			atCommandStart = false;
-			scope.awaitingOperand = false;
-		}
-		const wordStart = i;
-		while (i < length && !WORD_STOP.test(command[i])) i++;
-		if (wasCommandStart) {
-			const word = command.slice(wordStart, i);
-			// Pin a constant only for a complete literal builtin word followed
-			// by a boundary, whose remaining command text cannot fail it
-			// (no redirections, quotes, or expansions before the separator).
-			const bounded = i >= length || /[\s\n;|&)`]/.test(command[i]);
-			if (bounded && (word === "true" || word === ":" || word === "false")) {
-				let j = i;
-				while (j < length && !/[\n;|&)`]/.test(command[j])) j++;
-				const tail = command.slice(i, j);
-				if (!/[<>"'`$\\]/.test(tail)) {
-					scope.pipelineConst = word === "false" ? FAILURE : SUCCESS;
-				}
-			}
-		}
+	// Plain word (or redirection target), then a single stray
+	// redirection character if it stopped the word.
+	private word(): void {
+		const wasCommandStart = this.atCommandStart;
+		if (wasCommandStart) this.beginCommand();
+		const wordStart = this.i;
+		while (this.i < this.length && !WORD_STOP.test(this.command[this.i])) this.i++;
+		if (wasCommandStart) this.pinConstant(this.command.slice(wordStart, this.i));
 		// A heredoc operator directly after a word is handled at the loop top.
-		if (i < length && (command[i] === "<" || command[i] === ">") && !command.startsWith("<<", i)) {
-			i = redirectionEnd(command, i);
+		const stop = this.command[this.i];
+		if (this.i < this.length && (stop === "<" || stop === ">") && !this.command.startsWith("<<", this.i)) {
+			this.i = redirectionEnd(this.command, this.i);
 		}
 	}
 
-	return (offset: number) => {
-		let low = 0;
-		let high = ranges.length - 1;
-		while (low < high) {
-			const mid = (low + high + 1) >> 1;
-			if (ranges[mid].start <= offset) low = mid;
-			else high = mid - 1;
-		}
-		return ranges[low].base;
-	};
+	// Pin a constant only for a complete literal builtin word followed
+	// by a boundary, whose remaining command text cannot fail it
+	// (no redirections, quotes, or expansions before the separator).
+	private pinConstant(word: string): void {
+		const bounded = this.i >= this.length || /[\s\n;|&)`]/.test(this.command[this.i]);
+		if (!bounded || !CONSTANT_BUILTINS.has(word)) return;
+		let j = this.i;
+		while (j < this.length && !/[\n;|&)`]/.test(this.command[j])) j++;
+		if (/[<>"'`$\\]/.test(this.command.slice(this.i, j))) return;
+		this.scope.pipelineConst = word === "false" ? FAILURE : SUCCESS;
+	}
+}
+
+/** The BaseScan step for each character that may start structure; a step returns false to scan the character as word text. */
+const BASE_STEPS = new Map<string, (scan: BaseScan) => boolean>([
+	["'", (scan) => scan.quote()],
+	['"', (scan) => scan.quote()],
+	["\\", (scan) => scan.escape()],
+	["#", (scan) => scan.comment()],
+	["$", (scan) => scan.dollar()],
+	["(", (scan) => scan.openParen()],
+	["`", (scan) => scan.backtick()],
+	[")", (scan) => scan.closeParen()],
+	["\n", (scan) => scan.newline()],
+	[";", (scan) => scan.semicolon()],
+	["&", (scan) => scan.ampersand()],
+	["|", (scan) => scan.pipe()],
+	["<", (scan) => scan.heredocOperator()],
+]);
+
+/**
+ * Resolve `cd <dir>` segments of `command` against `cwd`.
+ *
+ * @returns A lookup returning the effective base directory for any offset of
+ * `command` — the proven cwd where one is established, `undefined` where no
+ * single cwd is proven; offsets at or before a `cd` argument keep the
+ * earlier base.
+ */
+export function commandBaseLookup(command: string, cwd: string): (offset: number) => string | undefined {
+	const ranges = new BaseScan(command, cwd).run();
+	return (offset: number) => baseAt(ranges, offset);
 }
 
 /**
@@ -661,48 +818,160 @@ export function withoutShellComments(command: string): string {
 	return result + command.slice(cursor);
 }
 
-function scanShellWords(command: string): { spans: PlainSpan[]; comments: Array<{ start: number; end: number }> } {
-	const comments: Array<{ start: number; end: number }> = [];
-	const words: Array<{ start: number; end: number; word: Word }> = [];
-	let commands = 0;
-	const frames: Frame[] = [
-		{
-			kind: "root",
-			word: null,
-			parentWord: null,
-			afterSeparator: true,
-			heredocs: [],
-			cmd: ++commands,
-			pendingRedirect: null,
-		},
-	];
-	const length = command.length;
-	let i = 0;
+type Comment = { start: number; end: number };
+type RecordedWord = { start: number; end: number; word: Word };
 
-	const frame = (): Frame => frames[frames.length - 1];
-	// SAFETY: Called only after all quote-frame branches have continued the loop.
-	const spanFrame = (): SpanFrame => frame() as SpanFrame;
+// A word is rewritable only when nothing in it or around it quoted or
+// escaped the text, and it carries no substitution structure itself.
+function eligibleOf(word: Word): boolean {
+	if (word.sub) return false;
+	for (let w: Word | null = word; w; w = w.parent) if (w.quoted) return false;
+	return word.boundary;
+}
 
-	// A word is rewritable only when nothing in it or around it quoted or
-	// escaped the text, and it carries no substitution structure itself.
-	const eligibleOf = (word: Word): boolean => {
-		if (word.sub) return false;
-		for (let w: Word | null = word; w; w = w.parent) if (w.quoted) return false;
-		return word.boundary;
-	};
+function markQuoted(word: Word): void {
+	word.quoted = true;
+}
 
-	const markQuoted = (word: Word) => {
-		word.quoted = true;
-	};
+/** The scan behind scanShellWords: a frame stack, one step per character. */
+class WordScan {
+	readonly comments: Comment[] = [];
+	readonly words: RecordedWord[] = [];
+	private commands = 0;
+	private readonly frames: Frame[];
+	private readonly command: string;
+	private readonly length: number;
+	private i = 0;
 
-	const endWord = (f: SpanFrame, end: number) => {
+	constructor(command: string) {
+		this.command = command;
+		this.length = command.length;
+		this.frames = [this.commandFrame("root", null)];
+	}
+
+	run(): void {
+		while (this.i < this.length) this.step();
+		// Emit the words still open at end of input, innermost first.
+		for (let k = this.frames.length - 1; k >= 0; k--) {
+			const f = this.frames[k];
+			if (isSpanFrame(f)) this.endWord(f, this.length);
+		}
+	}
+
+	private frame(): Frame {
+		return this.frames[this.frames.length - 1];
+	}
+
+	private commandFrame(kind: SpanFrameKind, parentWord: Word | null): SpanFrame {
+		return { kind, word: null, parentWord, afterSeparator: true, heredocs: [], cmd: ++this.commands, pendingRedirect: null };
+	}
+
+	private pushCommandFrame(kind: SpanFrameKind, parentWord: Word | null): void {
+		this.frames.push(this.commandFrame(kind, parentWord));
+	}
+
+	private step(): void {
+		const f = this.frame();
+		const ch = this.command[this.i];
+		switch (f.kind) {
+			case "sq":
+				this.singleQuoted(ch);
+				return;
+			case "ansi":
+				this.ansiQuoted(ch);
+				return;
+			case "dq":
+			case "loc":
+				this.doubleQuoted(f, ch);
+				return;
+			case "param":
+				this.parameter(f, ch);
+				return;
+			default:
+				this.commandText(f, ch);
+		}
+	}
+
+	private singleQuoted(ch: string): void {
+		if (ch === "'") this.frames.pop();
+		this.i++;
+	}
+
+	private ansiQuoted(ch: string): void {
+		// Backslash escapes stay inside ANSI-C text, so \' does not close it.
+		if (ch === "\\") {
+			this.i += 2;
+			return;
+		}
+		this.singleQuoted(ch);
+	}
+
+	private doubleQuoted(f: QuoteFrame, ch: string): void {
+		if (ch === "\\") {
+			this.i += 2;
+			return;
+		}
+		if (ch === '"') {
+			this.frames.pop();
+			this.i++;
+			return;
+		}
+		if (this.nestedExpansion(f)) return;
+		if (ch === "`") this.pushCommandFrame("tick", f.word ?? f.parentWord);
+		this.i++;
+	}
+
+	private parameter(f: QuoteFrame, ch: string): void {
+		if (ch === "}") {
+			this.frames.pop();
+			this.i++;
+			return;
+		}
+		if (ch === "'" || ch === '"') {
+			if (f.word) markQuoted(f.word);
+			this.frames.push({ kind: ch === "'" ? "sq" : "dq", word: f.word, parentWord: f.parentWord });
+			this.i++;
+			return;
+		}
+		if (this.nestedExpansion(f)) return;
+		this.i += ch === "\\" ? 2 : 1;
+	}
+
+	/** A `$(...)` or `${...}` inside a quote frame: open its frame. */
+	private nestedExpansion(f: QuoteFrame): boolean {
+		if (this.command[this.i] !== "$") return false;
+		const next = this.command[this.i + 1];
+		if (next === "(") this.pushCommandFrame("group", f.word ?? f.parentWord);
+		else if (next === "{") this.frames.push({ kind: "param", word: f.word, parentWord: f.parentWord });
+		else return false;
+		this.i += 2;
+		return true;
+	}
+
+	// Command text: root, group, or backtick region.
+	private commandText(f: SpanFrame, ch: string): void {
+		if (COMMAND_TEXT_STEPS.get(ch)?.(this, f)) return;
+		if (/\s/.test(ch)) {
+			this.endWord(f, this.i);
+			this.i++;
+			f.afterSeparator = true;
+			return;
+		}
+		// Plain word content.
+		this.openWord(f, this.i);
+		this.i++;
+	}
+
+	private endWord(f: SpanFrame, end: number): void {
 		if (f.word) {
-			words.push({ start: f.word.start, end, word: f.word });
+			this.words.push({ start: f.word.start, end, word: f.word });
 			f.word = null;
 		}
-	};
+	}
 
-	const startWord = (f: SpanFrame, at: number): Word => {
+	// The word in progress in this frame, started here when none is open.
+	private openWord(f: SpanFrame, at: number): Word {
+		if (f.word) return f.word;
 		const word: Word = {
 			start: at,
 			boundary: f.afterSeparator,
@@ -716,354 +985,221 @@ function scanShellWords(command: string): { spans: PlainSpan[]; comments: Array<
 		f.pendingRedirect = null;
 		f.word = word;
 		return word;
-	};
-	// The word in progress in this frame, started here when none is open.
-	const openWord = (f: SpanFrame, at: number): Word => f.word ?? startWord(f, at);
+	}
 
 	// A list or pipeline operator ends the simple command.
-	const endCommand = (f: SpanFrame) => {
-		f.cmd = ++commands;
+	private endCommand(f: SpanFrame): void {
+		f.cmd = ++this.commands;
 		f.pendingRedirect = null;
-	};
+	}
 
 	// A redirection operator at the cursor: a word directly before it that
 	// is all digits names a file descriptor, not an argument.
-	const redirect = (f: SpanFrame, kind: Redirect) => {
-		if (f.word && !f.word.quoted && !f.word.sub && /^\d+$/.test(command.slice(f.word.start, i))) f.word.fd = true;
-		endWord(f, i);
+	private redirect(f: SpanFrame, kind: Redirect): void {
+		if (f.word && !f.word.quoted && !f.word.sub && /^\d+$/.test(this.command.slice(f.word.start, this.i))) f.word.fd = true;
+		this.endWord(f, this.i);
 		f.pendingRedirect = kind;
-	};
+	}
 
-	// Consume this frame's pending heredoc bodies from the cursor (just past
-	// the newline that ends the header line) to each delimiter line.
-	const consumeHeredocBodies = (f: SpanFrame) => {
-		for (const heredoc of f.heredocs) {
-			while (i < length) {
-				let lineEnd = command.indexOf("\n", i);
-				if (lineEnd === -1) lineEnd = length;
-				const line = heredoc.stripTabs ? command.slice(i, lineEnd).replace(/^\t+/, "") : command.slice(i, lineEnd);
-				i = lineEnd + 1;
-				if (line === heredoc.delimiter) break;
-			}
-		}
-		f.heredocs = [];
-	};
+	closeParen(f: SpanFrame): boolean {
+		this.endWord(f, this.i);
+		if (f.kind === "group") this.closeGroup(f);
+		// Unbalanced (at the top or inside a backtick region): it breaks the
+		// word like an operator, but closes nothing and never starts a new word.
+		else f.afterSeparator = false;
+		this.i++;
+		return true;
+	}
 
-	while (i < length) {
-		const f = frame();
-		const ch = command[i];
+	private closeGroup(f: SpanFrame): void {
+		this.frames.pop();
+		// Heredocs pending here still start at the enclosing command
+		// frame's next newline.
+		const pending = f.heredocs;
+		if (pending.length > 0) {
+			f.heredocs = [];
+			for (let k = this.frames.length - 1; k >= 0 && pending.length > 0; k--) {
+				const outer = this.frames[k];
+				if (isSpanFrame(outer)) outer.heredocs.push(...pending.splice(0, Math.max(0, MAX_PENDING_HEREDOCS - outer.heredocs.length)));
+			}
+		}
+		const outer = this.frame();
+		if (isSpanFrame(outer)) outer.afterSeparator = false;
+	}
 
-		if (f.kind === "sq") {
-			if (ch === "'") frames.pop();
-			i++;
-			continue;
-		}
-		if (f.kind === "ansi") {
-			// Backslash escapes stay inside ANSI-C text, so \' does not close it.
-			if (ch === "\\") {
-				i += 2;
-				continue;
-			}
-			if (ch === "'") frames.pop();
-			i++;
-			continue;
-		}
-		if (f.kind === "dq" || f.kind === "loc") {
-			if (ch === "\\") {
-				i += 2;
-				continue;
-			}
-			if (ch === '"') {
-				frames.pop();
-				i++;
-				continue;
-			}
-			if (ch === "$" && command[i + 1] === "(") {
-				frames.push({
-					kind: "group",
-					word: null,
-					parentWord: f.word ?? f.parentWord,
-					afterSeparator: true,
-					heredocs: [],
-					cmd: ++commands,
-					pendingRedirect: null,
-				});
-				i += 2;
-				continue;
-			}
-			if (ch === "$" && command[i + 1] === "{") {
-				frames.push({ kind: "param", word: f.word, parentWord: f.parentWord });
-				i += 2;
-				continue;
-			}
-			if (ch === "`") {
-				frames.push({
-					kind: "tick",
-					word: null,
-					parentWord: f.word ?? f.parentWord,
-					afterSeparator: true,
-					heredocs: [],
-					cmd: ++commands,
-					pendingRedirect: null,
-				});
-				i++;
-				continue;
-			}
-			i++;
-			continue;
-		}
-		if (f.kind === "param") {
-			if (ch === "}") {
-				frames.pop();
-				i++;
-				continue;
-			}
-			if (ch === "'") {
-				if (f.word) markQuoted(f.word);
-				frames.push({ kind: "sq", word: f.word, parentWord: f.parentWord });
-				i++;
-				continue;
-			}
-			if (ch === '"') {
-				if (f.word) markQuoted(f.word);
-				frames.push({ kind: "dq", word: f.word, parentWord: f.parentWord });
-				i++;
-				continue;
-			}
-			if (ch === "$" && command[i + 1] === "(") {
-				frames.push({
-					kind: "group",
-					word: null,
-					parentWord: f.word ?? f.parentWord,
-					afterSeparator: true,
-					heredocs: [],
-					cmd: ++commands,
-					pendingRedirect: null,
-				});
-				i += 2;
-				continue;
-			}
-			if (ch === "$" && command[i + 1] === "{") {
-				frames.push({ kind: "param", word: f.word, parentWord: f.parentWord });
-				i += 2;
-				continue;
-			}
-			if (ch === "\\") {
-				i += 2;
-				continue;
-			}
-			i++;
-			continue;
-		}
-
-		// Command text: root, group, or backtick region.
-		const sf = spanFrame();
+	backtick(f: SpanFrame): boolean {
 		if (f.kind === "tick") {
-			if (ch === "`") {
-				endWord(sf, i);
-				frames.pop();
-				i++;
-				continue;
-			}
-			if (ch === ")") {
-				// Unbalanced inside a backtick region: it breaks the word like
-				// an operator, but closes nothing and never starts a new word.
-				endWord(sf, i);
-				sf.afterSeparator = false;
-				i++;
-				continue;
-			}
-		} else if (ch === ")") {
-			endWord(sf, i);
-			if (f.kind === "group") {
-				frames.pop();
-				// Heredocs pending here still start at the enclosing command
-				// frame's next newline.
-				const pending = sf.heredocs;
-				if (pending.length > 0) {
-					sf.heredocs = [];
-					for (let k = frames.length - 1; k >= 0; k--) {
-						const outer = frames[k];
-						if (isSpanFrame(outer)) {
-							const room = Math.max(0, 4 - outer.heredocs.length);
-							outer.heredocs.push(...pending.splice(0, room));
-							if (pending.length === 0) break;
-						}
-					}
-				}
-				if (isSpanFrame(frame())) spanFrame().afterSeparator = false;
-			} else {
-				// An unbalanced closer is word-breaking but pops nothing.
-				sf.afterSeparator = false;
-			}
-			i++;
-			continue;
+			this.endWord(f, this.i);
+			this.frames.pop();
+			this.i++;
+			return true;
 		}
-
-		if (ch === "'" || ch === '"') {
-			markQuoted(openWord(sf, i));
-			frames.push({ kind: ch === "'" ? "sq" : "dq", word: sf.word, parentWord: sf.parentWord });
-			i++;
-			continue;
-		}
-		if (ch === "$") {
-			const next = command[i + 1];
-			if (next === "'" || next === '"') {
-				markQuoted(openWord(sf, i));
-				frames.push({ kind: next === "'" ? "ansi" : "loc", word: sf.word, parentWord: sf.parentWord });
-				i += 2;
-				continue;
-			}
-			if (next === "{" || next === "(") {
-				// A substitution or parameter expansion is structure, not
-				// quoting: the enclosing word stays open around it and its
-				// contents inherit only actual quoting. The word itself is
-				// not plain anymore, so no token can rewrite around the
-				// region.
-				openWord(sf, i).sub = true;
-				if (next === "{") frames.push({ kind: "param", word: sf.word, parentWord: sf.parentWord });
-				else frames.push({ kind: "group", word: null, parentWord: sf.word, afterSeparator: true, heredocs: [], cmd: ++commands, pendingRedirect: null });
-				sf.afterSeparator = false;
-				i += 2;
-				continue;
-			}
-			openWord(sf, i);
-			i++;
-			continue;
-		}
-		if (ch === "`") {
-			// Like a substitution: structure inside the word, not a quote.
-			openWord(sf, i).sub = true;
-			frames.push({ kind: "tick", word: null, parentWord: sf.word, afterSeparator: true, heredocs: [], cmd: ++commands, pendingRedirect: null });
-			sf.afterSeparator = false;
-			i++;
-			continue;
-		}
-		if (ch === "(") {
-			endWord(sf, i);
-			frames.push({ kind: "group", word: null, parentWord: sf.parentWord, afterSeparator: true, heredocs: [], cmd: ++commands, pendingRedirect: null });
-			sf.afterSeparator = false;
-			i++;
-			continue;
-		}
-		// A comment starts only where a new word may start; `x\ #` stays a word.
-		if (ch === "#" && sf.word === null && sf.afterSeparator) {
-			const end = command.indexOf("\n", i);
-			comments.push({ start: i, end: end === -1 ? length : end });
-			i = end === -1 ? length : end;
-			continue;
-		}
-		if (ch === "\n") {
-			endWord(sf, i);
-			endCommand(sf);
-			i++;
-			if (sf.heredocs.length > 0) consumeHeredocBodies(sf);
-			sf.afterSeparator = true;
-			continue;
-		}
-		if (ch === "<") {
-			if (command[i + 1] === "<" && command[i + 2] === "<") {
-				// A here-string is a word: skip the operator and let the
-				// operand scan as ordinary word text (data, not a file).
-				redirect(sf, "data");
-				i += 3;
-				sf.afterSeparator = true;
-				continue;
-			}
-			endWord(sf, i);
-			if (command[i + 1] === "<") {
-				// Heredoc: remember the delimiter as a quote-aware word bounded
-				// by operators; the body is data consumed at the boundary
-				// newline. The header line keeps scanning (it can carry joins
-				// and more commands).
-				i += 2;
-				const stripTabs = command[i] === "-";
-				if (stripTabs) i++;
-				while (i < length && /[ \t]/.test(command[i])) i++;
-				let delimiter = "";
-				while (i < length) {
-					const c = command[i];
-					if (c === "'" || c === '"') {
-						i++;
-						while (i < length && command[i] !== c) {
-							delimiter += command[i];
-							i++;
-						}
-						i++;
-						continue;
-					}
-					if (c === "\\") {
-						delimiter += command[i + 1] ?? "";
-						i += 2;
-						continue;
-					}
-					if (DELIMITER_STOP.test(c) || /\s/.test(c)) break;
-					delimiter += c;
-					i++;
-				}
-				if (sf.heredocs.length < 4) sf.heredocs.push({ delimiter, stripTabs });
-				sf.afterSeparator = true;
-				continue;
-			}
-			// `<file` reads; `<&n` and `<>file` are not plain reads.
-			redirect(sf, command[i + 1] === "&" || command[i + 1] === ">" ? "out" : "in");
-			i = redirectionEnd(command, i);
-			sf.afterSeparator = true;
-			continue;
-		}
-		if (ch === ">" || (ch === "&" && command[i + 1] === ">")) {
-			// `>`, `>>`, `>&`, `>|`, `&>`, `&>>`: the target is written.
-			redirect(sf, "out");
-			i = ch === "&" ? i + (command[i + 2] === ">" ? 3 : 2) : redirectionEnd(command, i);
-			sf.afterSeparator = true;
-			continue;
-		}
-		if (ch === ";" || ch === "&" || ch === "|") {
-			endWord(sf, i);
-			endCommand(sf);
-			i += command[i + 1] === ch || (ch === "|" && command[i + 1] === "&") ? 2 : 1;
-			sf.afterSeparator = true;
-			continue;
-		}
-		if (/\s/.test(ch)) {
-			endWord(sf, i);
-			i++;
-			sf.afterSeparator = true;
-			continue;
-		}
-		if (ch === "\\") {
-			if (command[i + 1] === "\n") {
-				// Line continuation: bash removes the pair before word
-				// splitting, so word and boundary state carry across it.
-				i += 2;
-				continue;
-			}
-			markQuoted(openWord(sf, i));
-			i += 2;
-			continue;
-		}
-
-		// Plain word content.
-		openWord(sf, i);
-		i++;
+		// Like a substitution: structure inside the word, not a quote.
+		this.openWord(f, this.i).sub = true;
+		this.pushCommandFrame("tick", f.word);
+		f.afterSeparator = false;
+		this.i++;
+		return true;
 	}
-	// Emit the words still open at end of input, innermost first.
-	for (let k = frames.length - 1; k >= 0; k--) {
-		const f = frames[k];
-		if (isSpanFrame(f)) endWord(f, length);
+
+	quote(f: SpanFrame, ch: string): boolean {
+		markQuoted(this.openWord(f, this.i));
+		this.frames.push({ kind: ch === "'" ? "sq" : "dq", word: f.word, parentWord: f.parentWord });
+		this.i++;
+		return true;
 	}
+
+	dollar(f: SpanFrame): boolean {
+		const next = this.command[this.i + 1];
+		if (next === "'" || next === '"') {
+			markQuoted(this.openWord(f, this.i));
+			this.frames.push({ kind: next === "'" ? "ansi" : "loc", word: f.word, parentWord: f.parentWord });
+			this.i += 2;
+			return true;
+		}
+		if (next !== "{" && next !== "(") return false;
+		// A substitution or parameter expansion is structure, not
+		// quoting: the enclosing word stays open around it and its
+		// contents inherit only actual quoting. The word itself is
+		// not plain anymore, so no token can rewrite around the
+		// region.
+		this.openWord(f, this.i).sub = true;
+		if (next === "{") this.frames.push({ kind: "param", word: f.word, parentWord: f.parentWord });
+		else this.pushCommandFrame("group", f.word);
+		f.afterSeparator = false;
+		this.i += 2;
+		return true;
+	}
+
+	openParen(f: SpanFrame): boolean {
+		this.endWord(f, this.i);
+		this.pushCommandFrame("group", f.parentWord);
+		f.afterSeparator = false;
+		this.i++;
+		return true;
+	}
+
+	// A comment starts only where a new word may start; `x\ #` stays a word.
+	comment(f: SpanFrame): boolean {
+		if (f.word !== null || !f.afterSeparator) return false;
+		const end = this.command.indexOf("\n", this.i);
+		this.comments.push({ start: this.i, end: end === -1 ? this.length : end });
+		this.i = end === -1 ? this.length : end;
+		return true;
+	}
+
+	newline(f: SpanFrame): boolean {
+		this.endWord(f, this.i);
+		this.endCommand(f);
+		this.i = skipHeredocBodies(this.command, this.i + 1, f.heredocs);
+		f.heredocs = [];
+		f.afterSeparator = true;
+		return true;
+	}
+
+	lessThan(f: SpanFrame): boolean {
+		const next = this.command[this.i + 1];
+		if (next === "<" && this.command[this.i + 2] === "<") {
+			// A here-string is a word: skip the operator and let the
+			// operand scan as ordinary word text (data, not a file).
+			this.redirect(f, "data");
+			this.i += 3;
+			f.afterSeparator = true;
+			return true;
+		}
+		this.endWord(f, this.i);
+		if (next === "<") {
+			// Heredoc: remember the delimiter as a quote-aware word bounded
+			// by operators; the body is data consumed at the boundary
+			// newline. The header line keeps scanning (it can carry joins
+			// and more commands).
+			const { heredoc, end } = readHeredocHeader(this.command, this.i + 2);
+			this.i = end;
+			if (f.heredocs.length < MAX_PENDING_HEREDOCS) f.heredocs.push(heredoc);
+			f.afterSeparator = true;
+			return true;
+		}
+		// `<file` reads; `<&n` and `<>file` are not plain reads.
+		this.redirect(f, next === "&" || next === ">" ? "out" : "in");
+		this.i = redirectionEnd(this.command, this.i);
+		f.afterSeparator = true;
+		return true;
+	}
+
+	// `>`, `>>`, `>&`, `>|`, `&>`, `&>>`: the target is written.
+	greaterThan(f: SpanFrame): boolean {
+		this.redirect(f, "out");
+		this.i = redirectionEnd(this.command, this.i);
+		f.afterSeparator = true;
+		return true;
+	}
+
+	ampersand(f: SpanFrame): boolean {
+		if (this.command[this.i + 1] !== ">") return this.listOperator(f, "&");
+		this.redirect(f, "out");
+		this.i += this.command[this.i + 2] === ">" ? 3 : 2;
+		f.afterSeparator = true;
+		return true;
+	}
+
+	listOperator(f: SpanFrame, ch: string): boolean {
+		this.endWord(f, this.i);
+		this.endCommand(f);
+		const next = this.command[this.i + 1];
+		this.i += next === ch || (ch === "|" && next === "&") ? 2 : 1;
+		f.afterSeparator = true;
+		return true;
+	}
+
+	escape(f: SpanFrame): boolean {
+		if (this.command[this.i + 1] === "\n") {
+			// Line continuation: bash removes the pair before word
+			// splitting, so word and boundary state carry across it.
+			this.i += 2;
+			return true;
+		}
+		markQuoted(this.openWord(f, this.i));
+		this.i += 2;
+		return true;
+	}
+}
+
+/**
+ * The WordScan step for each character that may start structure in command
+ * text; a step returns false to scan the character as plain word content.
+ */
+const COMMAND_TEXT_STEPS = new Map<string, (scan: WordScan, f: SpanFrame) => boolean>([
+	[")", (scan, f) => scan.closeParen(f)],
+	["`", (scan, f) => scan.backtick(f)],
+	["'", (scan, f) => scan.quote(f, "'")],
+	['"', (scan, f) => scan.quote(f, '"')],
+	["$", (scan, f) => scan.dollar(f)],
+	["(", (scan, f) => scan.openParen(f)],
+	["#", (scan, f) => scan.comment(f)],
+	["\n", (scan, f) => scan.newline(f)],
+	["<", (scan, f) => scan.lessThan(f)],
+	[">", (scan, f) => scan.greaterThan(f)],
+	["&", (scan, f) => scan.ampersand(f)],
+	[";", (scan, f) => scan.listOperator(f, ";")],
+	["|", (scan, f) => scan.listOperator(f, "|")],
+	["\\", (scan, f) => scan.escape(f)],
+]);
+
+function scanShellWords(command: string): { spans: PlainSpan[]; comments: Comment[] } {
+	const scan = new WordScan(command);
+	scan.run();
 	// Decide only after every enclosing word is complete: a late quote suffix
 	// must also protect words inside an earlier substitution.
-	const { positions, scripts, understood } = readOrExecWords(command, words);
+	const { positions, scripts, understood } = readOrExecWords(command, scan.words);
 	return {
-		spans: words.map(({ start, end, word }) => ({
+		spans: scan.words.map(({ start, end, word }) => ({
 			start,
 			end,
 			eligible: eligibleOf(word),
 			position: understood && positions.has(word),
 			script: understood && scripts.has(word),
 		})),
-		comments,
+		comments: scan.comments,
 	};
 }
 
@@ -1319,62 +1455,95 @@ const OUTPUT_OPTIONS = new Set(["o", "out", "output", "outfile", "output-file", 
 
 type Arg = { text: string; word: Word; start: number };
 
+/** Whether a table option takes a value: data or a file. */
+function takesValue(table: OptionTable, option: string): boolean {
+	return Boolean(table.values?.includes(option) || table.files?.includes(option));
+}
+
+/** Whether an argument is an option word: it starts with `-` and is not `-` alone. */
+function isOptionWord(text: string): boolean {
+	return text.startsWith("-") && text !== "-";
+}
+
+/** An option word that needs handling: the option, and whether its value is attached to the word. */
+type TableOption = { option: string; attached: boolean };
+
+/**
+ * An option word read by the table: the option that takes a value, "flags" when the word
+ * only sets flags, or undefined when the table does not know it.
+ */
+function tableOption(table: OptionTable, text: string): TableOption | "flags" | undefined {
+	if (text.startsWith("--")) {
+		const option = text.split("=")[0]!;
+		const attached = text.includes("=");
+		if (table.flags.includes(option) && !attached) return "flags";
+		if (!takesValue(table, option) && !table.pairs?.includes(option)) return undefined;
+		return { option, attached };
+	}
+	// A short cluster (`-rn`, `-C3`): flags, then at most one value-taking option.
+	for (let at = 1; at < text.length; at++) {
+		const flag = "-" + text[at];
+		if (table.flags.includes(flag)) continue;
+		if (!takesValue(table, flag)) return undefined;
+		return { option: flag, attached: at + 1 < text.length };
+	}
+	return "flags";
+}
+
+/**
+ * Record the file word of a value-taking option.
+ *
+ * @returns How many following words the option consumes, or undefined when its form is
+ * not one the guard knows.
+ */
+function consumeOptionValue(table: OptionTable, { option, attached }: TableOption, arg: Arg, value: Arg | undefined, files: Word[]): number | undefined {
+	if (table.pairs?.includes(option)) return attached ? undefined : 2;
+	if (attached) {
+		// `--file=x` keeps its word (the part after = can be rewritten); `-fx` is no plain path token.
+		if (table.files?.includes(option) && arg.text.startsWith("--")) files.push(arg.word);
+		return 0;
+	}
+	if (value && table.files?.includes(option)) files.push(value.word);
+	return 1;
+}
+
 /**
  * A tool's arguments read by its option table: the positionals, the words of file-valued
  * options, and whether an option gave the pattern. Undefined when an option is not in the
  * table: nothing about the command is proven then.
  */
 function scanOptions(table: OptionTable, args: readonly Arg[]): { operands: Word[]; files: Word[]; patternGiven: boolean } | undefined {
-	const valued = (option: string) => Boolean(table.values?.includes(option) || table.files?.includes(option));
 	const operands: Word[] = [];
 	const files: Word[] = [];
 	let patternGiven = false;
 	let optionsEnded = false;
 	for (let index = 0; index < args.length; index++) {
-		const { text, word } = args[index]!;
-		if (optionsEnded || !text.startsWith("-") || text === "-") {
-			operands.push(word);
+		const arg = args[index]!;
+		if (optionsEnded || !isOptionWord(arg.text)) {
+			operands.push(arg.word);
 			continue;
 		}
-		if (text === "--") {
+		if (arg.text === "--") {
 			optionsEnded = true;
 			continue;
 		}
-		let option = "";
-		let attached = false;
-		if (text.startsWith("--")) {
-			option = text.split("=")[0]!;
-			attached = text.includes("=");
-			if (table.flags.includes(option) && !attached) continue;
-			if (!valued(option) && !table.pairs?.includes(option)) return undefined;
-		} else {
-			// A short cluster (`-rn`, `-C3`): flags, then at most one value-taking option.
-			for (let at = 1; at < text.length; at++) {
-				const flag = "-" + text[at];
-				if (table.flags.includes(flag)) continue;
-				if (!valued(flag)) return undefined;
-				option = flag;
-				attached = at + 1 < text.length;
-				break;
-			}
-			if (!option) continue;
-		}
-		if (table.pattern?.includes(option)) patternGiven = true;
-		if (table.pairs?.includes(option)) {
-			if (attached) return undefined;
-			index += 2;
-			continue;
-		}
-		if (attached) {
-			// `--file=x` keeps its word (the part after = can be rewritten); `-fx` is no plain path token.
-			if (table.files?.includes(option) && text.startsWith("--")) files.push(word);
-			continue;
-		}
-		const value = args[index + 1];
-		if (value && table.files?.includes(option)) files.push(value.word);
-		index++;
+		const read = tableOption(table, arg.text);
+		if (read === undefined) return undefined;
+		if (read === "flags") continue;
+		if (table.pattern?.includes(read.option)) patternGiven = true;
+		const consumed = consumeOptionValue(table, read, arg, args[index + 1], files);
+		if (consumed === undefined) return undefined;
+		index += consumed;
 	}
 	return { operands, files, patternGiven };
+}
+
+/** How many words at `index` are a harmless leading word of the interpreter: 0 when none is. */
+function leadingWordCount(spec: Interpreter, args: readonly Arg[], index: number): number {
+	const text = args[index]!.text;
+	if (spec.flags?.test(text) || (index === 0 && spec.words?.includes(text))) return 1;
+	if (spec.pipefail && /^-[eulxn]*o$/.test(text) && args[index + 1]?.text === "pipefail") return 2;
+	return 0;
 }
 
 /**
@@ -1384,10 +1553,9 @@ function scanOptions(table: OptionTable, args: readonly Arg[]): { operands: Word
 function interpreterScript(spec: Interpreter, args: readonly Arg[]): number | undefined {
 	let index = 0;
 	while (index < args.length) {
-		const text = args[index]!.text;
-		if (spec.flags?.test(text) || (index === 0 && spec.words?.includes(text))) index++;
-		else if (spec.pipefail && /^-[eulxn]*o$/.test(text) && args[index + 1]?.text === "pipefail") index += 2;
-		else break;
+		const count = leadingWordCount(spec, args, index);
+		if (count === 0) break;
+		index += count;
 	}
 	const script = args[index];
 	return script && !/^[-+]/.test(script.text) ? index : undefined;
@@ -1406,6 +1574,66 @@ function outputOption(text: string): { attached: boolean } | undefined {
  */
 type Reading = { files: Word[]; script?: Word; tested?: Word[] };
 
+/** A PATTERN_TOOLS program: its file operands, all but the pattern unless an option gave it. */
+function patternToolPositions(program: string, tool: OptionTable, args: readonly Arg[]): Reading | undefined {
+	// A sed script can write (`w FILE`) or run commands (`e`): an expanded one may name a skill file.
+	if (program === "sed" && args.some(({ text }) => EXPANSION.test(text))) return undefined;
+	const scan = scanOptions(tool, args);
+	if (!scan) return undefined;
+	return { files: [...scan.files, ...(scan.patternGiven ? scan.operands : scan.operands.slice(1))] };
+}
+
+/** `cp`: every operand but the destination is read; the destination is created. */
+function copyPositions(args: readonly Arg[], created: Array<{ text: string; start: number }>): Reading | undefined {
+	const scan = scanOptions(CP, args);
+	const destination = args.at(-1);
+	// An expanded destination may name a skill file.
+	if (!scan || !destination || UNPLAIN_TARGET.test(destination.text)) return undefined;
+	created.push(destination);
+	return { files: scan.operands.slice(0, -1) };
+}
+
+/** An INTERPRETERS program: its script operand runs. */
+function interpreterPositions(interpreter: Interpreter, args: readonly Arg[]): Reading | undefined {
+	const index = interpreterScript(interpreter, args);
+	if (index === undefined) return undefined;
+	// The script may write a file its arguments name; an expanded argument may name a skill file.
+	if (args.slice(index + 1).some(({ text }) => EXPANSION.test(text))) return undefined;
+	const script = args[index]!.word;
+	return { files: [script], script };
+}
+
+/** A READERS program: every non-option argument but the value of an output option is read. */
+function readerPositions(args: readonly Arg[]): Reading | undefined {
+	const files: Word[] = [];
+	for (let index = 0; index < args.length; index++) {
+		const { text, word } = args[index]!;
+		const output = outputOption(text);
+		if (!output) {
+			if (!text.startsWith("-")) files.push(word);
+			continue;
+		}
+		// The value of an output option is never a position, and an expanded one may name a skill file.
+		const value = output.attached ? text : (args[index + 1]?.text ?? "");
+		if (EXPANSION.test(value)) return undefined;
+		if (!output.attached) index++;
+	}
+	return { files };
+}
+
+/** `test` and `[`: file operands unless the test compares strings or numbers. */
+function testPositions(args: readonly Arg[]): Reading {
+	if (args.some(({ text }) => TEST_COMPARISONS.test(text))) return { files: [] };
+	return { files: [], tested: args.filter(({ text }) => !text.startsWith("-") && text !== "]" && text !== "!").map(({ word }) => word) };
+}
+
+/** A FILTERS program: no positions; its arguments may name files it creates. */
+function filterPositions(program: string, args: readonly Arg[], created: Array<{ text: string; start: number }>): Reading | undefined {
+	if (WRITING_FILTERS.has(program) && args.some(({ text }) => EXPANSION.test(text))) return undefined;
+	if (!PRINTERS.has(program)) created.push(...args);
+	return { files: [] };
+}
+
 /**
  * The read or execute positions among one simple command's arguments, or undefined when
  * the command has a form the guard does not know, or one that may write a file the line
@@ -1414,58 +1642,17 @@ type Reading = { files: Word[]; script?: Word; tested?: Word[] };
  */
 function argumentPositions(program: string, args: readonly Arg[], created: Array<{ text: string; start: number }>): Reading | undefined {
 	const tool = PATTERN_TOOLS[program];
-	if (tool) {
-		// A sed script can write (`w FILE`) or run commands (`e`): an expanded one may name a skill file.
-		if (program === "sed" && args.some(({ text }) => EXPANSION.test(text))) return undefined;
-		const scan = scanOptions(tool, args);
-		if (!scan) return undefined;
-		return { files: [...scan.files, ...(scan.patternGiven ? scan.operands : scan.operands.slice(1))] };
-	}
-	if (program === "cp") {
-		const scan = scanOptions(CP, args);
-		const destination = args.at(-1);
-		// An expanded destination may name a skill file.
-		if (!scan || !destination || UNPLAIN_TARGET.test(destination.text)) return undefined;
-		created.push(destination);
-		return { files: scan.operands.slice(0, -1) };
-	}
+	if (tool) return patternToolPositions(program, tool, args);
+	if (program === "cp") return copyPositions(args, created);
 	const interpreter = INTERPRETERS[program];
-	if (interpreter) {
-		const index = interpreterScript(interpreter, args);
-		if (index === undefined) return undefined;
-		// The script may write a file its arguments name; an expanded argument may name a skill file.
-		if (args.slice(index + 1).some(({ text }) => EXPANSION.test(text))) return undefined;
-		const script = args[index]!.word;
-		return { files: [script], script };
-	}
-	if (READERS.has(program)) {
-		const files: Word[] = [];
-		for (let index = 0; index < args.length; index++) {
-			const { text, word } = args[index]!;
-			const output = outputOption(text);
-			if (output) {
-				// The value of an output option is never a position, and an expanded one may name a skill file.
-				const value = output.attached ? text : (args[index + 1]?.text ?? "");
-				if (EXPANSION.test(value)) return undefined;
-				if (!output.attached) index++;
-				continue;
-			}
-			if (!text.startsWith("-")) files.push(word);
-		}
-		return { files };
-	}
-	if (TESTS.has(program)) {
-		if (args.some(({ text }) => TEST_COMPARISONS.test(text))) return { files: [] };
-		return { files: [], tested: args.filter(({ text }) => !text.startsWith("-") && text !== "]" && text !== "!").map(({ word }) => word) };
-	}
-	if (FILTERS.has(program)) {
-		if (WRITING_FILTERS.has(program) && args.some(({ text }) => EXPANSION.test(text))) return undefined;
-		if (!PRINTERS.has(program)) created.push(...args);
-		return { files: [] };
-	}
+	if (interpreter) return interpreterPositions(interpreter, args);
+	if (READERS.has(program)) return readerPositions(args);
+	if (TESTS.has(program)) return testPositions(args);
+	if (FILTERS.has(program)) return filterPositions(program, args, created);
 	if (CLOSERS.has(program) && args.length === 0) return { files: [] };
 	return undefined;
 }
+
 /**
  * Wrappers that run the command after them: options that take a separate
  * value, options that change the directory or skip the run (stop), leading
@@ -1482,6 +1669,159 @@ const WRAPPERS: Record<string, Wrapper> = {
 	exec: { values: ["-a"] },
 	timeout: { values: ["-s", "-k", "--signal", "--kill-after"], positional: 1 },
 };
+
+/**
+ * Skip a wrapper's options, assignments, and leading operands from `start`.
+ *
+ * @returns The index after them, "stop" when no command runs (`command -v` only
+ * prints), or undefined when an option changes what runs or where.
+ */
+function skipWrapperArgs(name: string, wrapper: Wrapper, argv: readonly Arg[], start: number): number | "stop" | undefined {
+	let k = start;
+	let positional = wrapper.positional ?? 0;
+	while (k < argv.length) {
+		const word = argv[k].text;
+		if (wrapper.assignments && ASSIGNMENT.test(word)) {
+			k++;
+			continue;
+		}
+		if (word.startsWith("-") && word.length > 1) {
+			const width = wrapperOptionWidth(name, wrapper, word);
+			if (typeof width !== "number") return width;
+			k += width;
+			continue;
+		}
+		if (positional <= 0) break;
+		positional--;
+		k++;
+	}
+	return k;
+}
+
+/** How many words a wrapper option takes; "stop" or undefined as for skipWrapperArgs. */
+function wrapperOptionWidth(name: string, wrapper: Wrapper, word: string): number | "stop" | undefined {
+	// `command -v` only prints; any other stop option changes what runs or where.
+	if (wrapper.stop?.includes(word.split("=")[0])) return name === "command" ? "stop" : undefined;
+	return wrapper.values?.includes(word) ? 2 : 1;
+}
+
+/**
+ * The index of a simple command's command word, after leading assignments, reserved words,
+ * and WRAPPERS; "stop" when no command runs, undefined when a wrapper changes the run.
+ */
+function commandWordIndex(argv: readonly Arg[]): number | "stop" | undefined {
+	let k = 0;
+	while (k < argv.length && ASSIGNMENT.test(argv[k].text)) k++;
+	while (k < argv.length) {
+		const name = argv[k].text;
+		if (RESERVED.has(name)) {
+			k++;
+			continue;
+		}
+		const wrapper = WRAPPERS[name];
+		if (!wrapper) return k;
+		const next = skipWrapperArgs(name, wrapper, argv, k + 1);
+		if (typeof next !== "number") return next;
+		k = next;
+	}
+	return k;
+}
+
+/** What readOrExecWords collects across the simple commands of a line. */
+type LineReading = {
+	positions: Set<Word>;
+	scripts: Set<Word>;
+	// Words that may create the file they name, with their offsets (extra C).
+	created: Array<{ text: string; start: number }>;
+	tested: Word[];
+};
+
+/**
+ * Group the words by simple command, without redirection targets and file descriptor
+ * numbers; record `<file` targets in `inputs` and output targets in `created`.
+ *
+ * @returns The arguments of each simple command, or undefined when an output target is
+ * not a plain word.
+ */
+function simpleCommands(command: string, words: readonly RecordedWord[], inputs: Word[], created: LineReading["created"]): Map<number, Arg[]> | undefined {
+	const byCommand = new Map<number, Arg[]>();
+	for (const { start, end, word } of words) {
+		const text = command.slice(start, end);
+		if (word.redirect === "in") inputs.push(word);
+		if (word.redirect === "out") {
+			// A target the guard cannot read statically may name a skill file.
+			if (word.sub || UNPLAIN_TARGET.test(text)) return undefined;
+			created.push({ text, start });
+		}
+		if (word.redirect !== null || word.fd) continue;
+		const argv = byCommand.get(word.cmd) ?? [];
+		argv.push({ text, word, start });
+		byCommand.set(word.cmd, argv);
+	}
+	return byCommand;
+}
+
+/** Add one simple command's positions to `line`; false when the guard does not understand it. */
+function readSimpleCommand(argv: Arg[], line: LineReading): boolean {
+	// Words are recorded when they end: nested words can come first.
+	argv.sort((a, b) => a.start - b.start);
+	const k = commandWordIndex(argv);
+	if (k === undefined) return false;
+	if (k === "stop" || k >= argv.length) return true;
+	return readCommandWord(argv[k], argv.slice(k + 1), line);
+}
+
+/** Add the positions of a command word and its arguments to `line`; false when the guard does not understand them. */
+function readCommandWord(commandWord: Arg, args: Arg[], line: LineReading): boolean {
+	// A command word that is expanded, quoted, or escaped names a program the guard cannot know.
+	if (/[$`'"\\]/.test(commandWord.text)) return false;
+	if (commandWord.text.includes("/") && !commandWord.text.startsWith("/")) {
+		// A program run by relative path: understood only as a skill script the caller
+		// rewrites (scripts). It may write what its arguments name, so an expanded one
+		// may name a skill file.
+		if (args.some(({ text }) => EXPANSION.test(text))) return false;
+		line.positions.add(commandWord.word);
+		line.scripts.add(commandWord.word);
+		line.created.push(...args);
+		return true;
+	}
+	const program = commandWord.text.slice(commandWord.text.lastIndexOf("/") + 1);
+	const found = argumentPositions(program, args, line.created);
+	if (!found) return false;
+	line.positions.add(commandWord.word);
+	for (const word of found.files) line.positions.add(word);
+	if (found.script) line.scripts.add(found.script);
+	if (found.tested) line.tested.push(...found.tested);
+	return true;
+}
+
+/** The path a position word names: the part after its last `=`, without a leading `./`. */
+const pathOf = (text: string) => text.slice(text.lastIndexOf("=") + 1).replace(/^\.\//, "");
+
+// A tested path is rewritten only together with a read or run of the same path, so the
+// test and the use agree (`if [ -f x/y ]; then x/y; fi`); a test alone asks about the workspace.
+function addTestedPositions(command: string, words: readonly RecordedWord[], line: LineReading): void {
+	const used = new Set(words.filter(({ word }) => line.positions.has(word)).map(({ start, end }) => pathOf(command.slice(start, end))));
+	for (const { start, end, word } of words) if (line.tested.includes(word) && used.has(pathOf(command.slice(start, end)))) line.positions.add(word);
+}
+
+/**
+ * Extra C: a later occurrence of a path the command may have created is not rewritten.
+ *
+ * @returns False when that occurrence is a script word.
+ */
+function dropCreatedPositions(command: string, words: readonly RecordedWord[], line: LineReading): boolean {
+	for (const { start, end, word } of words) {
+		if (!line.positions.has(word)) continue;
+		const path = pathOf(command.slice(start, end));
+		if (line.created.some((earlier) => earlier.start < start && pathOf(earlier.text) === path)) {
+			line.positions.delete(word);
+			// A created script is not the skill's: the caller must not rewrite the line.
+			if (line.scripts.has(word)) return false;
+		}
+	}
+	return true;
+}
 
 /**
  * The words in a read or execute position, the script words among them, and whether the
@@ -1512,105 +1852,17 @@ const WRAPPERS: Record<string, Wrapper> = {
  * A simple command is the word run between list, pipeline, and newline operators,
  * `(`/`)`, and substitution bounds.
  */
-function readOrExecWords(
-	command: string,
-	words: Array<{ start: number; end: number; word: Word }>,
-): { positions: Set<Word>; scripts: Set<Word>; understood: boolean } {
-	const positions = new Set<Word>();
-	const scripts = new Set<Word>();
-	const notUnderstood = { positions, scripts, understood: false };
-	// Words that may create the file they name, with their offsets (extra C).
-	const created: Array<{ text: string; start: number }> = [];
-	const byCommand = new Map<number, Array<{ text: string; word: Word; start: number }>>();
+function readOrExecWords(command: string, words: readonly RecordedWord[]): { positions: Set<Word>; scripts: Set<Word>; understood: boolean } {
+	const line: LineReading = { positions: new Set(), scripts: new Set(), created: [], tested: [] };
+	const notUnderstood = { positions: line.positions, scripts: line.scripts, understood: false };
 	const inputs: Word[] = [];
-	const tested: Word[] = [];
-	for (const { start, end, word } of words) {
-		const text = command.slice(start, end);
-		if (word.redirect === "in") inputs.push(word);
-		if (word.redirect === "out") {
-			// A target the guard cannot read statically may name a skill file.
-			if (word.sub || UNPLAIN_TARGET.test(text)) return notUnderstood;
-			created.push({ text, start });
-		}
-		if (word.redirect !== null || word.fd) continue;
-		const argv = byCommand.get(word.cmd) ?? [];
-		argv.push({ text, word, start });
-		byCommand.set(word.cmd, argv);
-	}
-	for (const argv of byCommand.values()) {
-		// Words are recorded when they end: nested words can come first.
-		argv.sort((a, b) => a.start - b.start);
-		let k = 0;
-		while (k < argv.length && ASSIGNMENT.test(argv[k].text)) k++;
-		let stopped = false;
-		while (k < argv.length && !stopped) {
-			const name = argv[k].text;
-			if (RESERVED.has(name)) {
-				k++;
-				continue;
-			}
-			const wrapper = WRAPPERS[name];
-			if (!wrapper) break;
-			k++;
-			let positional = wrapper.positional ?? 0;
-			while (k < argv.length) {
-				const word = argv[k].text;
-				if (wrapper.assignments && ASSIGNMENT.test(word)) k++;
-				else if (word.startsWith("-") && word.length > 1) {
-					const option = word.split("=")[0];
-					if (wrapper.stop?.includes(option)) {
-						// `command -v` only prints; any other stop option changes what runs or where.
-						if (name !== "command") return notUnderstood;
-						stopped = true;
-						break;
-					}
-					k += wrapper.values?.includes(word) ? 2 : 1;
-				} else if (positional > 0) {
-					positional--;
-					k++;
-				} else break;
-			}
-		}
-		if (stopped || k >= argv.length) continue;
-		const commandWord = argv[k];
-		const args = argv.slice(k + 1);
-		// A command word that is expanded, quoted, or escaped names a program the guard cannot know.
-		if (/[$`'"\\]/.test(commandWord.text)) return notUnderstood;
-		if (commandWord.text.includes("/") && !commandWord.text.startsWith("/")) {
-			// A program run by relative path: understood only as a skill script the caller
-			// rewrites (scripts). It may write what its arguments name, so an expanded one
-			// may name a skill file.
-			if (args.some(({ text }) => EXPANSION.test(text))) return notUnderstood;
-			positions.add(commandWord.word);
-			scripts.add(commandWord.word);
-			created.push(...args);
-			continue;
-		}
-		const program = commandWord.text.slice(commandWord.text.lastIndexOf("/") + 1);
-		const found = argumentPositions(program, args, created);
-		if (!found) return notUnderstood;
-		positions.add(commandWord.word);
-		for (const word of found.files) positions.add(word);
-		if (found.script) scripts.add(found.script);
-		if (found.tested) tested.push(...found.tested);
-	}
-	for (const word of inputs) positions.add(word);
-	const pathOf = (text: string) => text.slice(text.lastIndexOf("=") + 1).replace(/^\.\//, "");
-	// A tested path is rewritten only together with a read or run of the same path, so the
-	// test and the use agree (`if [ -f x/y ]; then x/y; fi`); a test alone asks about the workspace.
-	const used = new Set(words.filter(({ word }) => positions.has(word)).map(({ start, end }) => pathOf(command.slice(start, end))));
-	for (const { start, end, word } of words) if (tested.includes(word) && used.has(pathOf(command.slice(start, end)))) positions.add(word);
-	// Extra C: a later occurrence of a path the command may have created is not rewritten.
-	for (const { start, end, word } of words) {
-		if (!positions.has(word)) continue;
-		const path = pathOf(command.slice(start, end));
-		if (created.some((earlier) => earlier.start < start && pathOf(earlier.text) === path)) {
-			positions.delete(word);
-			// A created script is not the skill's: the caller must not rewrite the line.
-			if (scripts.has(word)) return notUnderstood;
-		}
-	}
-	return { positions, scripts, understood: true };
+	const byCommand = simpleCommands(command, words, inputs, line.created);
+	if (!byCommand) return notUnderstood;
+	for (const argv of byCommand.values()) if (!readSimpleCommand(argv, line)) return notUnderstood;
+	for (const word of inputs) line.positions.add(word);
+	addTestedPositions(command, words, line);
+	if (!dropCreatedPositions(command, words, line)) return notUnderstood;
+	return { positions: line.positions, scripts: line.scripts, understood: true };
 }
 
 /**
