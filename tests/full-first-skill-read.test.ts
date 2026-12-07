@@ -1,6 +1,6 @@
 import { describe, it, expect, afterEach, afterAll, beforeAll } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { createEventBus, SessionManager, createBashTool, createReadTool, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createSkillCatalog, skillDocument } from "../src/skill-catalog";
@@ -2575,5 +2575,70 @@ describe("first reads through a substituted or redirected path", () => {
 		const after = await resumed.run("read", { path, offset: 1, limit: 2 });
 
 		expect(after.args).toEqual({ path, offset: 1, limit: 2 });
+	});
+
+	// A stored read whose path names no file now ($PI_SKILL_DIR, unresolvablePath) is recognised as a skill load by its content.
+	it("rebuilds a load from a stored $PI_SKILL_DIR read that shows the whole file, by its content", async () => {
+		const project = await setup({ [DYN_REL]: DYN_SKILL });
+		const path = join(project.root, DYN_REL);
+		// A stored native read: no redirect note, no <skill_context>, so only its content names the skill.
+		const input = { path: "$PI_SKILL_DIR/SKILL.md" };
+		await project.persist([
+			{
+				call: { id: "stored-skill-dir-read", toolName: "read", original: input, args: input, blocked: false },
+				content: [{ type: "text", text: DYN_SKILL }],
+				isError: false,
+			},
+		]);
+
+		const resumed = await setup({}, { sessionManager: project.sessionManager, root: project.root });
+		const later = await resumed.run("read", { path, offset: 1, limit: 2 });
+
+		expect(later.args).toEqual({ path, offset: 1, limit: 2 });
+		expect(later.text).not.toContain("TAIL_RULE");
+	});
+});
+
+// namesSeveralSkills: a tool other than read names SKILL.md files through the paths in its input, and each one counts.
+describe("SKILL.md files a call names", () => {
+	let root: string;
+	let alphaPath: string;
+	let betaPath: string;
+	beforeAll(() => {
+		root = realpathSync(mkdtempSync(join(tmpdir(), "pi-better-skills-several-")));
+		alphaPath = join(root, "alpha-guide", "SKILL.md");
+		betaPath = join(root, "beta-guide", "SKILL.md");
+		for (const [path, name] of [
+			[alphaPath, "alpha-guide"],
+			[betaPath, "beta-guide"],
+		]) {
+			mkdirSync(dirname(path), { recursive: true });
+			writeFileSync(path, longSkill(name, 5));
+		}
+	});
+	afterAll(() => {
+		rmSync(root, { recursive: true, force: true });
+	});
+
+	function firstReadOver(paths: string[]) {
+		const catalog = createSkillCatalog({ onCatalogChange: () => {} });
+		catalog.sync(
+			paths.map((path) => ({
+				name: "skill:" + basename(dirname(path)),
+				source: "skill" as const,
+				sourceInfo: { path, source: "local" as const, scope: "user" as const, origin: "top-level" as const },
+			})),
+		);
+		return createSkillFirstRead(catalog);
+	}
+
+	it("counts the SKILL.md paths given to a tool other than read", () => {
+		const firstRead = firstReadOver([alphaPath, betaPath]);
+		expect(firstRead.namesSeveralSkills("bash", { command: `cat ${alphaPath} ${betaPath}` }, [], root)).toBe(true);
+		expect(firstRead.namesSeveralSkills("mcp_shell", { script: `head ${alphaPath}`, extra: `wc -l ${betaPath}` }, [], root)).toBe(true);
+		expect(firstRead.namesSeveralSkills("bash", { command: `cat ${alphaPath} && wc -l ${alphaPath}` }, [], root)).toBe(false);
+		expect(firstRead.namesSeveralSkills("bash", { command: `cat ${alphaPath}` }, [{ toolName: "bash", input: { command: `cat ${betaPath}` } }], root)).toBe(
+			true,
+		);
 	});
 });
