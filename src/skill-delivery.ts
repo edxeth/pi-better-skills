@@ -669,8 +669,13 @@ export function createSkillDelivery(deps: {
 			claims.completed.add(prepend.skill.name);
 			return injectedText;
 		} catch {
+			// Released here, so the final cleanup must not release them again:
+			// another result may have reserved the same names by then.
 			residency.releaseSkills(injectionClaims);
-			for (const name of injectionClaims) claims.completed.delete(name);
+			for (const name of injectionClaims) {
+				claims.claimed.delete(name);
+				claims.completed.delete(name);
+			}
 			// Silently skip skills whose injection failed.
 			return undefined;
 		}
