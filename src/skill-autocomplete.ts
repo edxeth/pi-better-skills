@@ -46,26 +46,46 @@ type SkillAutocompleteHit = {
 	ci: number;
 };
 
-function slashTokenAtCursor(line: string, col: number, allowLineStart = false): SlashToken | undefined {
-	const slashIndex = line.lastIndexOf("/", col - 1);
-	if (slashIndex === -1) return undefined;
+function withoutSkillPrefix(query: string): string {
+	return query.startsWith("skill:") ? query.slice("skill:".length) : query;
+}
+
+/** Whether the slash at `slashIndex` may open a skill token here. */
+function slashOpensToken(line: string, slashIndex: number, allowLineStart: boolean): boolean {
 	const beforeSlash = line.slice(0, slashIndex);
-	if (beforeSlash.length > 0 && !/\s$/.test(beforeSlash)) return undefined;
+	if (beforeSlash.length > 0 && !/\s$/.test(beforeSlash)) return false;
 	// A bare `/skill:` at the start of a line: on line 0 pi's built-in slash menu
 	// owns it, so bail (defer). On later lines there is no built-in menu
 	// (pi-tui gates it to cursorLine === 0), so allow completion there.
-	if (beforeSlash.trim() === "" && !(allowLineStart && slashIndex === 0)) return undefined;
+	return beforeSlash.trim() !== "" || (allowLineStart && slashIndex === 0);
+}
+
+function slashTokenAtCursor(line: string, col: number, allowLineStart = false): SlashToken | undefined {
+	const slashIndex = line.lastIndexOf("/", col - 1);
+	if (slashIndex === -1 || !slashOpensToken(line, slashIndex, allowLineStart)) return undefined;
 	const token = line.slice(slashIndex).match(/^\/\S*/)?.[0];
 	if (!token) return undefined;
 	const end = slashIndex + token.length;
 	if (col > end) return undefined;
-	const rawQuery = line.slice(slashIndex + 1, col);
 	return {
 		prefix: line.slice(slashIndex, col),
-		query: rawQuery.startsWith("skill:") ? rawQuery.slice("skill:".length) : rawQuery,
+		query: withoutSkillPrefix(line.slice(slashIndex + 1, col)),
 		start: slashIndex,
 		end,
 	};
+}
+
+/** The one skill whose name starts with `query` (lower case); undefined when none, several, or one equal to it. */
+function uniquePrefixMatch(skills: SkillAutocompleteSkill[], query: string): SkillAutocompleteSkill | undefined {
+	let best: SkillAutocompleteSkill | undefined;
+	for (const skill of skills) {
+		const name = skill.name.toLowerCase();
+		if (!name.startsWith(query)) continue;
+		if (name === query) return undefined; // already complete
+		if (best) return undefined; // >1 prefix match -> ambiguous -> popup
+		best = skill;
+	}
+	return best;
 }
 
 function computeSkillAutocompleteHit(lines: string[], ci: number, col: number, getSkills: () => SkillAutocompleteSkill[]): SkillAutocompleteHit | null {
@@ -73,15 +93,7 @@ function computeSkillAutocompleteHit(lines: string[], ci: number, col: number, g
 	if (col !== line.length) return null;
 	const hit = slashTokenAtCursor(line, col, ci !== 0);
 	if (!hit || hit.query.length === 0 || hit.end !== line.length) return null;
-	const query = hit.query.toLowerCase();
-	let best: SkillAutocompleteSkill | undefined;
-	for (const skill of getSkills()) {
-		const name = skill.name.toLowerCase();
-		if (!name.startsWith(query)) continue;
-		if (name === query) return null; // already complete
-		if (best) return null; // >1 prefix match -> ambiguous -> popup
-		best = skill;
-	}
+	const best = uniquePrefixMatch(getSkills(), hit.query.toLowerCase());
 	if (!best) return null;
 	return {
 		ghostText: best.name.slice(hit.query.length),
@@ -100,7 +112,7 @@ function skillAutocompleteItem(skill: SkillAutocompleteSkill): AutocompleteItem 
 
 /** The ranking shared by the main editor and other extension editors. */
 export function skillSuggestions(query: string, skills: SkillAutocompleteSkill[]): AutocompleteItem[] {
-	return fuzzyFilter(skills, query.startsWith("skill:") ? query.slice(6) : query, (skill) => skill.name).map(skillAutocompleteItem);
+	return fuzzyFilter(skills, withoutSkillPrefix(query), (skill) => skill.name).map(skillAutocompleteItem);
 }
 
 function isSkillItem(item: AutocompleteItem): boolean {

@@ -78,7 +78,8 @@ function outputLineKeys(line: string): string[] {
 	return unnumbered && unnumbered !== trimmed ? [trimmed, unnumbered] : [trimmed];
 }
 
-type Run = { length: number; chars: number; start: number };
+/** `start`: the file line the run starts on; `from`: where its first output line sits, in the unit the caller passes. */
+type Run = { length: number; chars: number; start: number; from: number };
 
 /** Output lines as match keys; blank lines dropped. Split once, then test every skill. */
 type OutputLines = string[][];
@@ -110,39 +111,51 @@ function unescapeLiteral(body: string): string {
  */
 function decodeLiterals(text: string): string | undefined {
 	const decoded: string[] = [];
-	let skipDouble = false;
-	let skipSingle = false;
+	// Per quote kind: false while it can still open a literal on this line.
+	const skipped = new Map([
+		['"', false],
+		["'", false],
+	]);
 	let i = 0;
 	while (i < text.length) {
 		const char = text[i]!;
 		if (char === "\n") {
-			skipDouble = skipSingle = false;
+			for (const quote of skipped.keys()) skipped.set(quote, false);
 			i++;
 			continue;
 		}
-		if ((char !== '"' || skipDouble) && (char !== "'" || skipSingle)) {
+		if (skipped.get(char) !== false) {
 			i++;
 			continue;
 		}
-		let j = i + 1;
-		let escaped = false;
-		while (j < text.length && text[j] !== char && text[j] !== "\n") {
-			if (text[j] === "\\") {
-				escaped = true;
-				j++;
-			}
-			j++;
-		}
-		if (j < text.length && text[j] === char) {
-			if (escaped) decoded.push(unescapeLiteral(text.slice(i + 1, j)));
-			i = j + 1;
-		} else {
-			if (char === '"') skipDouble = true;
-			else skipSingle = true;
+		const literal = scanLiteral(text, i);
+		if (!literal.closed) {
+			skipped.set(char, true);
 			i++;
+			continue;
 		}
+		if (literal.escaped) decoded.push(unescapeLiteral(text.slice(i + 1, literal.end)));
+		i = literal.end + 1;
 	}
 	return decoded.length > 0 ? decoded.join("\n") : undefined;
+}
+
+/**
+ * The literal whose quote sits at `open`: `end` is its closing quote when
+ * `closed`, else the line or text end; `escaped`: it holds a backslash escape.
+ */
+function scanLiteral(text: string, open: number): { end: number; closed: boolean; escaped: boolean } {
+	const quote = text[open];
+	let j = open + 1;
+	let escaped = false;
+	while (j < text.length && text[j] !== quote && text[j] !== "\n") {
+		if (text[j] === "\\") {
+			escaped = true;
+			j++;
+		}
+		j++;
+	}
+	return { end: j, closed: j < text.length && text[j] === quote, escaped };
 }
 
 /**
@@ -210,56 +223,64 @@ export function ownedSpan(doc: SkillDocument, text: string): { start: number; en
 		if (at >= 0) return { start: at, end: at + exact.length };
 	}
 	const index = lineIndex(doc);
-	type SpanRun = Run & { from: number };
-	let previous = new Map<number, SpanRun>();
-	let best: (SpanRun & { to: number }) | undefined;
+	let previous = new Map<number, Run>();
+	let best: (Run & { to: number }) | undefined;
 	let offset = 0;
 	for (const line of text.split("\n")) {
 		const lineStart = offset;
 		offset += line.length + 1;
 		const keys = outputLineKeys(line);
 		if (keys.length === 0) continue;
-		const current = new Map<number, SpanRun>();
-		for (const key of keys) {
-			for (const position of index.positions.get(key) ?? []) {
-				if (current.has(position)) continue;
-				const before = previous.get(position - 1);
-				const chars = index.lines[position]!.length;
-				const run = before
-					? { length: before.length + 1, chars: before.chars + chars, start: before.start, from: before.from }
-					: { length: 1, chars, start: position, from: lineStart };
-				current.set(position, run);
-				if (longer(run, best)) best = { ...run, to: lineStart + line.length };
-			}
-		}
+		const current = extendRuns(index, keys, previous, lineStart);
+		for (const run of current.values()) if (longer(run, best)) best = { ...run, to: lineStart + line.length };
 		previous = current;
 	}
 	return isStrong(best) ? { start: best.from, end: best.to } : undefined;
 }
 
-function longestRun(index: LineIndex, output: OutputLines): { best: Run | undefined; complete: boolean; withFrontmatter: boolean; head: boolean } {
-	const last = index.lines.length - 1;
-	let previous = new Map<number, Run>();
-	let best: Run | undefined;
-	let complete = false;
-	let withFrontmatter = false;
-	let head = false;
-
-	for (const keys of output) {
-		const current = new Map<number, Run>();
-		for (const key of keys) {
-			for (const position of index.positions.get(key) ?? []) {
-				if (current.has(position)) continue;
-				const before = previous.get(position - 1);
-				const chars = index.lines[position]!.length;
-				const run = before ? { length: before.length + 1, chars: before.chars + chars, start: before.start } : { length: 1, chars, start: position };
-				current.set(position, run);
-				if (longer(run, best)) best = run;
-				if ((run.start === 0 || run.start === index.bodyStart) && isLong(run)) head = true;
-				if (position === last && run.start <= index.bodyStart) complete = true;
-				if (position === last && run.start === 0 && index.bodyStart > 0) withFrontmatter = true;
-			}
+/**
+ * The runs that end on one output line, by the file position of that line:
+ * each file line that equals one of its keys extends the run that ended on
+ * the file line before it in `previous`, or starts a run at `from`.
+ */
+function extendRuns(index: LineIndex, keys: string[], previous: Map<number, Run>, from: number): Map<number, Run> {
+	const current = new Map<number, Run>();
+	for (const key of keys) {
+		for (const position of index.positions.get(key) ?? []) {
+			if (current.has(position)) continue;
+			const before = previous.get(position - 1);
+			const chars = index.lines[position]!.length;
+			current.set(
+				position,
+				before
+					? { length: before.length + 1, chars: before.chars + chars, start: before.start, from: before.from }
+					: { length: 1, chars, start: position, from },
+			);
 		}
+	}
+	return current;
+}
+
+type RunSummary = { best: Run | undefined; complete: boolean; withFrontmatter: boolean; head: boolean };
+
+/** Whether a run starts at the file's or the body's first line and is long enough to rest on output alone. */
+const showsFileStart = (index: LineIndex, run: Run): boolean => (run.start === 0 || run.start === index.bodyStart) && isLong(run);
+
+/** Fold one run that ends on file line `position` into the summary. */
+function recordRun(summary: RunSummary, index: LineIndex, position: number, run: Run): void {
+	if (longer(run, summary.best)) summary.best = run;
+	if (showsFileStart(index, run)) summary.head = true;
+	if (position !== index.lines.length - 1) return;
+	if (run.start <= index.bodyStart) summary.complete = true;
+	if (run.start === 0 && index.bodyStart > 0) summary.withFrontmatter = true;
+}
+
+function longestRun(index: LineIndex, output: OutputLines): RunSummary {
+	const summary: RunSummary = { best: undefined, complete: false, withFrontmatter: false, head: false };
+	let previous = new Map<number, Run>();
+	for (const [line, keys] of output.entries()) {
+		const current = extendRuns(index, keys, previous, line);
+		for (const [position, run] of current) recordRun(summary, index, position, run);
 		// A bare number may be a numbered blank line (cat -n), which must not
 		// break a run, or a real file line, which may extend one: keep both.
 		if (BARE_NUMBER.test(keys[0]!)) {
@@ -267,5 +288,5 @@ function longestRun(index: LineIndex, output: OutputLines): { best: Run | undefi
 		}
 		previous = current;
 	}
-	return { best, complete, withFrontmatter, head };
+	return summary;
 }

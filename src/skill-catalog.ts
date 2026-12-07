@@ -281,6 +281,14 @@ type RunSkillOptions = { readonly skills: ReadonlyArray<Pick<Skill, "name" | "fi
 
 const SKILL_COMMAND_PREFIX = "skill:";
 
+/** The skill name and file of a command pi loaded from a skill; undefined for any other command. */
+function loadedSkillCommand(command: SkillCommand): { name: string; filePath: string } | undefined {
+	if (command.source !== "skill" || !command.name.startsWith(SKILL_COMMAND_PREFIX)) return undefined;
+	const filePath = command.sourceInfo?.path;
+	if (!filePath) return undefined;
+	return { name: command.name.slice(SKILL_COMMAND_PREFIX.length), filePath };
+}
+
 /**
  * How long tool events may reuse what the catalog last read from the skill
  * files (frontmatter globs and disable flag, real paths) without touching the
@@ -409,23 +417,24 @@ export function createSkillCatalog(options: { onCatalogChange?: () => void } = {
 	 * skills are always read. Membership always follows `commands`.
 	 */
 	function syncCommands(commands: ReadonlyArray<SkillCommand>, reuseFileChecks: boolean): void {
-		const now = performance.now();
-		const reuse = reuseFileChecks && filesCheckedAt !== undefined && now - filesCheckedAt < FILE_CHECK_REUSE_MS;
-		if (!reuse) {
-			filesCheckedAt = now;
-			realPaths = new Map();
-		}
+		const reuse = reuseOrRestartFileChecks(reuseFileChecks);
 		const next = new Map<string, SkillRecord>();
 		for (const command of commands) {
-			if (command.source !== "skill" || !command.name.startsWith(SKILL_COMMAND_PREFIX)) continue;
-			const filePath = command.sourceInfo?.path;
-			if (!filePath) continue;
-			const name = command.name.slice(SKILL_COMMAND_PREFIX.length);
-			if (next.has(name)) continue;
-			const previous = reuse ? skills.get(name) : undefined;
-			next.set(name, previous?.filePath === filePath ? previous : skillRecordFromCommand(name, filePath));
+			const loaded = loadedSkillCommand(command);
+			if (!loaded || next.has(loaded.name)) continue;
+			const previous = reuse ? skills.get(loaded.name) : undefined;
+			next.set(loaded.name, previous?.filePath === loaded.filePath ? previous : skillRecordFromCommand(loaded.name, loaded.filePath));
 		}
 		commitCatalog(next);
+	}
+
+	/** Whether this sync may reuse the last file checks: `allowed` and inside their window. Otherwise a new window starts now. */
+	function reuseOrRestartFileChecks(allowed: boolean): boolean {
+		const now = performance.now();
+		if (allowed && filesCheckedAt !== undefined && now - filesCheckedAt < FILE_CHECK_REUSE_MS) return true;
+		filesCheckedAt = now;
+		realPaths = new Map();
+		return false;
 	}
 
 	/** A turn boundary: the next sync reads every skill file again. */

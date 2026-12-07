@@ -31,70 +31,61 @@ interface PayloadTextSlot {
 	write(text: string): void;
 }
 
-/** A leading `{role, content}` instruction message; role varies by model, not by slot. */
-function instructionMessageSlot(message: unknown): PayloadTextSlot | undefined {
-	if (!message || typeof message !== "object") return undefined;
-	const head = message as { role?: unknown; content?: unknown };
-	if ((head.role !== "system" && head.role !== "developer") || typeof head.content !== "string") return undefined;
-	const instruction = message as { role: string; content: string };
+/** A slot over one string property of `holder`, which the caller checked holds a string. */
+function propertySlot(holder: object, key: string): PayloadTextSlot {
+	const target = holder as Record<string, string>;
 	return {
-		read: () => instruction.content,
+		read: () => target[key],
 		write: (text: string) => {
-			instruction.content = text;
+			target[key] = text;
 		},
 	};
 }
 
+function isObject(value: unknown): value is Record<string, unknown> {
+	return Boolean(value) && typeof value === "object";
+}
+
+function firstElement(value: unknown): unknown {
+	return Array.isArray(value) ? (value as unknown[])[0] : undefined;
+}
+
+/** A leading `{role, content}` instruction message; role varies by model, not by slot. */
+function instructionMessageSlot(message: unknown): PayloadTextSlot | undefined {
+	if (!isObject(message)) return undefined;
+	if ((message.role !== "system" && message.role !== "developer") || typeof message.content !== "string") return undefined;
+	return propertySlot(message, "content");
+}
+
+/** Text blocks of a `system` array. */
+function systemBlockSlots(system: unknown): PayloadTextSlot[] {
+	if (!Array.isArray(system)) return [];
+	return (system as unknown[])
+		.filter(
+			(block): block is Record<string, unknown> => isObject(block) && typeof block.text === "string" && (block.type === undefined || block.type === "text"),
+		)
+		.map((block) => propertySlot(block, "text"));
+}
+
 /** Every system-text slot this payload shape exposes; empty for unknown shapes. */
 export function payloadSystemSlots(payload: unknown): PayloadTextSlot[] {
-	if (!payload || typeof payload !== "object") return [];
-	const record = payload as Record<string, unknown>;
+	if (!isObject(payload)) return [];
 	const slots: PayloadTextSlot[] = [];
 
 	// openai-completions / mistral: messages[0]; openai-responses / azure: input[0].
-	const byMessage =
-		instructionMessageSlot(Array.isArray(record.messages) ? (record.messages as unknown[])[0] : undefined) ??
-		instructionMessageSlot(Array.isArray(record.input) ? (record.input as unknown[])[0] : undefined);
+	const byMessage = instructionMessageSlot(firstElement(payload.messages)) ?? instructionMessageSlot(firstElement(payload.input));
 	if (byMessage) slots.push(byMessage);
 
 	// anthropic-messages ({type:"text",text}) and bedrock-converse ({text});
 	// anthropic OAuth puts a fixed identity block first, cachePoint blocks carry no text.
-	if (Array.isArray(record.system)) {
-		for (const block of record.system as Array<Record<string, unknown>>) {
-			if (block && typeof block === "object" && typeof block.text === "string" && (block.type === undefined || block.type === "text")) {
-				const textBlock = block as { text: string };
-				slots.push({
-					read: () => textBlock.text,
-					write: (text: string) => {
-						textBlock.text = text;
-					},
-				});
-			}
-		}
-	}
+	slots.push(...systemBlockSlots(payload.system));
 
 	// openai-codex-responses.
-	if (typeof record.instructions === "string") {
-		const instructions = record as { instructions: string };
-		slots.push({
-			read: () => instructions.instructions,
-			write: (text: string) => {
-				instructions.instructions = text;
-			},
-		});
-	}
+	if (typeof payload.instructions === "string") slots.push(propertySlot(payload, "instructions"));
 
 	// google-generative-ai / google-vertex.
-	const config = record.config;
-	if (config && typeof config === "object" && typeof (config as { systemInstruction?: unknown }).systemInstruction === "string") {
-		const googleConfig = config as { systemInstruction: string };
-		slots.push({
-			read: () => googleConfig.systemInstruction,
-			write: (text: string) => {
-				googleConfig.systemInstruction = text;
-			},
-		});
-	}
+	const config = payload.config;
+	if (isObject(config) && typeof config.systemInstruction === "string") slots.push(propertySlot(config, "systemInstruction"));
 
 	return slots;
 }

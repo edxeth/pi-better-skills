@@ -96,21 +96,24 @@ function resolveRecordBase(entries: Array<[string, unknown]>, base: string, addC
 function walkEntries(entries: Array<[string, unknown]>, depth: number, recordBase: string, addCandidate: CandidateAdder, budget: ScanBudget) {
 	for (const [key, child] of entries) {
 		const normalizedKey = key.toLowerCase();
-		// Base keys were already added as candidates while resolving recordBase.
-		const isPathKey = PATH_KEYS.has(normalizedKey);
-		if (typeof child === "string") {
-			if (isPathKey) addCandidate(child, recordBase);
-			else if (!BASE_KEYS.has(normalizedKey)) scanTokens(child, recordBase, addCandidate, budget);
-		} else if (isPathKey && Array.isArray(child)) {
-			// A path key may hold a list of locations; its elements are paths, not a record.
-			for (const item of child) {
-				if (budget.entries <= 0) break;
-				budget.entries--;
-				if (typeof item === "string") addCandidate(item, recordBase);
-			}
-		} else {
-			walkValue(child, depth + 1, recordBase, addCandidate, budget);
-		}
+		if (typeof child === "string") scanStringEntry(normalizedKey, child, recordBase, addCandidate, budget);
+		else if (PATH_KEYS.has(normalizedKey) && Array.isArray(child)) addPathList(child, recordBase, addCandidate, budget);
+		else walkValue(child, depth + 1, recordBase, addCandidate, budget);
+	}
+}
+
+function scanStringEntry(normalizedKey: string, value: string, recordBase: string, addCandidate: CandidateAdder, budget: ScanBudget) {
+	// Base keys were already added as candidates while resolving recordBase.
+	if (PATH_KEYS.has(normalizedKey)) addCandidate(value, recordBase);
+	else if (!BASE_KEYS.has(normalizedKey)) scanTokens(value, recordBase, addCandidate, budget);
+}
+
+/** A path key may hold a list of locations; its elements are paths, not a record. */
+function addPathList(items: unknown[], recordBase: string, addCandidate: CandidateAdder, budget: ScanBudget) {
+	for (const item of items) {
+		if (budget.entries <= 0) break;
+		budget.entries--;
+		if (typeof item === "string") addCandidate(item, recordBase);
 	}
 }
 
