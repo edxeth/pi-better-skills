@@ -191,10 +191,10 @@ export function skillLoadEvidence(doc: SkillDocument, views: OutputLines[]): Loa
 	return { lines: best.length, complete, head, strong, plain, withFrontmatter };
 }
 
-/** Whether any output view shows at least one non-blank line of the file. */
-export function showsFileLine(doc: SkillDocument, views: OutputLines[]): boolean {
+/** Whether any output view shows at least one non-blank line of the file; `worded`: one that holds a letter or a digit. */
+export function showsFileLine(doc: SkillDocument, views: OutputLines[], worded = false): boolean {
 	const { positions } = lineIndex(doc);
-	return views.some((view) => view.some((keys) => keys.some((key) => positions.has(key))));
+	return views.some((view) => view.some((keys) => keys.some((key) => positions.has(key) && (!worded || /[\p{L}\p{N}]/u.test(key)))));
 }
 
 /**

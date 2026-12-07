@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, afterAll, beforeAll } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { createEventBus, SessionManager, createBashTool, createReadTool, type ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -991,9 +991,9 @@ describe("first-load history rules", () => {
 		});
 	}
 
-	// Review F2: a persisted read counts only with real evidence, the whole body or a strong run (3 lines, 40 characters);
-	// one file line, even a distinctive one, is not enough. (Replaces the earlier rule that any shown file line counted.)
-	it("does not count a ranged read in history whose output shows fewer lines than a strong run", async () => {
+	// Closure round: a successful read of the skill file counts on rebuild when it shares one worded line with the file
+	// (restores the contract that a short successful read is a load).
+	it("counts a successful ranged read in history even when its output is too short to recognize as file lines", async () => {
 		const { resumed, skillPath } = await resumeWithHistory((history, path) => {
 			history.appendMessage(assistantCalling([readCall(path, { offset: 300, limit: 1 })]));
 			history.appendMessage(toolResult("Step 295: follow rule number 295 of the long-guide guide."));
@@ -1001,8 +1001,8 @@ describe("first-load history rules", () => {
 
 		const again = await resumed.run("read", { path: skillPath, offset: 1, limit: 30 });
 
-		expect(again.args).toEqual({ path: skillPath });
-		expect(again.text).toContain(END_MARKER);
+		expect(again.args).toEqual({ path: skillPath, offset: 1, limit: 30 });
+		expect(again.text).not.toContain(END_MARKER);
 	});
 
 	it("counts a ranged read in history whose output shows a strong run", async () => {
@@ -2021,6 +2021,67 @@ describe("a partial quote is not residency", () => {
 });
 
 describe("a load counts only once it really reached the transcript", () => {
+	// Closure F2: the turn-end check compares with the text this extension delivered, not with a shape. A result cut to its
+	// frontmatter and generated context (with or without the file's last line) no longer holds that text.
+	for (const [label, keepLast] of [["frontmatter, context and last line", true], ["frontmatter and context", false]] as const) {
+		it("makes the next read a first load when a later extension cut a first read to its " + label, async () => {
+			const project = await setup({ [SKILL_REL]: longSkill("long-guide", 400) });
+			const path = join(project.root, SKILL_REL);
+			const call = await project.prepare("read", { path, offset: 1, limit: 20 });
+			const result = await project.finish(call);
+			const text = textOf(result.content);
+			const head = text.slice(0, text.indexOf("</skill_context>") + "</skill_context>".length);
+			expect(head).toContain("name: long-guide");
+			const cut = head + "\n\n[REDACTED]" + (keepLast ? "\n" + END_MARKER : "");
+			await project.persist([{ call, content: [{ type: "text", text: cut }], isError: false }]);
+
+			const retry = await project.run("read", { path, offset: 1, limit: 30 });
+
+			expect(retry.args).toEqual({ path });
+			expect(retry.text).toContain(END_MARKER);
+		});
+	}
+
+	// Closure round: text another extension adds before or after the delivered result keeps the load.
+	for (const [label, wrap] of [["prefixed", (text: string) => "[scanned]\n" + text], ["suffixed", (text: string) => text + "\n[scanned]"]] as const) {
+		it("keeps a first read whose persisted result another extension " + label, async () => {
+			const project = await setup({ [SKILL_REL]: longSkill("long-guide", 400) });
+			const path = join(project.root, SKILL_REL);
+			const call = await project.prepare("read", { path, offset: 1, limit: 20 });
+			const result = await project.finish(call);
+			await project.persist([{ call, content: [{ type: "text", text: wrap(textOf(result.content)) }], isError: false }]);
+
+			const later = await project.run("read", { path, offset: 1, limit: 30 });
+
+			expect(later.args).toEqual({ path, offset: 1, limit: 30 });
+			expect(later.text).not.toContain(END_MARKER);
+		});
+	}
+
+	// Closure F10: with partial reads opted out, a one-line read is a load that stays; the next read is native and
+	// runs no placeholder.
+	it("keeps a one-line read loaded when partial reads are opted out, so the next read stays native", async () => {
+		const previous = { partial: process.env.PI_BETTER_SKILLS_PARTIAL_SKILL_READS, trust: process.env.PI_TRUST_PROJECT_SKILL_SHELL };
+		process.env.PI_BETTER_SKILLS_PARTIAL_SKILL_READS = "1";
+		process.env.PI_TRUST_PROJECT_SKILL_SHELL = "1";
+		cleanups.push(() => {
+			for (const [key, value] of [["PI_BETTER_SKILLS_PARTIAL_SKILL_READS", previous.partial], ["PI_TRUST_PROJECT_SKILL_SHELL", previous.trust]] as const) {
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			}
+		});
+		const rel = ".pi/skills/dyn/SKILL.md";
+		const raw = "---\nname: dyn\ndescription: a dynamic fixture\n---\n\n# Dyn\nRule one: always inspect inputs before starting.\nDynamic: !`echo run >> runs.log; echo VALUE`\nRule two: always inspect outputs before stopping.\nTAIL_RULE\n";
+		const project = await setup({ [rel]: raw });
+		const path = join(project.root, rel);
+
+		await project.run("read", { path, offset: 2, limit: 1 });
+		const later = await project.run("read", { path });
+
+		expect(later.text).toBe(await project.native("read", { path }));
+		expect(existsSync(join(project.root, "runs.log"))).toBe(false);
+	});
+
 	// Review F5: a parallel ranged read is only a later load while the first read is in flight.
 	it("makes the next read a first load when the first read fails after a parallel ranged read returned", async () => {
 		const project = await setup({ [SKILL_REL]: longSkill("long-guide", 400) });
@@ -2348,5 +2409,45 @@ describe("first reads through a substituted or redirected path", () => {
 		const retry = await resumed.run("read", { path, offset: 1, limit: 2 });
 		expect(retry.args).toEqual({ path });
 		expect(retry.text).toContain("TAIL_RULE");
+	});
+
+	// Closure F3: a redirected read keeps its identity in the note this extension appended. The rebuild takes the
+	// skill from the note's absolute path, not from the stored relative path against today's file system.
+	it("rebuilds a redirected first read from its note even after a workspace file of that name appears", async () => {
+		trustProjectShell();
+		const project = await setup({ [DYN_REL]: DYN_SKILL });
+		const path = join(project.root, DYN_REL);
+		const first = await project.run("read", { path: "SKILL.md", offset: 1, limit: 2 });
+		expect(first.text).toContain("Dynamic: DYN-RAN");
+		writeFileSync(join(project.root, "SKILL.md"), "---\nname: workspace\ndescription: another file\n---\n\nWORKSPACE_CONTENT\n");
+
+		const resumed = await setup({}, { sessionManager: project.sessionManager, root: project.root });
+		const after = await resumed.run("read", { path, offset: 1, limit: 2 });
+
+		expect(after.args).toEqual({ path, offset: 1, limit: 2 });
+		expect(runs(project.root)).toBe(1);
+	});
+
+	it("rebuilds a redirected first read of a nested skill outside the catalog from its note", async () => {
+		trustProjectShell();
+		const main = ".pi/skills/demo/SKILL.md";
+		const child = ".pi/skills/demo/references/SKILL.md";
+		const project = await setup({
+			[main]: "---\nname: demo\ndescription: main skill fixture\n---\n\n# Main\nFollow these main skill rules.\n",
+			[child]: "---\nname: nested\ndescription: child skill fixture\n---\n\n# Nested\nRule one: always inspect inputs before starting.\nRule two: always inspect outputs before stopping.\nTAIL_RULE\n",
+		});
+		const path = join(project.root, child);
+		// A nested read makes the main skill active, so the relative path redirects into its folder.
+		await project.codemode("await tools.read({ path })", async (call) => {
+			await call("read", { path: join(project.root, main), limit: 1 });
+			return "ok";
+		});
+		const first = await project.run("read", { path: "references/SKILL.md", offset: 1, limit: 2 });
+		expect(first.text).toContain("TAIL_RULE");
+
+		const resumed = await setup({}, { sessionManager: project.sessionManager, root: project.root });
+		const after = await resumed.run("read", { path, offset: 1, limit: 2 });
+
+		expect(after.args).toEqual({ path, offset: 1, limit: 2 });
 	});
 });

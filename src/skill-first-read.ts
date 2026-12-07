@@ -41,6 +41,8 @@ const OPT_OUT_OFF_VALUES = new Set(["", "0", "false", "no", "off"]);
 /** Same shape insertSkillContext recognizes. */
 const FRONTMATTER = /^---\r?\n[\s\S]*?\r?\n---\r?\n?/;
 const SKILL_DIR_VAR = /\$\{PI_SKILL_DIR\}|\$PI_SKILL_DIR\b/;
+/** The note index.ts appends to a read the guard redirected into a skill folder; group 1 is the absolute path read. */
+const REDIRECT_NOTE = /^\[pi-better-skills: ".*" is not in the workspace; this is (.+)\]$/gm;
 
 /** Default-on; PI_BETTER_SKILLS_PARTIAL_SKILL_READS=1 restores pi's native partial reads. */
 export function fullFirstSkillReadEnabled(env: Record<string, string | undefined> = process.env): boolean {
@@ -178,17 +180,14 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 	/** Reads that kept their range only because another first read of the file was in flight, by tool call id. */
 	let waiting = new Map<string, SkillRecord>();
 	/**
-	 * The SKILL.md each top-level read of this turn resolved to after the guard
-	 * substituted or redirected its path, by tool call id. Pi persists the
-	 * original arguments, so the turn-end re-check uses this identity.
-	 */
-	let resolvedReads = new Map<string, SkillRecord>();
-	/**
 	 * Keys each result of this turn added to `loaded`, by tool call id. A later
 	 * extension can still replace the result before it persists, so at turn
-	 * end (`settle`) each key stays only if the persisted result still shows it.
+	 * end (`settle`) each key stays only if the persisted result still holds
+	 * the text this extension delivered (`delivered`).
 	 */
 	let unconfirmed = new Map<string, Set<string>>();
+	/** The normalized text this extension's tool_result handler left on each result in `unconfirmed`, by tool call id. */
+	let delivered = new Map<string, string>();
 	/**
 	 * The catalog gained or lost skills since `loaded` was last derived from the
 	 * branch. History names loads by catalog skill, and extension skills join
@@ -213,8 +212,17 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 	}
 
 	/**
+	 * The SKILL.md a stored read was redirected to: the absolute path in the last note index.ts
+	 * appended. Pi persists the original relative path, which can name another file by now.
+	 */
+	function redirectTarget(text: string): { skill?: SkillRecord } | undefined {
+		const path = [...text.matchAll(REDIRECT_NOTE)].at(-1)?.[1];
+		return path === undefined ? undefined : { skill: catalog.findSkillForPath(path) };
+	}
+
+	/**
 	 * A stored read whose path cannot name its file again: a `$PI_SKILL_DIR` path, or a relative
-	 * path absent from the workspace (the guard redirected it into a skill folder).
+	 * path absent from the workspace (the guard redirected it, and its note is gone).
 	 */
 	function unresolvablePath(input: Record<string, unknown>, cwd: string): boolean {
 		if (typeof input.path !== "string") return false;
@@ -235,14 +243,6 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 		if (!text.startsWith(head)) return false;
 		const last = doc.raw.split("\n").map((line) => line.trim()).filter(Boolean).at(-1);
 		return last === undefined || text.split("\n").some((line) => line.trim() === last);
-	}
-
-	/**
-	 * Real evidence that a persisted read result shows this skill: the whole body, a strong run,
-	 * or the shape of a completed first read. A single shared line (`---`) is none.
-	 */
-	function persistedReadShows(skill: SkillRecord, doc: SkillDocument, text: string, cwd: string): boolean {
-		return skillLoadEvidence(doc, outputViews(text)) !== undefined || showsDeliveredFirstRead(skill, doc, text, cwd);
 	}
 
 	/**
@@ -307,10 +307,11 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 	/**
 	 * The SKILL.md a successful result loaded, and whether the result already
 	 * holds all of it. A live `read` of the file counts while its output shows a
-	 * line of the file, even a ranged one. A `persisted` read (the turn-end
-	 * re-check, the history rebuild) needs real evidence: the whole body or a
-	 * strong run, so a result another extension replaced with a line the file
-	 * shares (`---`) is no load. Any other tool counts when its output shows a run of
+	 * line of the file, even a ranged one. A `persisted` read (the history
+	 * rebuild) names its file by its redirect note, else by its stored path, else
+	 * (a path that names no file now) by its content (readTargetFromContent); it
+	 * counts when its output shares a line with the file that holds a letter or
+	 * a digit, so a result another extension cut to `---` is no load. Any other tool counts when its output shows a run of
 	 * consecutive file lines (skill-load-evidence.ts), so a grep hit or a stat
 	 * that names the file is not a load. Candidates are the catalog plus a
 	 * SKILL.md the input names, which covers files outside the catalog.
@@ -332,14 +333,15 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 		cwd: string,
 		related: readonly Record<string, unknown>[] = [],
 		persisted = false,
-		resolvedRead?: SkillRecord,
 	): { skill?: SkillRecord; complete: boolean; completeSkills: SkillRecord[]; escaped: SkillRecord[] } | undefined {
 		if (toolName === "read") {
-			const skill =
-				resolvedRead ?? readTarget(input, cwd) ?? (persisted && unresolvablePath(input, cwd) ? readTargetFromContent(text, cwd) : undefined);
+			const redirect = persisted ? redirectTarget(text) : undefined;
+			const skill = redirect
+				? redirect.skill
+				: readTarget(input, cwd) ?? (persisted && unresolvablePath(input, cwd) ? readTargetFromContent(text, cwd) : undefined);
 			if (!skill) return undefined;
 			const doc = skillDocument(skill.filePath);
-			if (doc && !(persisted ? persistedReadShows(skill, doc, text, cwd) : showsFileLine(doc, outputViews(text)))) return undefined;
+			if (doc && !showsFileLine(doc, outputViews(text), persisted)) return undefined;
 			return { skill, complete: false, completeSkills: [], escaped: [] };
 		}
 		if (toolName === "edit" || toolName === "write") return undefined;
@@ -475,10 +477,10 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 	}
 
 	/** Keys of the skills one persisted tool result loaded, by the rules of the live decision. */
-	function keysLoadedBy(result: ToolResultMessage, input: Record<string, unknown>, cwd: string, resolvedRead?: SkillRecord): string[] {
+	function keysLoadedBy(result: ToolResultMessage, input: Record<string, unknown>, cwd: string): string[] {
 		if (result.isError) return [];
 		const nested = recordedNestedCalls(result);
-		const load = loadedSkill(result.toolName, input, contentText(result.content), cwd, nested.calls.map((call) => call.input), true, resolvedRead);
+		const load = loadedSkill(result.toolName, input, contentText(result.content), cwd, nested.calls.map((call) => call.input), true);
 		if (!load) return [];
 		// As live: a call that names several SKILL.md files loaded only the skills it showed whole.
 		// A record that lost call arguments may hide a name, so it counts the same way.
@@ -498,22 +500,34 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 	}
 
 	/**
-	 * Results are persisted by turn end. A load counts only if the persisted
-	 * result still shows it: a later extension can have replaced the result
-	 * (a redaction), and then the next load is the first again. Only the
-	 * results of this turn that added a load are evaluated again.
+	 * Remember the text this extension's tool_result handler left on a result
+	 * that added a load (its returned content, or the event's content).
+	 */
+	function noteDelivered(toolCallId: string, content: ToolResultEvent["content"]): void {
+		if (unconfirmed.has(toolCallId)) delivered.set(toolCallId, normalizeSkillText(contentText(content)));
+	}
+
+	/**
+	 * Results are persisted by turn end. A load stays only if its persisted
+	 * result is no error and still holds the text this extension delivered
+	 * (another extension may add text before or after it): a later extension
+	 * can have replaced it (a redaction), and then the next load is the first
+	 * again. Only the results of this turn that added a load are checked.
 	 */
 	function confirmLoads(ctx: ExtensionContext): void {
 		if (unconfirmed.size === 0) return;
 		const pending = unconfirmed;
+		const texts = delivered;
 		unconfirmed = new Map();
-		const shown = new Map<string, string[]>();
-		for (const { result, input } of toolResultsSinceCompaction(ctx.sessionManager.getBranch())) {
-			if (pending.has(result.toolCallId)) shown.set(result.toolCallId, keysLoadedBy(result, input, ctx.cwd, resolvedReads.get(result.toolCallId)));
+		delivered = new Map();
+		const kept = new Set<string>();
+		for (const { result } of toolResultsSinceCompaction(ctx.sessionManager.getBranch())) {
+			const text = texts.get(result.toolCallId);
+			if (!pending.has(result.toolCallId) || result.isError || text === undefined) continue;
+			if (normalizeSkillText(contentText(result.content)).includes(text)) kept.add(result.toolCallId);
 		}
 		for (const [toolCallId, keys] of pending) {
-			const persisted = shown.get(toolCallId) ?? [];
-			for (const key of keys) if (!persisted.includes(key)) loaded.delete(key);
+			if (!kept.has(toolCallId)) for (const key of keys) loaded.delete(key);
 		}
 	}
 
@@ -521,8 +535,8 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 	function rebuild(ctx: ExtensionContext): void {
 		inFlight = new Map();
 		waiting = new Map();
-		resolvedReads = new Map();
 		unconfirmed = new Map();
+		delivered = new Map();
 		loaded = loadedOnBranch(ctx);
 		stale = false;
 	}
@@ -549,7 +563,6 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 		if (event.toolName !== "read" || !fullFirstSkillReadEnabled()) return;
 		const skill = readTarget(event.input, ctx.cwd);
 		if (!skill) return;
-		resolvedReads.set(event.toolCallId, skill);
 		syncDeliveries(ctx);
 		if (loaded.has(keyOf(skill))) return;
 		if (seen(keyOf(skill))) {
@@ -658,17 +671,16 @@ export function createSkillFirstRead(catalog: SkillCatalog) {
 		inFlight = new Map();
 		waiting = new Map();
 		if (ctx) confirmLoads(ctx);
-		resolvedReads = new Map();
 	}
 
 	function clear(): void {
 		loaded = new Set();
 		inFlight = new Map();
 		waiting = new Map();
-		resolvedReads = new Map();
 		unconfirmed = new Map();
+		delivered = new Map();
 		deliveryTail = undefined;
 	}
 
-	return { rebuild, invalidate, refreshIfStale, observeDeliveries: syncDeliveries, prepareRead, completeResult, namesSeveralSkills, isLoaded, settle, clear };
+	return { rebuild, invalidate, refreshIfStale, observeDeliveries: syncDeliveries, prepareRead, completeResult, noteDelivered, namesSeveralSkills, isLoaded, settle, clear };
 }

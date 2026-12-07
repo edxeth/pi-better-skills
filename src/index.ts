@@ -1226,10 +1226,13 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		const base = delivered?.content ?? toolEvent.content;
 		const content: any[] = delivery.deliverWholeLoads(toolEvent, base, wholeLoads, plan, ctx);
 		const result = !completed && content === base ? delivered : completed ? { content, details: completed.details } : { content };
-		if (!redirected) return result;
 		// A read the guard redirected into a skill folder says so, after all other handling.
-		const note = { type: "text" as const, text: `[pi-better-skills: "${redirected.original}" is not in the workspace; this is ${redirected.resolved}]` };
-		return { ...result, content: [...(result?.content ?? event.content), note] };
+		// The history rebuild takes the skill from this note (skill-first-read.ts redirectTarget).
+		const note = redirected && { type: "text" as const, text: `[pi-better-skills: "${redirected.original}" is not in the workspace; this is ${redirected.resolved}]` };
+		const final = note ? { ...result, content: [...(result?.content ?? event.content), note] } : result;
+		// The turn-end check keeps this result's loads only while the persisted result holds this text.
+		firstRead.noteDelivered(event.toolCallId, final?.content ?? event.content);
+		return final;
 	});
 
 	// Restore original model/thinking when the agent finishes processing a user request.
