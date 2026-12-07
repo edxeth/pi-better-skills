@@ -64,23 +64,43 @@ function residencyMessage(message: SessionContextMessage, cache: ResidencyMessag
 function deliveryAnchors(text: string): DeliveryAnchor[] {
 	const anchors: DeliveryAnchor[] = [];
 	for (const match of text.matchAll(/<skill_context> <skill_dir>([^<]+)<\/skill_dir>|<skill\b([^>]*)>/g)) {
-		if (match.index === undefined) continue;
-		const start = match.index;
-		const end = start + match[0].length;
-		if (match[1] !== undefined) {
-			anchors.push({ kind: "directory", directory: match[1], start, end });
-			continue;
-		}
-		const attributes = match[2] ?? "";
-		const nameMatch = attributes.match(/\bname=(?:"([^"]+)"|'([^']+)')/);
-		const locationMatch = attributes.match(/\blocation=(?:"([^"]+)"|'([^']+)')/);
-		const name = nameMatch?.[1] ?? nameMatch?.[2];
-		const location = locationMatch?.[1] ?? locationMatch?.[2];
-		if (name !== undefined && location !== undefined) {
-			anchors.push({ kind: "wrapper", name, location, start, end });
-		}
+		const anchor = anchorOfMatch(match);
+		if (anchor) anchors.push(anchor);
 	}
 	return anchors;
+}
+
+/** The anchor one match of the anchor pattern names; undefined for a <skill> tag without both name and location. */
+function anchorOfMatch(match: RegExpMatchArray): DeliveryAnchor | undefined {
+	if (match.index === undefined) return undefined;
+	const start = match.index;
+	const end = start + match[0].length;
+	if (match[1] !== undefined) return { kind: "directory", directory: match[1], start, end };
+	const attributes = match[2] ?? "";
+	const name = quotedAttribute(attributes, /\bname=(?:"([^"]+)"|'([^']+)')/);
+	const location = quotedAttribute(attributes, /\blocation=(?:"([^"]+)"|'([^']+)')/);
+	if (name === undefined || location === undefined) return undefined;
+	return { kind: "wrapper", name, location, start, end };
+}
+
+/** The value of one attribute in double or single quotes; `pattern` captures each form in its own group. */
+function quotedAttribute(attributes: string, pattern: RegExp): string | undefined {
+	const match = attributes.match(pattern);
+	return match?.[1] ?? match?.[2];
+}
+
+/**
+ * True when one of a skill's body forms starts after its anchor's end and no
+ * later than the next anchor's start.
+ */
+function bodyDeliveredAfter(text: string, doc: SkillDocument, anchorEnd: number, following: DeliveryAnchor | undefined): boolean {
+	return [doc.normalizedBody, doc.passiveNormalizedBody].some((candidate) => {
+		if (!candidate) return false;
+		const bodyStart = text.indexOf(candidate, anchorEnd);
+		// A later delivery anchor owns bodies that start after it. An
+		// anchor-like literal at or inside this body does not truncate it.
+		return bodyStart >= 0 && (!following || bodyStart <= following.start);
+	});
 }
 
 /**
@@ -101,23 +121,20 @@ export function createDeliveredBodyMatcher(skills: Iterable<SkillRecord>) {
 		if (siblings) siblings.push(skill);
 		else byBaseDir.set(skill.baseDir, [skill]);
 	}
+	/** The catalog records one anchor can own. */
+	function anchorSkills(anchor: DeliveryAnchor): SkillRecord[] {
+		if (anchor.kind === "directory") return byBaseDir.get(anchor.directory) ?? [];
+		const skill = byWrapper.get(anchor.name + "|" + anchor.location);
+		return skill ? [skill] : [];
+	}
 	return function deliveredSkills(text: string, anchors: DeliveryAnchor[] = deliveryAnchors(text), skip?: (name: string) => boolean): SkillRecord[] {
 		const found: SkillRecord[] = [];
 		for (const [index, anchor] of anchors.entries()) {
-			const anchorSkills = anchor.kind === "directory" ? byBaseDir.get(anchor.directory) : [byWrapper.get(anchor.name + "|" + anchor.location)];
 			const following = anchors[index + 1];
-			for (const skill of anchorSkills ?? []) {
-				if (!skill || skip?.(skill.name) || found.includes(skill)) continue;
+			for (const skill of anchorSkills(anchor)) {
+				if (skip?.(skill.name) || found.includes(skill)) continue;
 				const doc = skillDocument(skill.filePath);
-				if (!doc) continue;
-				const delivered = [doc.normalizedBody, doc.passiveNormalizedBody].some((candidate) => {
-					if (!candidate) return false;
-					const bodyStart = text.indexOf(candidate, anchor.end);
-					// A later delivery anchor owns bodies that start after it. An
-					// anchor-like literal at or inside this body does not truncate it.
-					return bodyStart >= 0 && (!following || bodyStart <= following.start);
-				});
-				if (delivered) found.push(skill);
+				if (doc && bodyDeliveredAfter(text, doc, anchor.end, following)) found.push(skill);
 			}
 		}
 		return found;
@@ -256,11 +273,61 @@ export function createSkillResidency(catalog: SkillCatalog) {
 		invalidate();
 	}
 
+	/** True when the last reconciliation saw this session, leaf, and catalog. */
+	function isReconciled(sessionId: string, leafId: string | null): boolean {
+		return reconciledSessionId === sessionId && reconciledLeafId === leafId && reconciledSkills === catalog.skills;
+	}
+
+	/** The cataloged document of recorded evidence, while the skill's file and body are those the evidence recorded. */
+	function unchangedDocument(evidence: { name: string; filePath: string; bodySnapshot: string }): SkillDocument | undefined {
+		const skill = catalog.skills.get(evidence.name);
+		const doc = skill?.filePath === evidence.filePath ? skillDocument(skill.filePath) : undefined;
+		return doc && doc.body === evidence.bodySnapshot ? doc : undefined;
+	}
+
+	/**
+	 * Exact delivered-result evidence: a transformed body matches neither
+	 * cached document candidate, so credit the skill only when this same
+	 * persisted result still carries the text delivery produced for it and
+	 * the skill body is unchanged since.
+	 */
+	function creditDeliveredResult(message: ResidencyMessage, next: Set<string>): void {
+		const delivered = message.toolCallId ? deliveredResults.get(message.toolCallId) : undefined;
+		if (!delivered || next.has(delivered.name)) return;
+		if (unchangedDocument(delivered) && message.text.includes(delivered.text)) next.add(delivered.name);
+	}
+
+	/** Credit the short whole loads delivery recorded for this tool result (see `shownWholeByToolCall`) that it still shows unchanged. */
+	function creditShownWhole(toolCallId: string | undefined, raw: string, next: Set<string>): void {
+		for (const shown of (toolCallId ? shownWholeByToolCall.get(toolCallId) : undefined) ?? []) {
+			if (next.has(shown.name)) continue;
+			const doc = unchangedDocument(shown);
+			if (doc && skillLoadEvidence(doc, outputViews(raw))?.complete) next.add(shown.name);
+		}
+	}
+
+	/** Add to `next` every skill whose body one persisted message holds. */
+	function creditMessage(message: ResidencyMessage, next: Set<string>, deliveredSkills: ReturnType<typeof createDeliveredBodyMatcher>): void {
+		for (const skill of deliveredSkills(message.text, message.anchors, (name) => next.has(name))) next.add(skill.name);
+		creditDeliveredResult(message, next);
+		if (message.raw === undefined) return;
+		// A whole body a tool result shows without a delivery anchor, for example inside a JSON string.
+		for (const name of wholeBodiesShown(message.raw)) next.add(name);
+		creditShownWhole(message.toolCallId, message.raw, next);
+	}
+
+	/** Queued API deliveries whose skill message persisted give up their reservation. */
+	function settleQueued(injected: Set<string>): void {
+		for (const name of injected) {
+			if (!queuedSkillNames.delete(name)) continue;
+			reservedSkillNames.delete(name);
+		}
+	}
+
 	function reconcile(ctx: ExtensionContext, resetTransient = false): void {
 		const sessionId = ctx.sessionManager.getSessionId();
 		const leafId = ctx.sessionManager.getLeafId();
-		const unchanged = !resetTransient && reconciledSessionId === sessionId && reconciledLeafId === leafId && reconciledSkills === catalog.skills;
-		if (unchanged) return;
+		if (!resetTransient && isReconciled(sessionId, leafId)) return;
 
 		if (resetTransient) {
 			releaseAll();
@@ -285,33 +352,10 @@ export function createSkillResidency(catalog: SkillCatalog) {
 
 		syncWholeBodyCache();
 		const next = new Set<string>();
-		for (const message of messages) {
-			for (const skill of deliveredSkills(message.text, message.anchors, (name) => next.has(name))) next.add(skill.name);
-			// Exact delivered-result evidence: a transformed body matches neither
-			// cached document candidate, so credit the skill only when this same
-			// persisted result still carries the text delivery produced for it and
-			// the skill body is unchanged since.
-			const delivered = message.toolCallId ? deliveredResults.get(message.toolCallId) : undefined;
-			if (delivered && !next.has(delivered.name)) {
-				const skill = catalog.skills.get(delivered.name);
-				const doc = skill?.filePath === delivered.filePath ? skillDocument(skill.filePath) : undefined;
-				if (doc && doc.body === delivered.bodySnapshot && message.text.includes(delivered.text)) next.add(delivered.name);
-			}
-			// A whole body a tool result shows without a delivery anchor, for example inside a JSON string.
-			if (message.raw !== undefined) for (const name of wholeBodiesShown(message.raw)) next.add(name);
-			for (const shown of message.toolCallId && message.raw !== undefined ? (shownWholeByToolCall.get(message.toolCallId) ?? []) : []) {
-				if (next.has(shown.name)) continue;
-				const skill = catalog.skills.get(shown.name);
-				const doc = skill?.filePath === shown.filePath ? skillDocument(skill.filePath) : undefined;
-				if (doc && doc.body === shown.bodySnapshot && skillLoadEvidence(doc, outputViews(message.raw!))?.complete) next.add(shown.name);
-			}
-		}
+		for (const message of messages) creditMessage(message, next, deliveredSkills);
 
 		injectedSkillNames = next;
-		for (const name of next) {
-			if (!queuedSkillNames.delete(name)) continue;
-			reservedSkillNames.delete(name);
-		}
+		settleQueued(next);
 		reconciledSessionId = sessionId;
 		reconciledLeafId = leafId;
 		reconciledSkills = catalog.skills;

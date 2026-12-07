@@ -107,13 +107,23 @@ async function runDynamicCommand(command: string, skill: SkillRecord, workspace:
 		});
 		return formatShellOutput(stdout, stderr);
 	} catch (error) {
-		const err = error as { stdout?: string; stderr?: string; message?: string; killed?: boolean; signal?: string; code?: number };
-		const output = formatShellOutput(err.stdout ?? "", err.stderr ?? "");
-		const status = err.killed
-			? "timed out" + (err.signal ? " (" + err.signal + ")" : "")
-			: "failed" + (typeof err.code === "number" ? " with code " + err.code : "");
-		return "[dynamic shell " + status + ": " + command + (output ? "\n" + output : err.message ? "\n" + err.message : "") + "]";
+		return shellFailureNotice(command, error as ShellError);
 	}
+}
+
+/** What a failed exec reports: its partial output and why it stopped. */
+type ShellError = { stdout?: string; stderr?: string; message?: string; killed?: boolean; signal?: string; code?: number };
+
+function shellFailureStatus(err: ShellError): string {
+	if (err.killed) return "timed out" + (err.signal ? " (" + err.signal + ")" : "");
+	return "failed" + (typeof err.code === "number" ? " with code " + err.code : "");
+}
+
+/** The text a failed command leaves in place of its placeholder: status, command, and its output or error message. */
+function shellFailureNotice(command: string, err: ShellError): string {
+	const output = formatShellOutput(err.stdout ?? "", err.stderr ?? "");
+	const detail = output || err.message;
+	return "[dynamic shell " + shellFailureStatus(err) + ": " + command + (detail ? "\n" + detail : "") + "]";
 }
 
 /** Runs one dynamic shell command for a skill; tests pass an inert stand-in. */
@@ -142,20 +152,10 @@ async function executeDynamicShell(
 	if (!content.includes(INLINE_MARK) && !content.includes(BLOCK_MARK)) return content;
 	const trusted = isTrustedForDynamicShell(skill, loadedByPi);
 	const expand = (text: string) => (trusted ? text.replace(/\$\{PI_SKILL_DIR\}/g, skill.baseDir).replace(/\$\{PI_WORKSPACE\}/g, workspace) : text);
-	const placeholders: Array<{ start: number; end: number; prefix: string; command: string }> = [];
-	for (const match of content.matchAll(DYNAMIC_BLOCK_PATTERN)) {
-		const command = match[1]?.trim();
-		if (command) placeholders.push({ start: match.index, end: match.index + match[0].length, prefix: "", command });
-	}
-	for (const match of content.matchAll(DYNAMIC_INLINE_PATTERN)) {
-		const command = match[2]?.trim();
-		if (command) placeholders.push({ start: match.index, end: match.index + match[0].length, prefix: match[1] ?? "", command });
-	}
-	placeholders.sort((left, right) => left.start - right.start);
 
 	let transformed = "";
 	let cursor = 0;
-	for (const placeholder of placeholders) {
+	for (const placeholder of dynamicPlaceholders(content)) {
 		// An inline placeholder inside a block placeholder is part of that block.
 		if (placeholder.start < cursor) continue;
 		if (!doc.raw.includes(content.slice(placeholder.start, placeholder.end))) continue;
@@ -167,6 +167,22 @@ async function executeDynamicShell(
 }
 
 const UNTRUSTED_SHELL_NOTICE = "[dynamic shell skipped: untrusted skill root]";
+
+type DynamicPlaceholder = { start: number; end: number; prefix: string; command: string };
+
+/** The block and inline placeholders of a text that carry a command, in order of position; they can overlap. */
+function dynamicPlaceholders(content: string): DynamicPlaceholder[] {
+	const placeholders: DynamicPlaceholder[] = [];
+	for (const match of content.matchAll(DYNAMIC_BLOCK_PATTERN)) {
+		const command = match[1]?.trim();
+		if (command) placeholders.push({ start: match.index, end: match.index + match[0].length, prefix: "", command });
+	}
+	for (const match of content.matchAll(DYNAMIC_INLINE_PATTERN)) {
+		const command = match[2]?.trim();
+		if (command) placeholders.push({ start: match.index, end: match.index + match[0].length, prefix: match[1] ?? "", command });
+	}
+	return placeholders.sort((left, right) => left.start - right.start);
+}
 
 /**
  * Decorate and run the dynamic shell of one skill-owned span of a text block
@@ -249,6 +265,36 @@ export type DeliveryEvent = {
 	isError: boolean;
 };
 
+/** The text of a text block; undefined for any other block. */
+function blockText(block: DeliveryEvent["content"][number]): string | undefined {
+	return block.type === "text" && typeof block.text === "string" ? block.text : undefined;
+}
+
+function blockTextMatches(block: DeliveryEvent["content"][number], matches: (text: string) => boolean): boolean {
+	const text = blockText(block);
+	return text !== undefined && matches(text);
+}
+
+/** The part of a content block that a skill's file supplied (ownedSpan); empty without one. */
+function ownedTextAt(doc: SkillDocument, content: DeliveryEvent["content"], index: number): string {
+	if (index < 0) return "";
+	const text = blockText(content[index]!) ?? "";
+	const span = ownedSpan(doc, text);
+	return span ? text.slice(span.start, span.end) : "";
+}
+
+/**
+ * The block that shows a complete body whole (-1 for none) and the block to
+ * decorate: that one, otherwise the first block with text the skill's file
+ * supplied (ownedSpan).
+ */
+function decoratedBlock(content: DeliveryEvent["content"], doc: SkillDocument, complete: boolean): { bodyBlockIndex: number; decorateIndex: number } {
+	const body = complete ? doc.body : "";
+	const bodyBlockIndex = body ? content.findIndex((block) => blockTextMatches(block, (text) => resultConfirmsFullSkillBody(text, body))) : -1;
+	if (bodyBlockIndex >= 0) return { bodyBlockIndex, decorateIndex: bodyBlockIndex };
+	return { bodyBlockIndex, decorateIndex: content.findIndex((block) => blockTextMatches(block, (text) => ownedSpan(doc, text) !== undefined)) };
+}
+
 /** A call a codemode script made: its tool and the input it ran with. Its result reached only the script. */
 export type RelatedCall = { toolName: string; input: Record<string, unknown> };
 
@@ -317,10 +363,31 @@ export function createSkillDelivery(deps: {
 				}),
 			);
 		}
-		const claimed = new Set(wholeLoads.map((skill) => skill.name).filter((name) => residency.reserve(name)));
+		holdForResult(event, new Set(wholeLoads.map((skill) => skill.name).filter((name) => residency.reserve(name))));
+	}
+
+	/** Hand reservations to the result until it persists; a result without a tool call id cannot hold them. */
+	function holdForResult(event: DeliveryEvent, claimed: Set<string>): void {
 		if (claimed.size === 0) return;
 		if (event.toolCallId) residency.persistReservations(event.toolCallId, claimed);
 		else residency.releaseSkills(claimed);
+	}
+
+	/**
+	 * The trailing blocks for one whole load's references: its reference
+	 * index or, with the restore switch, the referenced bodies this call
+	 * reserves, each added to `claimed`.
+	 */
+	function wholeLoadReferenceBlocks(skill: SkillRecord, body: string, cwd: string, claimed: Set<string>): string[] {
+		if (!references.injectBodies()) {
+			const index = referenceIndex(skill.name, body);
+			return index ? [index] : [];
+		}
+		return collectSkillReferences(skill.name, body, refDeps(cwd)).flatMap((ref) => {
+			if (!residency.reserve(ref.skill.name)) return [];
+			claimed.add(ref.skill.name);
+			return [referencedSkillBlock(ref)];
+		});
 	}
 
 	/**
@@ -351,21 +418,9 @@ export function createSkillDelivery(deps: {
 			if (realpathOrResolve(skill.filePath) === direct) continue;
 			const doc = skillDocument(skill.filePath);
 			if (!doc) continue;
-			if (!references.injectBodies()) {
-				const index = referenceIndex(skill.name, doc.body);
-				if (index) blocks.push({ type: "text", text: index });
-				continue;
-			}
-			for (const ref of collectSkillReferences(skill.name, doc.body, refDeps(ctx.cwd))) {
-				if (!residency.reserve(ref.skill.name)) continue;
-				claimed.add(ref.skill.name);
-				blocks.push({ type: "text", text: referencedSkillBlock(ref) });
-			}
+			for (const text of wholeLoadReferenceBlocks(skill, doc.body, ctx.cwd, claimed)) blocks.push({ type: "text", text });
 		}
-		if (claimed.size > 0) {
-			if (event.toolCallId) residency.persistReservations(event.toolCallId, claimed);
-			else residency.releaseSkills(claimed);
-		}
+		holdForResult(event, claimed);
 		return blocks.length > 0 ? [...content, ...blocks] : content;
 	}
 
@@ -426,14 +481,15 @@ export function createSkillDelivery(deps: {
 		}
 		const named = skillsNamedByInput(event.toolName, event.input, ctx.cwd).find((skill) => !loadedEarlier(skill));
 		if (named) return confirmedSkillRead(event, named) ? load(named) : null;
-		for (const call of related) {
-			if (WRITE_TOOLS.has(call.toolName)) continue;
-			const candidates = call.toolName === "read" ? [skillAtPath(call.input.path, ctx.cwd)] : skillsNamedByInput(call.toolName, call.input, ctx.cwd);
-			for (const skill of candidates) {
-				if (skill && !loadedEarlier(skill) && confirmedSkillRead(event, skill)) return load(skill);
-			}
-		}
-		return undefined;
+		const fromScript = related.flatMap((call) => skillsNamedByCall(call, ctx.cwd)).find((skill) => !loadedEarlier(skill) && confirmedSkillRead(event, skill));
+		return fromScript ? load(fromScript) : undefined;
+	}
+
+	/** Every SKILL.md one call names: a read by its path, another non-writing tool in its input strings. */
+	function skillsNamedByCall(call: RelatedCall, cwd: string): SkillRecord[] {
+		if (call.toolName !== "read") return skillsNamedByInput(call.toolName, call.input, cwd);
+		const skill = skillAtPath(call.input.path, cwd);
+		return skill ? [skill] : [];
 	}
 
 	/**
@@ -469,8 +525,9 @@ export function createSkillDelivery(deps: {
 		// referencing SKILL.md).
 		const direct = directSkillLoad(event, ctx, related, loadedEarlier);
 		if (direct === null) return undefined;
-		const skill = severalSkillsNamed ? undefined : direct?.skill;
-		const skillBodyComplete = skill ? (direct?.complete ?? false) : false;
+		const directLoad = severalSkillsNamed ? undefined : direct;
+		const skill = directLoad?.skill;
+		const skillBodyComplete = directLoad?.complete ?? false;
 
 		// Phase 2: find skills whose globs match a path named by arbitrary tool
 		// input. Bounded extraction keeps this tool-agnostic: structured location
@@ -478,167 +535,232 @@ export function createSkillDelivery(deps: {
 		// so wrapped file tools and shell tools keep the same behavior.
 		// Candidates must exist on disk.
 		const injectReferences = references.injectBodies();
-		const prepends: DeliveryPrepend[] = [];
-		const candidatePaths = [...new Set([event.input, ...related.map((call) => call.input)].flatMap((input) => extractPathCandidates(input, ctx.cwd)))].filter(
-			(candidate) => existsSync(candidate),
-		);
-		for (const candidate of catalog.skills.values()) {
-			if (!hasAutoInjectableGlobs(candidate, catalog.modelInvocationDisabled)) continue;
-			if (skill && skillBodyComplete && skill.name === candidate.name) continue;
-			// Session-scoped deduplication: the body stays in the transcript, so
-			// a skill already in context is never injected a second time.
-			if (residency.hasKnown(candidate.name)) continue;
-			if (!candidatePaths.some((path) => matchesGlobs(path, candidate.globs!, ctx.cwd))) continue;
-			const doc = skillDocument(candidate.filePath);
-			if (!doc) continue; // unreadable skills are skipped without claims
-			prepends.push(
-				injectReferences
-					? { skill: candidate, doc, refs: collectSkillReferences(candidate.name, doc.raw, refDeps(ctx.cwd)), referenceIndex: "" }
-					: { skill: candidate, doc, refs: [], referenceIndex: referenceIndex(candidate.name, doc.raw) },
-			);
-		}
+		const prepends = globPrepends(event, related, directLoad, injectReferences, ctx.cwd);
 
 		if (!skill && prepends.length === 0) return undefined;
-
-		// Phase 3: resolve the decorated block, the frontmatter override, and
-		// the direct skill's appended references. Indices refer to the original
-		// content; apply shifts them by the number of prepended blocks. The
-		// decorated block is the one whose text the skill's file supplied
-		// (ownedSpan); a result with no such block gets no decoration.
-		const skillDoc = skill ? skillDocument(skill.filePath) : undefined;
-		const doc = skillBodyComplete ? skillDoc : undefined;
-		const skillBody = doc?.body ?? "";
-		const textOf = (block: DeliveryEvent["content"][number]) => (block.type === "text" && typeof block.text === "string" ? block.text : undefined);
-		const bodyBlockIndex = skillBody
-			? event.content.findIndex((block) => {
-					const text = textOf(block);
-					return text !== undefined && resultConfirmsFullSkillBody(text, skillBody);
-				})
-			: -1;
-		const spanBlockIndex = skillDoc
-			? event.content.findIndex((block) => {
-					const text = textOf(block);
-					return text !== undefined && ownedSpan(skillDoc, text) !== undefined;
-				})
-			: -1;
-		const decorateIndex = bodyBlockIndex >= 0 ? bodyBlockIndex : spanBlockIndex;
-		let modelOverride: { model?: string; thinking?: string } | undefined;
-		const appends: DeliveryRef[] = [];
-		let directReferenceIndex = "";
-		if (skill && skillDoc) {
-			const decoratedText = decorateIndex >= 0 ? (textOf(event.content[decorateIndex]!) ?? "") : "";
-			const span = decorateIndex >= 0 ? ownedSpan(skillDoc, decoratedText) : undefined;
-			const ownedText = span ? decoratedText.slice(span.start, span.end) : "";
-			// Only a complete load of a skill pi loaded switches the model; a partial read switches nothing.
-			if (bodyBlockIndex >= 0) modelOverride = catalogSkillOverrides(catalog, skill);
-			// References come from this skill's own text: its body when the result
-			// shows it whole anywhere (also inside an escaped string), otherwise the
-			// part its file supplied. Neighboring output, another skill's included, is never a source.
-			const source = skillBodyComplete || shownWhole(skill) ? skillDoc.body : ownedText;
-			if (source && injectReferences) appends.push(...collectSkillReferences(skill.name, source, refDeps(ctx.cwd)));
-			else if (source) directReferenceIndex = referenceIndex(skill.name, source);
-		}
 
 		return {
 			directSkill: skill,
 			directBodyComplete: skillBodyComplete,
-			directDoc: doc,
+			prepends,
+			...resolveDirectDelivery(event, skill, skillBodyComplete, shownWhole, injectReferences, ctx.cwd),
+		};
+	}
+
+	/**
+	 * Phase 2 of a plan: every glob-matched skill to prepend, with its
+	 * references, except the direct skill when the result shows its body
+	 * complete.
+	 */
+	function globPrepends(
+		event: DeliveryEvent,
+		related: readonly RelatedCall[],
+		directLoad: { skill: SkillRecord; complete: boolean } | undefined,
+		injectReferences: boolean,
+		cwd: string,
+	): DeliveryPrepend[] {
+		const excludedName = directLoad?.complete ? directLoad.skill.name : undefined;
+		const candidatePaths = [...new Set([event.input, ...related.map((call) => call.input)].flatMap((input) => extractPathCandidates(input, cwd)))].filter(
+			(candidate) => existsSync(candidate),
+		);
+		const prepends: DeliveryPrepend[] = [];
+		for (const candidate of catalog.skills.values()) {
+			if (!globInjectionWanted(candidate, excludedName, candidatePaths, cwd)) continue;
+			const doc = skillDocument(candidate.filePath);
+			if (!doc) continue; // unreadable skills are skipped without claims
+			prepends.push(
+				injectReferences
+					? { skill: candidate, doc, refs: collectSkillReferences(candidate.name, doc.raw, refDeps(cwd)), referenceIndex: "" }
+					: { skill: candidate, doc, refs: [], referenceIndex: referenceIndex(candidate.name, doc.raw) },
+			);
+		}
+		return prepends;
+	}
+
+	/** True when a skill auto-injects, is not yet in context, and one of its globs matches a candidate path. */
+	function globInjectionWanted(candidate: SkillRecord, excludedName: string | undefined, candidatePaths: string[], cwd: string): boolean {
+		if (!hasAutoInjectableGlobs(candidate, catalog.modelInvocationDisabled)) return false;
+		if (candidate.name === excludedName) return false;
+		// Session-scoped deduplication: the body stays in the transcript, so
+		// a skill already in context is never injected a second time.
+		if (residency.hasKnown(candidate.name)) return false;
+		return candidatePaths.some((path) => matchesGlobs(path, candidate.globs!, cwd));
+	}
+
+	/**
+	 * Phase 3 of a plan: resolve the decorated block, the frontmatter
+	 * override, and the direct skill's appended references. Indices refer to
+	 * the original content; apply shifts them by the number of prepended
+	 * blocks. The decorated block is the one whose text the skill's file
+	 * supplied (ownedSpan); a result with no such block gets no decoration.
+	 */
+	function resolveDirectDelivery(
+		event: DeliveryEvent,
+		skill: SkillRecord | undefined,
+		complete: boolean,
+		shownWhole: (skill: SkillRecord) => boolean,
+		injectReferences: boolean,
+		cwd: string,
+	): Omit<SkillDeliveryPlan, "directSkill" | "directBodyComplete" | "prepends"> {
+		const skillDoc = skill ? skillDocument(skill.filePath) : undefined;
+		if (!skill || !skillDoc) {
+			return { directDoc: undefined, skillDoc, decorateIndex: -1, modelOverride: undefined, appends: [], referenceIndex: "" };
+		}
+		const { bodyBlockIndex, decorateIndex } = decoratedBlock(event.content, skillDoc, complete);
+		// Only a complete load of a skill pi loaded switches the model; a partial read switches nothing.
+		const modelOverride = bodyBlockIndex >= 0 ? catalogSkillOverrides(catalog, skill) : undefined;
+		// References come from this skill's own text: its body when the result
+		// shows it whole anywhere (also inside an escaped string), otherwise the
+		// part its file supplied. Neighboring output, another skill's included, is never a source.
+		const source = complete || shownWhole(skill) ? skillDoc.body : ownedTextAt(skillDoc, event.content, decorateIndex);
+		return {
+			directDoc: complete ? skillDoc : undefined,
 			skillDoc,
 			decorateIndex,
 			modelOverride,
-			prepends,
-			appends,
-			referenceIndex: directReferenceIndex,
+			...directReferences(skill.name, source, injectReferences, cwd),
 		};
+	}
+
+	/** The direct skill's references from `source`: appended bodies with the restore switch, otherwise one reference index. */
+	function directReferences(name: string, source: string, injectReferences: boolean, cwd: string): { appends: DeliveryRef[]; referenceIndex: string } {
+		if (!source) return { appends: [], referenceIndex: "" };
+		if (injectReferences) return { appends: collectSkillReferences(name, source, refDeps(cwd)), referenceIndex: "" };
+		return { appends: [], referenceIndex: referenceIndex(name, source) };
+	}
+
+	/**
+	 * The reservations one result takes: `claimed` holds every name it
+	 * reserved, `completed` the ones whose body it delivers and hands to
+	 * the persisted result.
+	 */
+	function createResultClaims() {
+		const claimed = new Set<string>();
+		const completed = new Set<string>();
+		const claim = (name: string): boolean => {
+			if (!residency.reserve(name)) return false;
+			claimed.add(name);
+			return true;
+		};
+		const claimCompleted = (name: string): boolean => {
+			if (!claim(name)) return false;
+			completed.add(name);
+			return true;
+		};
+		return { claimed, completed, claim, claimCompleted };
+	}
+	type ResultClaims = ReturnType<typeof createResultClaims>;
+
+	/**
+	 * The injected text of one glob-matched skill, with the referenced bodies
+	 * this result claims. Undefined when another delivery holds the skill or
+	 * its injection failed; a failure releases what it claimed.
+	 */
+	function injectPrepend(prepend: DeliveryPrepend, claims: ResultClaims, cwd: string): string | undefined {
+		if (!claims.claim(prepend.skill.name)) return undefined;
+		const injectionClaims = new Set([prepend.skill.name]);
+		try {
+			let injectedText = withReferenceIndex(neutralizeDynamicPlaceholders(insertSkillContext(prepend.doc.raw, prepend.skill, cwd)), prepend.referenceIndex);
+			for (const ref of prepend.refs) {
+				if (!claims.claimCompleted(ref.skill.name)) continue;
+				injectionClaims.add(ref.skill.name);
+				injectedText += "\n\n" + referencedSkillBlock(ref);
+			}
+			claims.completed.add(prepend.skill.name);
+			return injectedText;
+		} catch {
+			residency.releaseSkills(injectionClaims);
+			for (const name of injectionClaims) claims.completed.delete(name);
+			// Silently skip skills whose injection failed.
+			return undefined;
+		}
+	}
+
+	/** The prepended blocks in result order: each prepend goes before the ones already placed. */
+	function injectPrepends(prepends: DeliveryPrepend[], claims: ResultClaims, cwd: string): DeliveryEvent["content"] {
+		const blocks: DeliveryEvent["content"] = [];
+		for (const prepend of prepends) {
+			const text = injectPrepend(prepend, claims, cwd);
+			if (text !== undefined) blocks.unshift({ type: "text", text });
+		}
+		return blocks;
+	}
+
+	/**
+	 * The prepended blocks, then the original content with the direct skill's
+	 * span decorated (decorateOwnedSpan). The plan's index refers to the
+	 * original content, so it shifts by the number of prepended blocks.
+	 */
+	async function decorateDirectBlock(
+		event: DeliveryEvent,
+		plan: SkillDeliveryPlan,
+		prepended: DeliveryEvent["content"],
+		cwd: string,
+	): Promise<{ blocks: DeliveryEvent["content"]; changed: boolean }> {
+		const skill = plan.directSkill;
+		const blocks = [...prepended, ...event.content];
+		const index = plan.decorateIndex >= 0 ? plan.decorateIndex + prepended.length : -1;
+		const block = blocks[index];
+		const text = block ? blockText(block) : undefined;
+		// Only the block whose text the direct skill's file supplied, and in it only that text.
+		if (!skill || !plan.skillDoc || !block || text === undefined || !event.content.includes(block)) return { blocks, changed: false };
+		const decorated = await decorateOwnedSpan(text, skill, plan.skillDoc, cwd, loadedByPi(skill));
+		if (decorated === text) return { blocks, changed: false };
+		return { blocks: blocks.map((each, at) => (at === index ? { ...block, text: decorated } : each)), changed: true };
+	}
+
+	/** The claimed referenced bodies, then the direct skill's reference index when it has one. */
+	function trailingBlocks(claimedAppends: DeliveryRef[], referenceIndex: string): DeliveryEvent["content"] {
+		const texts = claimedAppends.map((ref) => referencedSkillBlock(ref));
+		if (referenceIndex) texts.push(referenceIndex);
+		return texts.map((text) => ({ type: "text", text }));
+	}
+
+	/**
+	 * Record what the result delivers and hand the completed claims to it.
+	 * True when the result now holds them until it persists.
+	 */
+	function commitResult(event: DeliveryEvent, plan: SkillDeliveryPlan, completed: Set<string>, content: DeliveryEvent["content"], changed: boolean): boolean {
+		const skill = plan.directSkill;
+		// Dynamic placeholders can change a complete body's text. Record the
+		// whole result, since the body may span blocks; residency must verify
+		// that all of it survived later handlers and reached the transcript.
+		if (changed && skill && plan.directBodyComplete && plan.directDoc && event.toolCallId) {
+			residency.recordDeliveredResult(event.toolCallId, skill.name, plan.directDoc, normalizeSkillText(contentText(content)));
+		}
+		if (completed.size === 0 || !event.toolCallId) return false;
+		residency.persistReservations(event.toolCallId, completed);
+		return true;
 	}
 
 	/** One commit point for reservations, one release path, one apply order. */
 	async function applyDeliveryPlan(event: DeliveryEvent, plan: SkillDeliveryPlan, ctx: ExtensionContext): Promise<{ content: any[] } | undefined> {
 		const skill = plan.directSkill;
-		const claimedByThisResult = new Set<string>();
+		const claims = createResultClaims();
 		let reservationsStored = false;
 
 		try {
-			let changed = false;
-			const allBlocks: any[] = [...event.content];
-			const completedByThisResult = new Set<string>();
-			const claimForResult = (name: string): boolean => {
-				if (!residency.reserve(name)) return false;
-				claimedByThisResult.add(name);
-				return true;
-			};
-
 			if (skill) residency.activeSkill = skill;
 
-			if (skill && plan.directBodyComplete && claimForResult(skill.name)) {
-				completedByThisResult.add(skill.name);
-			}
+			if (skill && plan.directBodyComplete) claims.claimCompleted(skill.name);
 
 			// Prepend glob-matched skills. Passive injection: add path context,
 			// neutralize (never execute) dynamic shell placeholders, and carry the
 			// skill's references. The skill's own text is never rewritten.
-			for (const prepend of plan.prepends) {
-				if (!claimForResult(prepend.skill.name)) continue;
-				const injectionClaims = new Set([prepend.skill.name]);
-				try {
-					let injectedText = withReferenceIndex(
-						neutralizeDynamicPlaceholders(insertSkillContext(prepend.doc.raw, prepend.skill, ctx.cwd)),
-						prepend.referenceIndex,
-					);
-					for (const ref of prepend.refs) {
-						if (!claimForResult(ref.skill.name)) continue;
-						injectionClaims.add(ref.skill.name);
-						completedByThisResult.add(ref.skill.name);
-						injectedText += '\n\n<skill name="' + ref.skill.name + '" location="' + ref.skill.filePath + '">\n' + ref.decoratedBody + "\n</skill>";
-					}
-					allBlocks.unshift({ type: "text", text: injectedText });
-					completedByThisResult.add(prepend.skill.name);
-					changed = true;
-				} catch {
-					residency.releaseSkills(injectionClaims);
-					for (const name of injectionClaims) completedByThisResult.delete(name);
-					// Silently skip skills whose injection failed.
-				}
-			}
+			const prepended = injectPrepends(plan.prepends, claims, ctx.cwd);
 
 			// Claim the direct skill's references before the first await;
 			// parallel tool results must not append the same child, and a
 			// prepend in this same plan may have claimed a shared child
 			// already (nested in its injected text). Only references whose
 			// claim succeeded are appended as trailing blocks.
-			const claimedAppends: DeliveryRef[] = [];
-			for (const ref of plan.appends) {
-				if (claimForResult(ref.skill.name)) {
-					completedByThisResult.add(ref.skill.name);
-					claimedAppends.push(ref);
-				}
-			}
+			const claimedAppends = plan.appends.filter((ref) => claims.claimCompleted(ref.skill.name));
 
-			const prependCount = allBlocks.length - event.content.length;
-			const decorateIndex = plan.decorateIndex >= 0 ? plan.decorateIndex + prependCount : -1;
+			const decorated = await decorateDirectBlock(event, plan, prepended, ctx.cwd);
 
-			const content = await Promise.all(
-				allBlocks.map(async (block, index) => {
-					if (block.type !== "text") return block;
-					// Only the block whose text the direct skill's file supplied, and in it only that text.
-					if (!skill || !plan.skillDoc || index !== decorateIndex || !event.content.includes(block)) return block;
-					const text = await decorateOwnedSpan(block.text, skill, plan.skillDoc, ctx.cwd, loadedByPi(skill));
-					if (text === block.text) return block;
-					changed = true;
-					return { ...block, text };
-				}),
-			);
-
-			if (claimedAppends.length > 0) {
-				for (const ref of claimedAppends) {
-					content.push({ type: "text", text: referencedSkillBlock(ref) });
-				}
-				changed = true;
-			}
-			if (plan.referenceIndex) {
-				content.push({ type: "text", text: plan.referenceIndex });
-				changed = true;
-			}
+			const trailing = trailingBlocks(claimedAppends, plan.referenceIndex);
+			const content = [...decorated.blocks, ...trailing];
+			const changed = prepended.length > 0 || decorated.changed || trailing.length > 0;
 
 			// Apply model/thinking overrides from frontmatter. Awaiting keeps
 			// this handler's completion ordered before any agent_end
@@ -647,21 +769,11 @@ export function createSkillDelivery(deps: {
 				await applyOverrides(plan.modelOverride, ctx);
 			}
 
-			// Dynamic placeholders can change a complete body's text. Record the
-			// whole result, since the body may span blocks; residency must verify
-			// that all of it survived later handlers and reached the transcript.
-			if (changed && skill && plan.directBodyComplete && plan.directDoc && event.toolCallId) {
-				residency.recordDeliveredResult(event.toolCallId, skill.name, plan.directDoc, normalizeSkillText(contentText(content)));
-			}
+			reservationsStored = commitResult(event, plan, claims.completed, content, changed);
 
-			if (completedByThisResult.size > 0 && event.toolCallId) {
-				residency.persistReservations(event.toolCallId, completedByThisResult);
-				reservationsStored = true;
-			}
-
-			if (changed) return { content: content as any[] };
+			if (changed) return { content };
 		} finally {
-			if (!reservationsStored) residency.releaseSkills(claimedByThisResult);
+			if (!reservationsStored) residency.releaseSkills(claims.claimed);
 		}
 		return undefined;
 	}
