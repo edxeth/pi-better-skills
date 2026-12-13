@@ -365,16 +365,34 @@ function resolveTokenName(name: string, resolve: (name: string) => InlineSkillRe
 	return skill ? { skill, length: trimmed.length } : undefined;
 }
 
-/** Decide whether one resolved token is stripped or rendered as a bare name. */
-function makeInlineSkillReplacement(text: string, tokenLength: number, start: number, name: string): InlineSkillReplacement {
-	const leading = text.slice(0, start).trim() === "";
-	const restTrimmed = text.slice(start + tokenLength).trimStart();
-	const keepBareName = restTrimmed.startsWith("/") && !restTrimmed.startsWith("/skill:");
-	return {
-		start,
-		end: start + tokenLength,
-		name: leading && !keepBareName ? "" : name,
-	};
+/**
+ * Strip the skill tokens that open the message: with only whitespace before and
+ * between them they declare skills, as pi core's leading `/skill:name` does, and
+ * are no words of the sentence. Every other token keeps its bare name. A token
+ * whose removal would put a non-skill `/` first keeps its name, so the text
+ * cannot turn into a slash command or template. `runStart` is where the run
+ * begins: after a leading token that pi core expands itself.
+ */
+function hideOpeningSkillTokens(text: string, replacements: InlineSkillReplacement[], runStart: number): InlineSkillReplacement[] {
+	let cursor = runStart;
+	let opening = true;
+	return replacements.map((replacement) => {
+		opening = opening && text.slice(cursor, replacement.start).trim() === "";
+		cursor = replacement.end;
+		const after = text.slice(replacement.end);
+		const rest = after.trimStart();
+		const exposesSlash = rest.startsWith("/") && !rest.startsWith("/skill:");
+		// A stripped token takes the whitespace after it along, so no gap is left where it stood.
+		return opening && !exposesSlash ? { ...replacement, end: replacement.end + after.length - rest.length, name: "" } : replacement;
+	});
+}
+
+/** Where the opening run of skill tokens begins: after a leading token left for pi core. */
+function openingRunStart(matches: InlineSkillMatch[], resolve: (name: string) => InlineSkillRef | undefined, includeLeading: boolean | undefined): number {
+	const [first] = matches;
+	if (includeLeading || first?.start !== 0) return 0;
+	const named = resolveTokenName(first.match[1]!, resolve);
+	return named ? "/skill:".length + named.length : 0;
 }
 
 function resolveInlineSkillMatch(
@@ -383,7 +401,6 @@ function resolveInlineSkillMatch(
 	readBody: (skill: InlineSkillRef) => string,
 	decorate: ((body: string, skill: InlineSkillRef) => string) | undefined,
 	includeLeading: boolean | undefined,
-	text: string,
 ): ResolvedInlineSkillMatch | undefined {
 	const { match, start } = candidate;
 	if (start === 0 && !includeLeading) return undefined; // leading skill -> pi core expands ordinary single-skill prompts
@@ -401,7 +418,7 @@ function resolveInlineSkillMatch(
 	const inner = decorate ? decorate(body, skill) : body;
 	return {
 		display: formatInlineSkillDisplay(skill, inner),
-		replacement: makeInlineSkillReplacement(text, "/skill:".length + named.length, start, skill.name),
+		replacement: { start, end: start + "/skill:".length + named.length, name: skill.name },
 	};
 }
 
@@ -418,9 +435,9 @@ function replaceInlineSkillTokens(text: string, replacements: InlineSkillReplace
 
 /**
  * Replace resolvable `/skill:<name>` tokens in user text and return the
- * referenced skills as separate skill-display records. A leading declaration is
- * stripped entirely, matching pi core's own `/skill:name args` expansion (the
- * skill rides in its own block, never in the sent text); every other token
+ * referenced skills as separate skill-display records. The tokens that open the
+ * message are stripped entirely, as pi core's own `/skill:name args` expansion
+ * strips one (the skill rides in its own block, never in the sent text); every other token
  * becomes the bare skill `name`, keeping the user's sentence readable (no gap)
  * while the skill body is rendered as its own `[skill]` row above the prompt.
  * Removing the `/skill:` sigil also stops pi core from double-expanding a
@@ -447,16 +464,18 @@ export function extractInlineSkillDisplays(
 	if (matches.length === 0) return undefined;
 
 	const resolved = matches.flatMap((candidate) => {
-		const result = resolveInlineSkillMatch(candidate, resolve, readBody, decorate, options?.includeLeading, text);
+		const result = resolveInlineSkillMatch(candidate, resolve, readBody, decorate, options?.includeLeading);
 		return result ? [result] : [];
 	});
 	if (resolved.length === 0) return undefined;
 
+	const replacements = hideOpeningSkillTokens(
+		text,
+		resolved.map(({ replacement }) => replacement),
+		openingRunStart(matches, resolve, options?.includeLeading),
+	);
 	return {
-		text: replaceInlineSkillTokens(
-			text,
-			resolved.map(({ replacement }) => replacement),
-		).trim(),
+		text: replaceInlineSkillTokens(text, replacements).trim(),
 		skills: resolved.map(({ display }) => display),
 	};
 }

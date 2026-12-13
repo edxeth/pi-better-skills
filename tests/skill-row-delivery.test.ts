@@ -164,8 +164,7 @@ describe("a prompt that invokes several skills", () => {
 			expect(users).toHaveLength(3);
 			expect(textOf(users[0]!.content)).toContain(FIXTURE_BODY);
 			expect(textOf(users[1]!.content)).toContain(OTHER_BODY);
-			expect(textOf(users[2]!.content)).not.toContain("/skill:");
-			expect(textOf(users[2]!.content)).toContain("review it");
+			expect(textOf(users[2]!.content).trim()).toBe("---\n\nreview it");
 		} finally {
 			built.cleanup();
 		}

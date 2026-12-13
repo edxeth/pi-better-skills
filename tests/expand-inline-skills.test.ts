@@ -122,9 +122,9 @@ describe("extractInlineSkillDisplays visible prompt cleanup", () => {
 		expect(result!.skills.map((skill) => skill.name)).toEqual(["lead", "later"]);
 	});
 
-	it("still strips when the only slash in the remainder is a following /skill: token", () => {
-		// The following token is rewritten to its bare name, so stripping the
-		// leading declaration cannot leave a slash at position 0.
+	it("strips a message made only of skill tokens down to empty text", () => {
+		// Both tokens open the message, so both are declarations; the delivery plan
+		// turns the empty text into the last skill's block.
 		const result = extractInlineSkillDisplays(
 			"/skill:grilling /skill:handoff",
 			(name) => (["grilling", "handoff"].includes(name) ? ref(name) : undefined),
@@ -132,7 +132,8 @@ describe("extractInlineSkillDisplays visible prompt cleanup", () => {
 			undefined,
 			{ includeLeading: true },
 		);
-		expect(result!.text).toBe("handoff");
+		expect(result!.text).toBe("");
+		expect(result!.skills.map((skill) => skill.name)).toEqual(["grilling", "handoff"]);
 	});
 
 	it("removes a non-leading token and keeps the leading skill for core by default", () => {
@@ -181,6 +182,51 @@ describe("extractInlineSkillDisplays visible prompt cleanup", () => {
 		expect(result!.skills.map((skill) => skill.name)).toEqual(["a", "b"]);
 		expect(result!.text.startsWith("hello")).toBe(true);
 		expect(result!.text).not.toContain("/skill:");
+	});
+});
+
+// Skill tokens that open a message, with only whitespace before and between them, declare skills:
+// all of them leave the text. One other character first makes every token a word of the sentence.
+describe("extractInlineSkillDisplays opening skill tokens", () => {
+	const owned = (text: string, skills: string[]) =>
+		extractInlineSkillDisplays(
+			text,
+			(name) => (skills.includes(name) ? ref(name) : undefined),
+			(skill) => `# ${skill.name}`,
+			undefined,
+			{ includeLeading: true },
+		);
+
+	it("strips every skill token of the opening run, not only the first", () => {
+		const result = owned("/skill:a /skill:b /skill:c do X", ["a", "b", "c"]);
+		expect(result!.text).toBe("do X");
+		expect(result!.skills.map((skill) => skill.name)).toEqual(["a", "b", "c"]);
+	});
+
+	it("treats newlines between the opening tokens and the task as whitespace", () => {
+		const result = owned("/skill:a\n/skill:b \n\n---\n\nreview it", ["a", "b"]);
+		expect(result!.text).toBe("---\n\nreview it");
+	});
+
+	it("keeps the bare names of skill tokens inside the sentence after the opening run", () => {
+		const result = owned("/skill:a /skill:b use b with /skill:c", ["a", "b", "c"]);
+		expect(result!.text).toBe("use b with c");
+	});
+
+	it("keeps every bare name when one character comes before the first token", () => {
+		const result = owned("x /skill:a /skill:b do X", ["a", "b"]);
+		expect(result!.text).toBe("x a b do X");
+	});
+
+	it("ends the opening run at an unknown skill token, which stays verbatim", () => {
+		const result = owned("/skill:a /skill:missing /skill:b go", ["a", "b"]);
+		expect(result!.text).toBe("/skill:missing b go");
+	});
+
+	it("hides the run after the leading token that pi core expands by default", () => {
+		const result = harness(["a", "b", "c"])("/skill:a /skill:b /skill:c do X");
+		expect(result!.text).toBe("/skill:a do X");
+		expect(result!.skills.map((skill) => skill.name)).toEqual(["b", "c"]);
 	});
 });
 
