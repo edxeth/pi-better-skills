@@ -151,6 +151,25 @@ describe("a prompt that invokes several skills", () => {
 			built.cleanup();
 		}
 	});
+
+	// Extensions such as /swarm and loop runners relay the user's own text with pi.sendUserMessage();
+	// its /skill: tokens must load the skills as a typed prompt does.
+	it("loads the skills of a prompt that another extension sends for the user", async () => {
+		const built = await fixture();
+		try {
+			await built.session.sendUserMessage("/skill:fixture /skill:other \n\n---\n\nreview it");
+
+			expect(built.requests).toHaveLength(1);
+			const users = built.requests[0]!.messages.filter((message) => message.role === "user");
+			expect(users).toHaveLength(3);
+			expect(textOf(users[0]!.content)).toContain(FIXTURE_BODY);
+			expect(textOf(users[1]!.content)).toContain(OTHER_BODY);
+			expect(textOf(users[2]!.content)).not.toContain("/skill:");
+			expect(textOf(users[2]!.content)).toContain("review it");
+		} finally {
+			built.cleanup();
+		}
+	});
 });
 
 it("keeps a later cwd update after the existing conversation prefix", async () => {

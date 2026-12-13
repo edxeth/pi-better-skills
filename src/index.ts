@@ -1016,7 +1016,8 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 	pi.on("input", async (event, ctx) => {
 		// Only the prompt this input starts may apply an idle invocation.
 		idleInvocation = undefined;
-		if (event.source === "extension") return; // don't rewrite extension-injected text
+		// Extension-sent text is expanded too: commands such as /swarm and loop runners relay the
+		// user's own prompt through pi.sendUserMessage(), where Pi itself expands no skills.
 		// The first message can name a skill that only an extension's resources_discover added.
 		// Residency must see extension skills too before references are expanded against it.
 		catalog.syncFromPi();
