@@ -13,14 +13,14 @@ import { payloadSystemSlots } from "./payload-system-slots";
 
 export const PI_DOCS_SKILL_NAME = "pi-docs";
 
-const BLOCK_HEADER =
-	"Pi documentation (read only when the user asks about pi itself, its SDK, extensions, themes, skills, or TUI):";
-/** Flat prompts (pi < 0.87) blank-line join the block to the previous section. */
-const FLAT_BLOCK_START_ANCHOR = `\n\n${BLOCK_HEADER}`;
 /** pi >= 0.87 wraps each prompt section in a <name> tag; the block sits inside <docs>. */
 const DOCS_SECTION_OPEN = "<docs>\n";
-const DOCS_SECTION_START_ANCHOR = `${DOCS_SECTION_OPEN}${BLOCK_HEADER}`;
 const DOCS_SECTION_CLOSE = "\n</docs>";
+/**
+ * Header line with what precedes it: a blank line in flat prompts (pi < 0.87), else the <docs> tag.
+ * The topic list stays open because pi rewords it ("pi itself" became "the harness itself").
+ */
+const BLOCK_START = /(\n\n|<docs>\n)Pi documentation \(read only when the user asks about [^\n]*\):/;
 const FIRST_BULLET_PREFIX = "- Main documentation: ";
 /** Positive bound on the bullet run: pi's block has 7; a longer run means the anchors drifted. */
 const MAX_BLOCK_BULLETS = 32;
@@ -50,16 +50,11 @@ function findPiDocsBulletRunEnd(lines: readonly string[]): number | undefined {
  * drift degrades to stock pi rather than a mangled prompt.
  */
 export function stripPiDocsBlock(systemPrompt: string): { prompt: string; block: string } | undefined {
-
-	const flatStart = systemPrompt.indexOf(FLAT_BLOCK_START_ANCHOR);
-	const sectionStart = systemPrompt.indexOf(DOCS_SECTION_START_ANCHOR);
-	if (flatStart < 0 && sectionStart < 0) return undefined;
-
 	// A prompt carries only one of the two shapes; prefer whichever matches first.
-	const sectionWrapped = sectionStart >= 0 && (flatStart < 0 || sectionStart < flatStart);
-	const headerIndex = sectionWrapped
-		? sectionStart + DOCS_SECTION_START_ANCHOR.length - BLOCK_HEADER.length
-		: flatStart + FLAT_BLOCK_START_ANCHOR.length - BLOCK_HEADER.length;
+	const start = BLOCK_START.exec(systemPrompt);
+	if (!start) return undefined;
+	const sectionWrapped = start[1] === DOCS_SECTION_OPEN;
+	const headerIndex = start.index + start[1].length;
 
 	const lines = systemPrompt.slice(headerIndex).split("\n");
 	const end = findPiDocsBulletRunEnd(lines);
@@ -76,7 +71,7 @@ export function stripPiDocsBlock(systemPrompt: string): { prompt: string; block:
 	// the section layout drifted, so fail open.
 	const closeIndex = headerIndex + consumed - 1;
 	if (!systemPrompt.startsWith(DOCS_SECTION_CLOSE, closeIndex)) return undefined;
-	return { prompt: exciseJoinedRange(systemPrompt, sectionStart, closeIndex + DOCS_SECTION_CLOSE.length), block };
+	return { prompt: exciseJoinedRange(systemPrompt, start.index, closeIndex + DOCS_SECTION_CLOSE.length), block };
 }
 
 /** Remove [start, end) plus one adjacent blank-line join, so neighboring prompt sections re-join cleanly. */
