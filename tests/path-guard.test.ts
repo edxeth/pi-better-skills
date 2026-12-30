@@ -6,7 +6,7 @@ import { createEventBus, SessionManager, type SlashCommandInfo } from "@earendil
 import { loadSkillCommands } from "./support/skill-commands";
 
 /**
- * Path guard contract (README "Skills can bundle real tools"): the bash guard
+ * Path guard contract (docs/reference/bash-path-correction.md): the bash guard
  * blocks and suggests a skill path only on strong evidence: a regular skill
  * file, no dot segment, a read or execute position, and a proven directory.
  * When in doubt the command runs. Reads with $PI_SKILL_DIR / $PI_WORKSPACE run

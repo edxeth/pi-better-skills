@@ -7,8 +7,7 @@ import { INJECT_REFERENCES_ENV, readReferenceSettings, referenceInjectionEnabled
 
 /**
  * Reference index: a loaded skill's backticked references become one
- * facts-only list in pi's own <skill> shape (README "Composing skills with
- * inline references"). The user's settings file can exclude skills, and an
+ * facts-only list in pi's own <skill> shape (docs/skill-references.md). The user's settings file can exclude skills, and an
  * environment switch restores full injection.
  */
 

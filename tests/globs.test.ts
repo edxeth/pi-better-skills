@@ -32,8 +32,8 @@ describe("matchesGlobs", () => {
 		expect(matchesGlobs(join(ws, "src/a.ts"), [], ws)).toBe(false);
 	});
 
-	// README "Supported glob patterns": every row, with its documented example path under the workspace.
-	const README_ROWS: Array<[pattern: string, examples: string[]]> = [
+	// docs/globs.md "Choose a pattern": every row and two equivalent forms, each with an example path under the workspace.
+	const PATTERN_ROWS: Array<[pattern: string, examples: string[]]> = [
 		["*.tsx", ["src/Button.tsx"]],
 		["**/*.tsx", ["src/components/Button.tsx"]],
 		["src/**/*.ts", ["src/utils/parse.ts"]],
@@ -44,13 +44,13 @@ describe("matchesGlobs", () => {
 		["docs/**", ["docs/api/overview.md"]],
 		["**/fixtures/**", ["tests/fixtures/data.json"]],
 	];
-	for (const [pattern, examples] of README_ROWS) {
-		it(`README row ${pattern} matches its example ${examples.join(", ")}`, () => {
+	for (const [pattern, examples] of PATTERN_ROWS) {
+		it(`pattern ${pattern} matches its example ${examples.join(", ")}`, () => {
 			for (const example of examples) expect(matchesGlobs(join(ws, example), [pattern], ws)).toBe(true);
 		});
 	}
 
-	// README rule: a pattern with a slash matches the path relative to the workspace.
+	// docs/globs.md rule: a pattern with a slash matches the path relative to the workspace.
 	it("anchors a pattern with a slash at the workspace directory", () => {
 		expect(matchesGlobs(join(ws, "lib/src/utils/parse.ts"), ["src/**/*.ts"], ws)).toBe(false);
 		expect(matchesGlobs(join(ws, "lib/docs/a.md"), ["docs/**"], ws)).toBe(false);
@@ -58,14 +58,14 @@ describe("matchesGlobs", () => {
 		expect(matchesGlobs(join(ws, "src/utils/parse.js"), ["src/**/*.ts"], ws)).toBe(false);
 	});
 
-	// README rule: a pattern that starts with **/ matches at any depth, also outside the workspace.
+	// docs/globs.md rule: a pattern that starts with **/ matches at any depth, also outside the workspace.
 	it("matches a leading **/ pattern at any depth, also for files outside the workspace", () => {
 		expect(matchesGlobs("/elsewhere/tests/fixtures/data.json", ["**/fixtures/**"], ws)).toBe(true);
 		expect(matchesGlobs("/elsewhere/src/Button.tsx", ["**/*.tsx"], ws)).toBe(true);
 		expect(matchesGlobs(join(ws, "tests/data.json"), ["**/fixtures/**"], ws)).toBe(false);
 	});
 
-	// README rule: a pattern without a slash matches the file name in any directory, inside or outside the workspace.
+	// docs/globs.md rule: a pattern without a slash matches the file name in any directory, inside or outside the workspace.
 	it("matches a pattern without a slash against the file name anywhere", () => {
 		expect(matchesGlobs("/elsewhere/deep/Dockerfile", ["Dockerfile"], ws)).toBe(true);
 		expect(matchesGlobs("/elsewhere/deep/Dockerfile.dev", ["Dockerfile"], ws)).toBe(false);
@@ -184,7 +184,7 @@ describe("skillDocument frontmatter normalization", () => {
 		expect(parse(["name: a", 'globs: ""']).globs).toBeUndefined();
 	});
 
-	// README "Model and thinking overrides": both fields are optional; omitting one leaves it unchanged.
+	// docs/model-overrides.md: both fields are optional; omitting one leaves it unchanged.
 	it("treats blank text fields as absent and trims the rest", () => {
 		const blank = parse(['model: "   "', 'thinking: " "', 'name: "  "', 'description: "\t"']);
 		expect(blank.model).toBeUndefined();

@@ -287,7 +287,7 @@ it("never suggests a skill path for a write, even when its cd is skipped or back
 		const results = built.session.messages.filter((message) => message.role === "toolResult");
 		expect(results).toHaveLength(4);
 		// An output redirection target is never rewritten into the skill folder
-		// (README: block only in read or execute positions). Both writes run in
+		// (docs/reference/bash-path-correction.md: block only in read or execute positions). Both writes run in
 		// the workspace, where references/ is missing, so the shell fails them
 		// and the skill's file stays unchanged.
 		for (const write of [results[1], results[2]]) {
@@ -355,7 +355,7 @@ it("keeps explicit workspace and skill paths unambiguous despite collisions", as
 			{ isError: false, text: "SKILL_ONLY\n" },
 			{ isError: false, text: "WORKSPACE_ONLY\n" },
 			{ isError: false, text: "SKILL_ONLY\n" },
-			// Reads with the variables run with them substituted (README).
+			// Reads with the variables run with them substituted (docs/skill-paths.md).
 			{ isError: false, text: "WORKSPACE_ONLY\n" },
 			{ isError: false, text: "SKILL_ONLY\n" },
 		]);

@@ -7,7 +7,7 @@ import { withEnv } from "./support/env";
 import { loadSkillCommands } from "./support/skill-commands";
 
 /**
- * README "Model and thinking overrides": which skills may switch the model and
+ * docs/model-overrides.md: which skills may switch the model and
  * thinking level, where the values come from, and what agent_end restores.
  * The fake pi keeps its model and thinking level like pi does: setModel
  * changes the current model before it resolves, getThinkingLevel returns the

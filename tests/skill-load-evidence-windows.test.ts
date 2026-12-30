@@ -6,8 +6,7 @@ import { skillDocument, type SkillDocument } from "../src/skill-catalog";
 import { outputViews, skillLoadEvidence } from "../src/skill-load-evidence";
 
 /**
- * Tier B evidence (src/skill-load-evidence.ts, README "Skills load whole the
- * first time"): for a call that does not name the skill, output shows the
+ * Tier B evidence (src/skill-load-evidence.ts, docs/first-load.md): for a call that does not name the skill, output shows the
  * skill only when it holds the whole body, or a run of at least six lines and
  * 200 characters that starts at the file's first line or at the body's first
  * line. The repository has no property-based testing library, and adding one

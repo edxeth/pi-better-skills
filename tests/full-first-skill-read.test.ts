@@ -1079,7 +1079,7 @@ describe("first-load history rules", () => {
 		expect(again.text).toContain(END_MARKER);
 	});
 
-	// README: "A failed or blocked read does not count."
+	// A failed or blocked read does not count.
 	it("does not count a failed read in history", async () => {
 		const { resumed, skillPath } = await resumeWithHistory((history, path) => {
 			history.appendMessage(assistantCalling([readCall(path)]));
@@ -1237,7 +1237,7 @@ describe("tool-agnostic load attribution", () => {
 });
 
 describe("bodies delivered before any tool read count as the first load", () => {
-	// README "Skills load whole the first time": the first load is complete, every later load is native.
+	// docs/first-load.md: the first load is complete, every later load is native.
 	// A body that /skill:, a [skill] row, the skill API, a reference or globs delivered is a load.
 
 	it("keeps the range of a read after /skill: delivered the whole body", async () => {
@@ -1660,8 +1660,8 @@ describe("calls made inside a codemode script", () => {
 });
 
 describe("reference lists with delivered bodies and codemode scripts", () => {
-	// README "Composing skills with inline references": a loaded skill gets a list of the skills that it
-	// names, and the list loads none of them. README "Skills load whole the first time": a delivered
+	// docs/skill-references.md: a loaded skill gets a list of the skills that it
+	// names, and the list loads none of them. docs/first-load.md: a delivered
 	// body is a first load, and codemode additions go on the script's result, once.
 	const PARENT_REL = ".pi/skills/parent-guide/SKILL.md";
 	const OTHER_PARENT_REL = ".pi/skills/other-parent/SKILL.md";

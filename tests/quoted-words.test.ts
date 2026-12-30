@@ -147,7 +147,7 @@ describe("quoted and partly quoted shell words pass through untouched", () => {
 		// The token class swallows `=` (one token `X=references/guide.md`), so
 		// assignment values never resolve and were never blocked: pin that.
 		["assignment-style word", "X=references/guide.md"],
-		// Plain tokens outside a read or execute position (README: the guard
+		// Plain tokens outside a read or execute position (docs/reference/bash-path-correction.md: the guard
 		// blocks only strong evidence; tests/path-guard.test.ts covers the rule).
 		["unquoted sibling assignment", "X=../fixture/references/guide.md"],
 		["unquoted sibling option value of printf", "printf '%s' --path=../fixture/references/guide.md"],

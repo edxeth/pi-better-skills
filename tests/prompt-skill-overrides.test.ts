@@ -17,7 +17,7 @@ import { withInjectedReferences } from "./support/env";
 import { cleanupAndRethrow } from "./support/cleanup";
 
 /**
- * README "Model and thinking overrides" for skills a prompt invokes by name:
+ * docs/model-overrides.md for skills a prompt invokes by name:
  * a /skill:name prompt applies the skill's model and thinking level when the
  * prompt that carries it starts its run: an idle prompt before the run's
  * first request, a queued prompt when pi delivers it. Several invoked skills

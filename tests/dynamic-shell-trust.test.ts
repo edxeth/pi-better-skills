@@ -6,7 +6,7 @@ import { withEnv } from "./support/env";
 import { deliverOneToolResult } from "./support/tool-result";
 
 /**
- * README "Trust and safety" and "For dynamic skill content": which skills run
+ * docs/dynamic-content.md: which skills run
  * dynamic shell placeholders on their first read, and how the commands see
  * PI_SKILL_DIR and PI_WORKSPACE. Placeholders here run real, inert commands
  * (echo, arithmetic) through the registered tool_result handler.

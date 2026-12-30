@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { deliverOneToolResult } from "./support/tool-result";
 
 /**
- * README "Supported glob patterns": a glob with a slash matches the path
+ * docs/globs.md "Choose a pattern": a glob with a slash matches the path
  * relative to the workspace. Driven through the registered tool_result
  * handler with real files, as a tool call that names them reaches it.
  */

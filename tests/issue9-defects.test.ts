@@ -289,7 +289,7 @@ describe("model override resolution", () => {
 		ctx.ui = { notify: (message, level) => warnings.push([message, level]) };
 	};
 
-	// README "Model naming": "Use provider/model-id format."
+	// docs/model-overrides.md: write the provider, a slash, and the model id.
 	it("looks the model up by its provider and its id", async () => {
 		const lookups: Array<[string, string]> = [];
 		const { calls } = await loadThenFinish("zai/glm-5.3", (project) => {
@@ -319,7 +319,7 @@ describe("model override resolution", () => {
 		expect(warnings).toEqual([]);
 	});
 
-	// README "Model doesn't exist in registry: Skipped, no crash".
+	// docs/model-overrides.md: a model that Pi does not know is skipped.
 	it("warns about a model missing from the registry when a UI exists, then neither switches nor restores", async () => {
 		const { calls, warnings } = await loadThenFinish("zai/glm-9", (project, warnings) => {
 			withUi(project, true, warnings);

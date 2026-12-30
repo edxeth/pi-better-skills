@@ -1287,7 +1287,7 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 		return final;
 	});
 
-	/** v1 explicit ownership: the producing tool owns raw reads and skill loading (see README). */
+	/** v1 explicit ownership: the producing tool owns raw reads and skill loading (see docs/first-load.md). */
 	function ownsSkillLoading(event: ToolResultEvent): boolean {
 		const owner = (event as { details?: { piBetterSkills?: { version?: unknown; handling?: unknown } } }).details?.piBetterSkills;
 		return owner?.version === 1 && owner.handling === "explicit";
