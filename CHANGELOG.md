@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-30
+
+### New Features
+
+- **Model and thinking switches for `/skill:name`**: A skill's `model` and `thinking` fields now apply when you invoke the skill yourself, not only when the agent reads its file. See [model overrides](docs/model-overrides.md).
+- **`/skill:name` in prompts from other extensions**: Skills now load in prompts that another extension sends for you. See [invoking skills](docs/invoking-skills.md).
+- **Turn off references per skill**: List skills under `references.exclude` to stop their references from being added. See [settings](docs/reference/settings.md).
+
 ### Breaking Changes
 
 - pi-better-skills now requires Pi 1.7.0 or later. Update Pi before you update the extension.
