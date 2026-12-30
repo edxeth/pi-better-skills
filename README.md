@@ -1,5 +1,14 @@
 # pi-better-skills
 
+## 🌐 **Join the Community**
+
+> [!NOTE]
+> **Building with AI doesn’t have to be a solo grind.**  
+> Join our Discord community to meet other people exploring the latest models, tools, workflows, and ideas: **https://discord.gg/whhrDtCrSS**
+>
+> We talk about what’s new, what’s useful, and what’s actually worth paying attention to in AI.  
+> *And if you want more than conversation,* members also get access to **heavily discounted AI products and services** — including deals on tools like **ChatGPT Plus** and more for just a few dollars.
+
 pi-better-skills is a [Pi](https://github.com/earendil-works/pi) extension for [Agent Skills](https://agentskills.io). A skill can bring its own scripts, reference pages, and templates, and name them by a path such as `scripts/search.sh`. Pi alone looks for that path only in your project. With pi-better-skills, the agent finds the skill's files from any project.
 
 The extension also gives the agent each skill whole, lets you name several skills in one message, and adds a few fields that a skill can set.
@@ -41,12 +50,6 @@ To write a skill that brings its own files, start with [Use the files that come 
 | [Bash path correction](docs/reference/bash-path-correction.md) | Which commands get a corrected skill path |
 
 [CHANGELOG.md](CHANGELOG.md) lists what changed. To work on pi-better-skills itself, read [Contributing](docs/contributing.md).
-
-## Community
-
-Join the [Discord community](https://discord.gg/whhrDtCrSS) to meet other people who build with AI. Members talk about new models, tools, workflows, and ideas, and about which of them are worth your attention.
-
-Members also get access to heavily discounted AI products and services. The deals include ChatGPT Plus and other tools for a few dollars.
 
 ## License
 
