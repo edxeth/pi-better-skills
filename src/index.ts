@@ -677,6 +677,10 @@ export default function skillRelativePaths(pi: ExtensionAPI) {
 			// an unnecessary block/retry for commands like $PI_WORKSPACE/scripts/build.sh.
 			if (/\$\{PI_WORKSPACE\}|\$PI_WORKSPACE\b|\$\{PI_SKILL_DIR\}|\$PI_SKILL_DIR\b/.test(original)) return;
 
+			// After cd or pushd the relative paths name files of another directory than ctx.cwd, which
+			// this check cannot see: run such a command as sent, never block it.
+			if (/(^|[\s;&|(])(cd|pushd)(\s|$)/.test(original)) return;
+
 			const rewritten = rewriteCommand(original, ctx.cwd);
 			if (rewritten !== original) {
 				return {

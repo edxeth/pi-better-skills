@@ -346,3 +346,27 @@ it.each(["read", "command"])("keeps authored context examples without skipping g
 		built.cleanup();
 	}
 });
+
+// After cd, relative paths name files of the new directory. The guard used to check them against the
+// session cwd and block `cd <project> && cat references/guide.md` with a retry naming the skill's file.
+it.each(["loaded", "not loaded"])("runs a command that changes directory as sent when the skill is %s", async skill => {
+	const built = await fixture();
+	try {
+		const project = mkdtempSync(join(tmpdir(), "skill-guidance-project-"));
+		mkdirSync(join(project, "references"));
+		writeFileSync(join(project, "references", "guide.md"), "PROJECT_OK\n");
+		built.faux.setResponses([
+			...(skill === "loaded" ? [() => fauxAssistantMessage([fauxToolCall("read", { path: built.skillPath })])] : []),
+			() => fauxAssistantMessage([fauxToolCall("bash", { command: `cd ${project} && cat references/guide.md` })]),
+			built.reply,
+		]);
+		await built.session.prompt("Read a file of another project.");
+		const results = built.session.messages.filter(message => message.role === "toolResult");
+		const bash = results[results.length - 1];
+		expect(textOf(bash)).toBe("PROJECT_OK\n");
+		expect(bash.isError).toBe(false);
+		rmSync(project, { recursive: true, force: true });
+	} finally {
+		built.cleanup();
+	}
+});
